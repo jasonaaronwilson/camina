@@ -1,0 +1,1514 @@
+/// Editor state machine, Emacs-only key dispatcher, Sublime-style fuzzy palettes (`M-x`,
+/// `C-x b`, `C-x C-f`), minibuffer prompts (`C-x C-w`, `M-g g`, `C-s`, `C-r`), and file/buffer
+/// management.
+namespace emax
+
+/// Widget messages emitted by `view.blood`.
+@derive(Copy, std.Eq, std.Show)
+pub enum Msg {
+    SwitchTab { idx: u64 },
+    RunPaletteRow { row: u64 },
+    DismissOverlay,
+}
+
+/// Active Emacs key prefix state.
+@derive(Copy, std.Eq, std.Show)
+pub enum Prefix {
+    None,
+    CtrlX,
+    MetaG,
+    Esc,
+}
+
+/// Active modal palette, bottom minibuffer prompt, or confirmation state.
+@derive(Copy, std.Eq, std.Show)
+pub enum OverlayKind {
+    None,
+    CommandPalette,
+    SwitchBuffer,
+    FindFile,
+    WriteFile,
+    GotoLine,
+    ISearch { forward: bool, origin_caret: u64, origin_scroll: u64 },
+    ConfirmKillBuffer,
+    ConfirmQuit,
+}
+
+/// One entry in the `C-x C-f` fuzzy file picker directory listing.
+pub struct FileCandidate {
+    pub name: str,
+    pub is_dir: bool,
+}
+
+/// Complete mutable state of the editor.
+pub struct EditorState {
+    pub buffers: Vec<Buffer>,
+    pub active: u64,
+    pub prev_buffer_id: u64,
+    priv next_buffer_id: u64,
+    pub prefix: Prefix,
+    pub overlay: OverlayKind,
+    pub prompt_input: tui.TextInputState,
+    pub palette_cmds: Vec<tui.CommandSpec>,
+    pub palette_matches: Vec<u64>,
+    pub palette_selected: u64,
+    pub file_dir: str,
+    pub file_entries: Vec<FileCandidate>,
+    pub kill_ring: str,
+    priv last_was_kill: bool,
+    pub search_match: Option<(u64, u64)>,
+    pub status_msg: str,
+    pub status_is_err: bool,
+    pub show_line_numbers: bool = true,
+    pub theme_mode: ui.tokens.Theme = .Dark,
+    pub viewport_cols: u16 = 80u16,
+    pub viewport_rows: u16 = 24u16,
+    pub width_method: ui.tokens.WidthMethod = .Unicode,
+}
+
+priv const KEY_MOD_MASK: u8 = terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META
+
+priv fn mod_bits(mods: u8) -> u8 {
+    mods & KEY_MOD_MASK
+}
+
+priv fn lower_ascii_cp(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { c + 32u32 } else { c }
+}
+
+priv fn key_matches_letter(code: u32, key: u32, letter: u32) -> bool {
+    let want = lower_ascii_cp(letter)
+    if lower_ascii_cp(code) == want { return true }
+    if key != 0u32 && lower_ascii_cp(key) == want { return true }
+    if letter >= 'a' && letter <= 'z' && code == letter - 96u32 { return true }
+    false
+}
+
+priv fn is_ctrl(code: u32, key: u32, mods: u8, letter: u32) -> bool {
+    let m = mod_bits(mods)
+    m == terminal.MOD_CTRL && key_matches_letter(code, key, letter)
+}
+
+priv fn is_alt(code: u32, key: u32, mods: u8, letter: u32) -> bool {
+    let m = mod_bits(mods)
+    m == terminal.MOD_ALT && key_matches_letter(code, key, letter)
+}
+
+priv fn is_ctrl_space(code: u32, key: u32, mods: u8) -> bool {
+    let m = mod_bits(mods)
+    let is_sp = code == 32u32 || code == '@' || (code == 0u32 && key == 32u32) || key == '@'
+    is_sp && (m == terminal.MOD_CTRL || m == (terminal.MOD_CTRL | terminal.MOD_SHIFT))
+}
+
+priv fn is_ctrl_undo(code: u32, key: u32, mods: u8) -> bool {
+    let m = mod_bits(mods)
+    if (code == '/' || key == '/') && m == terminal.MOD_CTRL { return true }
+    if (code == '_' || key == '_') && (m == terminal.MOD_CTRL || m == (terminal.MOD_CTRL | terminal.MOD_SHIFT)) { return true }
+    false
+}
+
+priv fn is_alt_redo(code: u32, key: u32, mods: u8) -> bool {
+    let m = mod_bits(mods)
+    (code == '_' || key == '_') && (m == terminal.MOD_ALT || m == (terminal.MOD_ALT | terminal.MOD_SHIFT))
+}
+
+priv fn is_alt_lt(code: u32, mods: u8) -> bool {
+    let m = mod_bits(mods)
+    code == '<' && (m == terminal.MOD_ALT || m == (terminal.MOD_ALT | terminal.MOD_SHIFT))
+}
+
+priv fn is_alt_gt(code: u32, mods: u8) -> bool {
+    let m = mod_bits(mods)
+    code == '>' && (m == terminal.MOD_ALT || m == (terminal.MOD_ALT | terminal.MOD_SHIFT))
+}
+
+priv fn is_printable_scalar(code: u32, mods: u8) -> bool {
+    let m = mod_bits(mods)
+    if (m & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META)) != 0u8 {
+        return false
+    }
+    code >= 32u32 && code != 127u32 && code <= 0x10FFFFu32
+        && !(code >= 0x80u32 && code <= 0x9Fu32)
+        && !(code >= 0xD800u32 && code <= 0xDFFFu32)
+        && !(code >= 0xE000u32 && code <= 0xF8FFu32)
+        && !terminal.is_term_hazard(code)
+}
+
+/// Returns the filename portion of `path` after the final `'/'`.
+pub fn basename_of(path: str) -> str {
+    let bs: [u8] = path
+    let n = bs.len()
+    if n == 0u64 { return "" }
+    match std.bytes.rfind_byte(bs, '/') {
+        .Some(idx) => {
+            if idx + 1u64 < n { path[idx + 1u64..n].clone() } else { path.clone() }
+        },
+        .None => path.clone(),
+    }
+}
+
+/// Computes a unique buffer display name (`file.txt`, `file.txt<2>`, ...).
+pub fn unique_buffer_name(buffers: Vec<Buffer>, base: str, skip_idx: Option<u64>) -> str {
+    let n = buffers.len()
+    let candidate = base.clone()
+    let suffix = 2u64
+    loop {
+        let taken = for i in 0..n {
+            let skip = match skip_idx {
+                .Some(sk) => sk == i,
+                .None => false,
+            }
+            if !skip && buffers[i].name == candidate {
+                break true
+            }
+        } else {
+            false
+        }
+        if !taken { break candidate }
+        candidate = "${base}<${suffix}>"
+        suffix += 1u64
+    }
+}
+
+priv fn io_error_label(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "not found",
+        .Denied => "permission denied",
+        .Exists => "already exists",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .Invalid => "invalid path",
+        .NotEmpty => "directory not empty",
+        .TimedOut => "timed out",
+        .BrokenPipe => "broken pipe",
+        .UnexpectedEof => "unexpected EOF",
+        .WouldBlock => "would block",
+        .NotPermitted => "operation not permitted",
+        .Other { code } => "error ${code}",
+    }
+}
+
+priv fn digit_count(n: u64) -> u64 {
+    let v = n
+    let d = 1u64
+    while v >= 10u64 {
+        v = v / 10u64
+        d += 1u64
+    }
+    d
+}
+
+/// Creates an initial editor state containing one clean `*scratch*` buffer.
+pub fn EditorState.new() -> EditorState {
+    let bufs = Vec.with_capacity<Buffer>(8u64)
+    bufs.push(Buffer.new(1u64, "*scratch*", .None, ""))
+    EditorState {
+        buffers: bufs,
+        active: 0u64,
+        prev_buffer_id: 1u64,
+        next_buffer_id: 2u64,
+        prefix: .None,
+        overlay: .None,
+        prompt_input: tui.TextInputState.single_line(),
+        palette_cmds: build_command_specs(),
+        palette_matches: Vec.with_capacity<u64>(32u64),
+        palette_selected: 0u64,
+        file_dir: ".",
+        file_entries: Vec.with_capacity<FileCandidate>(32u64),
+        kill_ring: "",
+        last_was_kill: false,
+        search_match: .None,
+        status_msg: "Welcome to Emax — C-x C-f open, M-x commands, C-x C-c quit",
+        status_is_err: false,
+    }
+}
+
+/// Sets the echo-area message.
+pub fn EditorState.set_status(mut s: EditorState, move msg: str, is_err: bool) {
+    s.status_msg = move msg
+    s.status_is_err = is_err
+}
+
+/// Returns the active gutter column width (0 when line numbers are hidden).
+pub fn EditorState.gutter_width(mut s: EditorState) -> u64 {
+    if !s.show_line_numbers { return 0u64 }
+    let lines = s.buffers[s.active].line_count()
+    std.num.max<u64>(4u64, digit_count(lines) + 2u64)
+}
+
+/// Returns usable `(editor_w, editor_h)` cell dimensions inside the current viewport.
+pub fn EditorState.editor_dims(mut s: EditorState) -> (u64, u64) {
+    let h = if s.viewport_rows > 3u16 { (s.viewport_rows - 3u16).to_u64() } else { 1u64 }
+    let gw = s.gutter_width()
+    let vw = s.viewport_cols.to_u64()
+    let w = if vw > gw { vw - gw } else { 1u64 }
+    (w, h)
+}
+
+/// Whether any open buffer currently has unsaved changes.
+pub fn EditorState.has_dirty_buffer(s: EditorState) -> bool {
+    let n = s.buffers.len()
+    for i in 0..n {
+        if s.buffers[i].is_dirty() { return true }
+    }
+    false
+}
+
+/// Switches to buffer index `idx`, remembering the previous buffer id.
+pub fn EditorState.switch_to_index(mut s: EditorState, idx: u64) {
+    if idx >= s.buffers.len() { return }
+    if idx != s.active {
+        s.prev_buffer_id = s.buffers[s.active].id
+        s.active = idx
+    }
+    s.search_match = .None
+    s.last_was_kill = false
+}
+
+priv fn find_buffer_by_path(buffers: Vec<Buffer>, norm_path: str) -> Option<u64> {
+    let n = buffers.len()
+    for i in 0..n {
+        if buffers[i].path is .Some(p) {
+            if p == norm_path { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn find_buffer_by_id(buffers: Vec<Buffer>, target_id: u64) -> Option<u64> {
+    let n = buffers.len()
+    for i in 0..n {
+        if buffers[i].id == target_id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_initial_untouched_scratch(mut buffers: Vec<Buffer>) -> bool {
+    if buffers.len() != 1u64 { return false }
+    let is_unnamed = buffers[0u64].path is .None
+    is_unnamed && !buffers[0u64].is_dirty() && buffers[0u64].text_len() == 0u64
+}
+
+priv fn alloc_buffer_id(mut s: EditorState) -> u64 {
+    let id = s.next_buffer_id
+    s.next_buffer_id += 1u64
+    id
+}
+
+/// Opens a file into a buffer (or switches to it if already open). Creates an empty buffer bound
+/// to `raw_path` when the file does not exist yet.
+pub fn EditorState.open_path(mut s: EditorState, raw_path: str) needs { std.sys.Fs } {
+    let trimmed = raw_path.trim()
+    if trimmed.len() == 0u64 {
+        s.set_status("Empty path", true)
+        return
+    }
+    let norm = std.path.normalize(trimmed)
+    if find_buffer_by_path(s.buffers, norm) is .Some(existing) {
+        s.switch_to_index(existing)
+        let nm = s.buffers[existing].name.clone()
+        s.set_status("Switched to ${nm}", false)
+        return
+    }
+    let exists = try {
+        std.sys.Fs.exists(norm)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let content = ""
+    let status = "(New file) ${norm}"
+    let is_err = false
+    if exists {
+        let read_ok = false
+        let failed_msg = ""
+        try {
+            let txt = std.sys.Fs.read_text(norm)?
+            content = move txt
+            read_ok = true
+            status = "Opened ${norm}"
+        } catch {
+            std.Malformed { .. } => {
+                try {
+                    let raw = std.sys.Fs.read(norm)?
+                    content = std.text.from_utf8_lossy(raw.view_of())
+                    read_ok = true
+                    status = "Opened ${norm} (lossy UTF-8)"
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        failed_msg = "Cannot open ${norm}: ${io_error_label(kind)}"
+                    },
+                }
+            },
+            std.sys.IoError { kind, .. } => {
+                failed_msg = "Cannot open ${norm}: ${io_error_label(kind)}"
+            },
+        }
+        if !read_ok {
+            s.set_status(move failed_msg, true)
+            return
+        }
+    }
+    let id = alloc_buffer_id(mut s)
+    let base = basename_of(norm)
+    let name = unique_buffer_name(s.buffers, base, .None)
+    let buf = Buffer.new(id, move name, .Some(norm.clone()), move content)
+    if is_initial_untouched_scratch(mut s.buffers) {
+        s.buffers[0u64] = move buf
+        s.active = 0u64
+        s.prev_buffer_id = id
+    } else {
+        s.prev_buffer_id = s.buffers[s.active].id
+        s.buffers.push(move buf)
+        s.active = s.buffers.len() - 1u64
+    }
+    s.search_match = .None
+    s.last_was_kill = false
+    s.set_status(move status, is_err)
+}
+
+/// Loads all command-line file arguments in order, focusing the first opened file.
+pub fn EditorState.load_args(mut s: EditorState, args: Vec<str>) needs { std.sys.Fs } {
+    let n = args.len()
+    if n == 0u64 { return }
+    for i in 0..n {
+        s.open_path(args[i])
+    }
+    if s.buffers.len() > 0u64 {
+        s.active = 0u64
+    }
+}
+
+priv fn write_buffer_to(mut s: EditorState, idx: u64, raw_path: str) -> bool needs { std.sys.Fs } {
+    let norm = std.path.normalize(raw_path.trim())
+    if norm.len() == 0u64 {
+        s.set_status("Empty save path", true)
+        return false
+    }
+    let data = s.buffers[idx].text_for_save()
+    let lines = s.buffers[idx].line_count()
+    let err_msg = ""
+    let ok = try {
+        std.sys.write_text(norm, data)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            err_msg = "Save failed for ${norm}: ${io_error_label(kind)}"
+            false
+        },
+    }
+    if !ok {
+        s.set_status(move err_msg, true)
+        return false
+    }
+    let base = basename_of(norm)
+    let new_name = unique_buffer_name(s.buffers, base, .Some(idx))
+    s.buffers[idx].mark_saved(norm, move new_name)
+    s.set_status("Wrote ${norm} (${lines} lines)", false)
+    true
+}
+
+/// Saves the active buffer if it has a path, otherwise opens the `WriteFile` prompt.
+pub fn EditorState.save_active(mut s: EditorState) -> bool needs { std.sys.Fs } {
+    let path_opt: Option<str> = match s.buffers[s.active].path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    match move path_opt {
+        .Some(p) => write_buffer_to(mut s, s.active, p),
+        .None => {
+            s.open_write_file_prompt()
+            false
+        },
+    }
+}
+
+/// Saves the active buffer to `raw_path` and updates its path, name, and language hint.
+pub fn EditorState.save_active_as(mut s: EditorState, raw_path: str) -> bool needs { std.sys.Fs } {
+    write_buffer_to(mut s, s.active, raw_path)
+}
+
+/// Saves all modified buffers that already have file paths (`C-x s`).
+pub fn EditorState.save_all_modified(mut s: EditorState) needs { std.sys.Fs } {
+    let saved = 0u64
+    let unnamed = 0u64
+    let failed = 0u64
+    let n = s.buffers.len()
+    for i in 0..n {
+        if !s.buffers[i].is_dirty() { continue }
+        let p_opt: Option<str> = match s.buffers[i].path {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        }
+        match move p_opt {
+            .Some(p) => {
+                if write_buffer_to(mut s, i, p) {
+                    saved += 1u64
+                } else {
+                    failed += 1u64
+                }
+            },
+            .None => {
+                unnamed += 1u64
+            },
+        }
+    }
+    if failed > 0u64 {
+        s.set_status("Saved ${saved}; ${failed} failed", true)
+    } else if saved == 0u64 && unnamed == 0u64 {
+        s.set_status("(No files need saving)", false)
+    } else if unnamed > 0u64 {
+        s.set_status("Saved ${saved} buffer(s); ${unnamed} unnamed unsaved", false)
+    } else {
+        s.set_status("Saved ${saved} buffer(s)", false)
+    }
+}
+
+priv fn revert_active_buffer(mut s: EditorState) needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.buffers[s.active].path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let .Some(p) = move p_opt else {
+        s.set_status("Buffer has no file on disk", true)
+        return
+    }
+    let ok = false
+    let content = ""
+    let err_msg = ""
+    try {
+        content = std.sys.Fs.read_text(p)?
+        ok = true
+    } catch {
+        std.Malformed { .. } => {
+            try {
+                let raw = std.sys.Fs.read(p)?
+                content = std.text.from_utf8_lossy(raw.view_of())
+                ok = true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    err_msg = "Revert failed: ${io_error_label(kind)}"
+                },
+            }
+        },
+        std.sys.IoError { kind, .. } => {
+            err_msg = "Revert failed: ${io_error_label(kind)}"
+        },
+    }
+    if !ok {
+        s.set_status(move err_msg, true)
+        return
+    }
+    s.buffers[s.active].replace_all_from_disk(move content)
+    s.set_status("Reverted ${p}", false)
+}
+
+/// Creates and switches to a new empty buffer named `raw_name`.
+pub fn EditorState.create_named_buffer(mut s: EditorState, raw_name: str) {
+    let base = if raw_name.trim().len() == 0u64 { "*untitled*" } else { raw_name.trim() }
+    let name = unique_buffer_name(s.buffers, base, .None)
+    let id = alloc_buffer_id(mut s)
+    s.prev_buffer_id = s.buffers[s.active].id
+    s.buffers.push(Buffer.new(id, move name, .None, ""))
+    s.active = s.buffers.len() - 1u64
+    s.search_match = .None
+    s.last_was_kill = false
+    let nm = s.buffers[s.active].name.clone()
+    s.set_status("New buffer ${nm}", false)
+}
+
+/// Force-kills the active buffer, recreating `*scratch*` if it was the last open buffer.
+pub fn EditorState.kill_active_buffer_force(mut s: EditorState) {
+    let idx = s.active
+    let killed_name = s.buffers[idx].name.clone()
+    let prev_id = s.prev_buffer_id
+    if s.buffers.len() <= 1u64 {
+        let id = alloc_buffer_id(mut s)
+        s.buffers[0u64] = Buffer.new(id, "*scratch*", .None, "")
+        s.active = 0u64
+        s.prev_buffer_id = id
+    } else {
+        let _ = try { std.Vec.remove<Buffer>(mut s.buffers, idx)? } catch { std.NotFound {} => Buffer.new(0u64, "", .None, "") }
+        let target = match find_buffer_by_id(s.buffers, prev_id) {
+            .Some(pi) => pi,
+            .None => if idx >= s.buffers.len() { s.buffers.len() - 1u64 } else { idx },
+        }
+        s.active = target
+        s.prev_buffer_id = s.buffers[target].id
+    }
+    s.search_match = .None
+    s.last_was_kill = false
+    s.set_status("Killed ${killed_name}", false)
+}
+
+priv fn cycle_buffer(mut s: EditorState, forward: bool) {
+    let n = s.buffers.len()
+    if n <= 1u64 { return }
+    let next = if forward {
+        (s.active + 1u64) % n
+    } else {
+        (s.active + n - 1u64) % n
+    }
+    s.switch_to_index(next)
+    let nm = s.buffers[next].name.clone()
+    s.set_status("${nm}", false)
+}
+
+priv fn sort_scored_indices(mut out: Vec<u64>, scores: Vec<i64>) {
+    let m = out.len()
+    if m <= 1u64 { return }
+    let tmp = Vec.filled<u64>(m, 0u64)
+    let width = 1u64
+    while width < m {
+        let left = 0u64
+        while left < m {
+            let mid = if m - left > width { left + width } else { m }
+            let right = if m - mid > width { mid + width } else { m }
+            let i = left
+            let j = mid
+            let k = left
+            while i < mid && j < right {
+                if scores[out[i]] >= scores[out[j]] {
+                    tmp[k] = out[i]
+                    i += 1u64
+                } else {
+                    tmp[k] = out[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { tmp[k] = out[i]; i += 1u64; k += 1u64 }
+            while j < right { tmp[k] = out[j]; j += 1u64; k += 1u64 }
+            left = right
+        }
+        for p in 0..m { out[p] = tmp[p] }
+        width *= 2u64
+    }
+}
+
+priv fn str_cmp_ci(a: str, b: str) -> i32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let min_n = std.num.min<u64>(ab.len(), bb.len())
+    for i in 0..min_n {
+        let la = ascii_lower_byte(ab[i])
+        let lb = ascii_lower_byte(bb[i])
+        if la < lb { return -1i32 }
+        if la > lb { return 1i32 }
+    }
+    if ab.len() < bb.len() { -1i32 }
+    else if ab.len() > bb.len() { 1i32 }
+    else { 0i32 }
+}
+
+priv fn candidate_comes_first(a: FileCandidate, b: FileCandidate) -> bool {
+    if a.is_dir && !b.is_dir { return true }
+    if !a.is_dir && b.is_dir { return false }
+    str_cmp_ci(a.name, b.name) <= 0i32
+}
+
+priv fn load_file_dir(mut s: EditorState, dir: str) needs { std.sys.Fs } {
+    let norm_dir = if dir.len() == 0u64 { "." } else { std.path.normalize(dir) }
+    s.file_dir = norm_dir.clone()
+    s.file_entries.clear()
+    let raw = try {
+        std.sys.Fs.list(norm_dir)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+    }
+    let collected = Vec.with_capacity<FileCandidate>(raw.len())
+    for i in 0..raw.len() {
+        let is_dir = raw[i].kind is .Dir
+        collected.push(FileCandidate { name: raw[i].name.clone(), is_dir })
+    }
+    // Sort dirs first, then files alphabetically.
+    let cn = collected.len()
+    if cn > 1u64 {
+        let order = Vec.with_capacity<u64>(cn)
+        for i in 0..cn { order.push(i) }
+        let width = 1u64
+        let tmp = Vec.filled<u64>(cn, 0u64)
+        while width < cn {
+            let left = 0u64
+            while left < cn {
+                let mid = if cn - left > width { left + width } else { cn }
+                let right = if cn - mid > width { mid + width } else { cn }
+                let a = left
+                let b = mid
+                let k = left
+                while a < mid && b < right {
+                    if candidate_comes_first(collected[order[a]], collected[order[b]]) {
+                        tmp[k] = order[a]; a += 1u64
+                    } else {
+                        tmp[k] = order[b]; b += 1u64
+                    }
+                    k += 1u64
+                }
+                while a < mid { tmp[k] = order[a]; a += 1u64; k += 1u64 }
+                while b < right { tmp[k] = order[b]; b += 1u64; k += 1u64 }
+                left = right
+            }
+            for p in 0..cn { order[p] = tmp[p] }
+            width *= 2u64
+        }
+        if norm_dir != "/" {
+            s.file_entries.push(FileCandidate { name: "..", is_dir: true })
+        }
+        for i in 0..cn {
+            let idx = order[i]
+            s.file_entries.push(FileCandidate { name: collected[idx].name.clone(), is_dir: collected[idx].is_dir })
+        }
+    } else {
+        if norm_dir != "/" {
+            s.file_entries.push(FileCandidate { name: "..", is_dir: true })
+        }
+        for i in 0..cn {
+            s.file_entries.push(FileCandidate { name: collected[i].name.clone(), is_dir: collected[i].is_dir })
+        }
+    }
+}
+
+priv fn split_dir_query(raw: str) -> (str, str, str) {
+    let bs: [u8] = raw
+    let n = bs.len()
+    match std.bytes.rfind_byte(bs, '/') {
+        .Some(slash) => {
+            let dir_part = if slash == 0u64 { "/" } else { raw[0u64..slash].clone() }
+            let prefix = raw[0u64..slash + 1u64].clone()
+            let query = if slash + 1u64 < n { raw[slash + 1u64..n].clone() } else { "" }
+            (dir_part, prefix, query)
+        },
+        .None => (".", "", raw.clone()),
+    }
+}
+
+priv fn ensure_trailing_slash(dir: str) -> str {
+    if dir.len() == 0u64 || dir == "." { return "" }
+    if dir == "/" { return "/" }
+    if dir.ends_with("/") { dir.clone() } else { "${dir}/" }
+}
+
+priv fn join_dir_name(dir: str, name: str) -> str {
+    if dir == "." || dir.len() == 0u64 {
+        std.path.normalize(name)
+    } else {
+        std.path.normalize(std.path.join(dir, name))
+    }
+}
+
+/// Refreshes `s.palette_matches` for the active modal overlay (`CommandPalette`, `SwitchBuffer`,
+/// or `FindFile`).
+pub fn EditorState.refresh_matches(mut s: EditorState) {
+    let q = s.prompt_input.text()
+    match s.overlay {
+        .CommandPalette => {
+            tui.filter_commands(s.palette_cmds, q, mut s.palette_matches)
+        },
+        .SwitchBuffer => {
+            s.palette_matches.clear()
+            let n = s.buffers.len()
+            if q.len() == 0u64 {
+                let prev_id = s.prev_buffer_id
+                let active_id = s.buffers[s.active].id
+                if prev_id != active_id {
+                    if find_buffer_by_id(s.buffers, prev_id) is .Some(pi) {
+                        s.palette_matches.push(pi)
+                    }
+                }
+                for i in 0..n {
+                    if i != s.active && s.buffers[i].id != prev_id {
+                        s.palette_matches.push(i)
+                    }
+                }
+                s.palette_matches.push(s.active)
+            } else {
+                let scores = Vec.filled<i64>(n, 0i64)
+                for i in 0..n {
+                    if tui.fuzzy_score(q, s.buffers[i].name) is .Some(sc) {
+                        scores[i] = sc
+                        s.palette_matches.push(i)
+                    } else if s.buffers[i].path is .Some(p) {
+                        if tui.fuzzy_score(q, p) is .Some(sc2) {
+                            scores[i] = sc2 - 64i64
+                            s.palette_matches.push(i)
+                        }
+                    }
+                }
+                sort_scored_indices(mut s.palette_matches, scores)
+            }
+        },
+        .FindFile => {
+            s.palette_matches.clear()
+            let (_dp, _pfx, name_q) = split_dir_query(q)
+            let n = s.file_entries.len()
+            if name_q.len() == 0u64 {
+                for i in 0..n { s.palette_matches.push(i) }
+            } else {
+                let scores = Vec.filled<i64>(n, 0i64)
+                for i in 0..n {
+                    if tui.fuzzy_score(name_q, s.file_entries[i].name) is .Some(sc) {
+                        let bonus = if s.file_entries[i].is_dir { 1i64 } else { 0i64 }
+                        scores[i] = sc * 2i64 + bonus
+                        s.palette_matches.push(i)
+                    }
+                }
+                sort_scored_indices(mut s.palette_matches, scores)
+            }
+        },
+        _ => {
+            s.palette_matches.clear()
+        },
+    }
+    if s.palette_matches.len() == 0u64 {
+        s.palette_selected = 0u64
+    } else if s.palette_selected >= s.palette_matches.len() {
+        s.palette_selected = s.palette_matches.len() - 1u64
+    }
+}
+
+/// Opens the Sublime-style `M-x` command palette.
+pub fn EditorState.open_command_palette(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .CommandPalette
+    s.prompt_input.clear()
+    s.palette_selected = 0u64
+    s.refresh_matches()
+}
+
+/// Opens the `C-x b` fuzzy buffer switcher.
+pub fn EditorState.open_buffer_switcher(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .SwitchBuffer
+    s.prompt_input.clear()
+    s.palette_selected = 0u64
+    s.refresh_matches()
+}
+
+/// Opens the `C-x C-f` fuzzy file picker seeded from the active buffer's directory.
+pub fn EditorState.open_find_file(mut s: EditorState) needs { std.sys.Fs } {
+    s.prefix = .None
+    s.overlay = .FindFile
+    let start_dir = match s.buffers[s.active].path {
+        .Some(p) => try { std.path.parent(p)? } catch { std.NotFound {} => "." },
+        .None => ".",
+    }
+    let dir_use = if start_dir.len() == 0u64 { "." } else { start_dir }
+    load_file_dir(mut s, dir_use)
+    let seed = ensure_trailing_slash(dir_use)
+    s.prompt_input.set_text(move seed)
+    s.palette_selected = 0u64
+    s.refresh_matches()
+}
+
+/// Opens the `C-x C-w` save-as bottom minibuffer prompt.
+pub fn EditorState.open_write_file_prompt(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .WriteFile
+    let seed = match s.buffers[s.active].path {
+        .Some(p) => p.clone(),
+        .None => "",
+    }
+    s.prompt_input.set_text(move seed)
+}
+
+/// Opens the `M-g g` goto-line bottom minibuffer prompt.
+pub fn EditorState.open_goto_line_prompt(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .GotoLine
+    s.prompt_input.clear()
+}
+
+/// Opens `C-s` / `C-r` incremental search.
+pub fn EditorState.open_isearch(mut s: EditorState, forward: bool) {
+    s.prefix = .None
+    let oc = s.buffers[s.active].caret
+    let os = s.buffers[s.active].scroll_y
+    s.overlay = .ISearch { forward, origin_caret: oc, origin_scroll: os }
+    s.prompt_input.clear()
+    s.search_match = .None
+}
+
+priv fn update_isearch(mut s: EditorState, forward: bool, start_at: u64) {
+    let q = s.prompt_input.text()
+    if q.len() == 0u64 {
+        s.search_match = .None
+        return
+    }
+    let hit = if forward {
+        s.buffers[s.active].search_forward(q, start_at)
+    } else {
+        s.buffers[s.active].search_backward(q, start_at)
+    }
+    match hit {
+        .Some(pos) => {
+            s.search_match = .Some((pos, pos + q.len()))
+            s.buffers[s.active].caret = pos
+            let (ew, eh) = s.editor_dims()
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+            s.set_status("", false)
+        },
+        .None => {
+            s.search_match = .None
+            s.set_status("Failing I-search: ${q}", true)
+        },
+    }
+}
+
+priv fn close_overlay(mut s: EditorState) {
+    s.overlay = .None
+    s.prefix = .None
+    s.search_match = .None
+    s.palette_matches.clear()
+    s.palette_selected = 0u64
+}
+
+priv fn cancel_all(mut s: EditorState) {
+    if s.overlay is .ISearch { origin_caret, origin_scroll, .. } {
+        s.buffers[s.active].caret = origin_caret
+        s.buffers[s.active].scroll_y = origin_scroll
+        let (ew, eh) = s.editor_dims()
+        s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+    }
+    close_overlay(mut s)
+    s.buffers[s.active].clear_mark()
+    s.last_was_kill = false
+    s.set_status("Quit", false)
+}
+
+priv fn record_kill(mut s: EditorState, move text: str) {
+    if s.last_was_kill {
+        s.kill_ring.push(text)
+    } else {
+        s.kill_ring = move text
+    }
+    s.last_was_kill = true
+}
+
+priv fn request_quit(mut s: EditorState) -> tui.Action {
+    if s.has_dirty_buffer() {
+        s.prefix = .None
+        s.overlay = .ConfirmQuit
+        s.set_status("Modified buffers exist; exit anyway? (y/n)", false)
+        .Redraw
+    } else {
+        .Quit
+    }
+}
+
+priv fn request_kill_buffer(mut s: EditorState) {
+    if s.buffers[s.active].is_dirty() {
+        s.prefix = .None
+        s.overlay = .ConfirmKillBuffer
+        let nm = s.buffers[s.active].name.clone()
+        s.set_status("Buffer ${nm} modified; kill anyway? (y/n)", false)
+    } else {
+        s.kill_active_buffer_force()
+    }
+}
+
+/// Executes a command from the `M-x` palette.
+pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Action needs { std.sys.Fs } {
+    close_overlay(mut s)
+    let (_ew, eh) = s.editor_dims()
+    match cmd {
+        .FindFile => { s.open_find_file(); .Redraw },
+        .SaveBuffer => { let _ = s.save_active(); .Redraw },
+        .WriteFile => { s.open_write_file_prompt(); .Redraw },
+        .SaveSomeBuffers => { s.save_all_modified(); .Redraw },
+        .RevertBuffer => { revert_active_buffer(mut s); .Redraw },
+        .SwitchBuffer => { s.open_buffer_switcher(); .Redraw },
+        .KillBuffer => { request_kill_buffer(mut s); .Redraw },
+        .NewBuffer => { s.create_named_buffer("*untitled*"); .Redraw },
+        .NextBuffer => { cycle_buffer(mut s, true); .Redraw },
+        .PrevBuffer => { cycle_buffer(mut s, false); .Redraw },
+        .GotoLine => { s.open_goto_line_prompt(); .Redraw },
+        .ISearchForward => { s.open_isearch(true); .Redraw },
+        .ISearchBackward => { s.open_isearch(false); .Redraw },
+        .BeginningOfBuffer => { s.buffers[s.active].move_buffer_start(); .Redraw },
+        .EndOfBuffer => { s.buffers[s.active].move_buffer_end(); .Redraw },
+        .Recenter => { s.buffers[s.active].recenter(eh); .Redraw },
+        .MarkWholeBuffer => { s.buffers[s.active].mark_whole_buffer(); s.set_status("Mark set", false); .Redraw },
+        .Undo => {
+            if s.buffers[s.active].undo() { s.set_status("Undo", false) } else { s.set_status("No further undo", false) }
+            .Redraw
+        },
+        .Redo => {
+            if s.buffers[s.active].redo() { s.set_status("Redo", false) } else { s.set_status("No further redo", false) }
+            .Redraw
+        },
+        .KillLine => {
+            if s.buffers[s.active].kill_line() is .Some(k) { record_kill(mut s, move k) }
+            .Redraw
+        },
+        .Yank => {
+            if s.kill_ring.len() > 0u64 {
+                let _ = s.buffers[s.active].insert_text(s.kill_ring)
+                s.last_was_kill = false
+            }
+            .Redraw
+        },
+        .ToggleLineNumbers => {
+            s.show_line_numbers = !s.show_line_numbers
+            s.set_status(if s.show_line_numbers { "Line numbers on" } else { "Line numbers off" }, false)
+            .Redraw
+        },
+        .ToggleTheme => {
+            s.theme_mode = match s.theme_mode {
+                .Dark => .Light,
+                .Light => .Dark,
+            }
+            s.set_status(match s.theme_mode { .Dark => "Theme: Dark", .Light => "Theme: Light" }, false)
+            .Redraw
+        },
+        .Quit => request_quit(mut s),
+    }
+}
+
+priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action needs { std.sys.Fs } {
+    match s.overlay {
+        .CommandPalette => {
+            if match_pos >= s.palette_matches.len() { close_overlay(mut s); return .Redraw }
+            let cmd_idx = s.palette_matches[match_pos]
+            if cmd_idx >= s.palette_cmds.len() { close_overlay(mut s); return .Redraw }
+            let id = s.palette_cmds[cmd_idx].id
+            if command_from_id(id) is .Some(cmd) {
+                s.execute_command(cmd)
+            } else {
+                close_overlay(mut s)
+                .Redraw
+            }
+        },
+        .SwitchBuffer => {
+            if match_pos < s.palette_matches.len() {
+                let bi = s.palette_matches[match_pos]
+                close_overlay(mut s)
+                s.switch_to_index(bi)
+                let nm = s.buffers[bi].name.clone()
+                s.set_status("Switched to ${nm}", false)
+            } else {
+                let typed = s.prompt_input.text()
+                close_overlay(mut s)
+                if typed.trim().len() > 0u64 {
+                    s.create_named_buffer(typed)
+                }
+            }
+            .Redraw
+        },
+        .FindFile => {
+            let typed = s.prompt_input.text()
+            if match_pos < s.palette_matches.len() {
+                let ei = s.palette_matches[match_pos]
+                let is_dir = s.file_entries[ei].is_dir
+                let name = s.file_entries[ei].name.clone()
+                let target = join_dir_name(s.file_dir, name)
+                if is_dir {
+                    load_file_dir(mut s, target)
+                    let seed = ensure_trailing_slash(s.file_dir)
+                    s.prompt_input.set_text(move seed)
+                    s.palette_selected = 0u64
+                    s.refresh_matches()
+                    .Redraw
+                } else {
+                    close_overlay(mut s)
+                    s.open_path(target)
+                    .Redraw
+                }
+            } else {
+                close_overlay(mut s)
+                if typed.trim().len() > 0u64 {
+                    s.open_path(typed)
+                }
+                .Redraw
+            }
+        },
+        _ => .Redraw,
+    }
+}
+
+priv fn tab_complete_find_file(mut s: EditorState) needs { std.sys.Fs } {
+    if s.palette_matches.len() == 0u64 || s.palette_selected >= s.palette_matches.len() { return }
+    let ei = s.palette_matches[s.palette_selected]
+    let is_dir = s.file_entries[ei].is_dir
+    let name = s.file_entries[ei].name.clone()
+    let target = join_dir_name(s.file_dir, name)
+    if is_dir {
+        load_file_dir(mut s, target)
+        let seed = ensure_trailing_slash(s.file_dir)
+        s.prompt_input.set_text(move seed)
+    } else {
+        s.prompt_input.set_text(move target)
+    }
+    s.palette_selected = 0u64
+    s.refresh_matches()
+}
+
+priv fn handle_confirm_key(mut s: EditorState, code: u32, key: u32, mods: u8, kill_buf: bool) -> tui.Action {
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        cancel_all(mut s)
+        return .Redraw
+    }
+    let m = mod_bits(mods)
+    if m == 0u8 && (code == 'y' || code == 'Y') {
+        close_overlay(mut s)
+        if kill_buf {
+            s.kill_active_buffer_force()
+            return .Redraw
+        } else {
+            return .Quit
+        }
+    }
+    if m == 0u8 && (code == 'n' || code == 'N') {
+        close_overlay(mut s)
+        s.set_status("Canceled", false)
+        return .Redraw
+    }
+    .Redraw
+}
+
+priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    if is_ctrl(code, key, mods, 'c') {
+        s.set_status("Use C-x C-c to exit", false)
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'g') {
+        cancel_all(mut s)
+        return .Redraw
+    }
+    match s.overlay {
+        .ConfirmQuit => return handle_confirm_key(mut s, code, key, mods, false),
+        .ConfirmKillBuffer => return handle_confirm_key(mut s, code, key, mods, true),
+        .CommandPalette | .SwitchBuffer | .FindFile => {
+            if code == terminal.KEY_ESCAPE {
+                cancel_all(mut s)
+                return .Redraw
+            }
+            if is_ctrl(code, key, mods, 'n') || (code == terminal.KEY_DOWN && mod_bits(mods) == 0u8) {
+                let n = s.palette_matches.len()
+                if n > 0u64 { s.palette_selected = (s.palette_selected + 1u64) % n }
+                return .Redraw
+            }
+            if is_ctrl(code, key, mods, 'p') || (code == terminal.KEY_UP && mod_bits(mods) == 0u8) {
+                let n = s.palette_matches.len()
+                if n > 0u64 { s.palette_selected = (s.palette_selected + n - 1u64) % n }
+                return .Redraw
+            }
+            if code == terminal.KEY_TAB && (s.overlay is .FindFile) {
+                tab_complete_find_file(mut s)
+                return .Redraw
+            }
+            let act = s.prompt_input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
+            match act {
+                .Cancel => { cancel_all(mut s); return .Redraw },
+                .Submit => return submit_palette_row(mut s, s.palette_selected),
+                .Changed => {
+                    if s.overlay is .FindFile {
+                        let (dp, _pfx, _nq) = split_dir_query(s.prompt_input.text())
+                        if std.path.normalize(dp) != s.file_dir {
+                            load_file_dir(mut s, dp)
+                        }
+                    }
+                    s.palette_selected = 0u64
+                    s.refresh_matches()
+                    return .Redraw
+                },
+                .None => return .Redraw,
+            }
+        },
+        .WriteFile => {
+            let act = s.prompt_input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
+            match act {
+                .Cancel => { cancel_all(mut s); return .Redraw },
+                .Submit => {
+                    let path = s.prompt_input.text()
+                    close_overlay(mut s)
+                    let _ = s.save_active_as(path)
+                    return .Redraw
+                },
+                _ => return .Redraw,
+            }
+        },
+        .GotoLine => {
+            let act = s.prompt_input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
+            match act {
+                .Cancel => { cancel_all(mut s); return .Redraw },
+                .Submit => {
+                    let raw = s.prompt_input.text().trim()
+                    close_overlay(mut s)
+                    let parsed: Option<u64> = try {
+                        .Some(std.num.parse_u64(raw)?)
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => .None,
+                    }
+                    if parsed is .Some(ln) {
+                        s.buffers[s.active].goto_line(ln)
+                        let (ew, eh) = s.editor_dims()
+                        s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+                        s.set_status("Line ${ln}", false)
+                    } else {
+                        s.set_status("Invalid line number: ${raw}", true)
+                    }
+                    return .Redraw
+                },
+                _ => return .Redraw,
+            }
+        },
+        .ISearch { forward, origin_caret, origin_scroll } => {
+            if is_ctrl(code, key, mods, 's') {
+                let start = match s.search_match {
+                    .Some((lo, _hi)) => lo + 1u64,
+                    .None => s.buffers[s.active].caret,
+                }
+                s.overlay = .ISearch { forward: true, origin_caret, origin_scroll }
+                update_isearch(mut s, true, start)
+                return .Redraw
+            }
+            if is_ctrl(code, key, mods, 'r') {
+                let start = match s.search_match {
+                    .Some((lo, _hi)) => lo.saturating_sub(1u64),
+                    .None => s.buffers[s.active].caret,
+                }
+                s.overlay = .ISearch { forward: false, origin_caret, origin_scroll }
+                update_isearch(mut s, false, start)
+                return .Redraw
+            }
+            let act = s.prompt_input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
+            match act {
+                .Cancel => { cancel_all(mut s); return .Redraw },
+                .Submit => {
+                    close_overlay(mut s)
+                    return .Redraw
+                },
+                .Changed => {
+                    update_isearch(mut s, forward, origin_caret)
+                    return .Redraw
+                },
+                .None => return .Redraw,
+            }
+        },
+        .None => .Redraw,
+    }
+}
+
+priv fn handle_ctrl_x_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    s.prefix = .None
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        s.set_status("Quit", false)
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'c') {
+        return request_quit(mut s)
+    }
+    if is_ctrl(code, key, mods, 's') {
+        let _ = s.save_active()
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'f') {
+        s.open_find_file()
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'w') {
+        s.open_write_file_prompt()
+        return .Redraw
+    }
+    let m = mod_bits(mods)
+    if m == 0u8 && code == 's' {
+        s.save_all_modified()
+        return .Redraw
+    }
+    if m == 0u8 && code == 'b' {
+        s.open_buffer_switcher()
+        return .Redraw
+    }
+    if m == 0u8 && code == 'k' {
+        request_kill_buffer(mut s)
+        return .Redraw
+    }
+    if m == 0u8 && code == 'h' {
+        s.buffers[s.active].mark_whole_buffer()
+        s.set_status("Mark set", false)
+        return .Redraw
+    }
+    if m == 0u8 && code == terminal.KEY_RIGHT {
+        cycle_buffer(mut s, true)
+        return .Redraw
+    }
+    if m == 0u8 && code == terminal.KEY_LEFT {
+        cycle_buffer(mut s, false)
+        return .Redraw
+    }
+    s.set_status("Unknown C-x binding", true)
+    .Redraw
+}
+
+priv fn handle_meta_g_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action {
+    s.prefix = .None
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        s.set_status("Quit", false)
+        return .Redraw
+    }
+    if (mod_bits(mods) == 0u8 && (code == 'g' || code == 'G')) || is_alt(code, key, mods, 'g') {
+        s.open_goto_line_prompt()
+        return .Redraw
+    }
+    s.set_status("Unknown M-g binding", true)
+    .Redraw
+}
+
+priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action {
+    if is_ctrl(code, key, mods, 'g') {
+        cancel_all(mut s)
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'c') {
+        s.last_was_kill = false
+        s.set_status("Use C-x C-c to exit", false)
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'x') {
+        s.prefix = .CtrlX
+        s.status_msg = "C-x-"
+        s.status_is_err = false
+        return .Redraw
+    }
+    if is_alt(code, key, mods, 'x') {
+        s.open_command_palette()
+        return .Redraw
+    }
+    if is_alt(code, key, mods, 'g') {
+        s.prefix = .MetaG
+        s.status_msg = "M-g-"
+        s.status_is_err = false
+        return .Redraw
+    }
+    if code == terminal.KEY_ESCAPE && mod_bits(mods) == 0u8 {
+        s.prefix = .Esc
+        s.status_msg = "ESC-"
+        s.status_is_err = false
+        return .Redraw
+    }
+
+    let (ew, eh) = s.editor_dims()
+    let wm = s.width_method
+    let m = mod_bits(mods)
+    let is_kill = false
+    let handled = true
+
+    if is_ctrl(code, key, mods, 'f') || (code == terminal.KEY_RIGHT && m == 0u8) {
+        s.buffers[s.active].move_forward_char()
+    } else if is_ctrl(code, key, mods, 'b') || (code == terminal.KEY_LEFT && m == 0u8) {
+        s.buffers[s.active].move_backward_char()
+    } else if is_ctrl(code, key, mods, 'n') || (code == terminal.KEY_DOWN && m == 0u8) {
+        s.buffers[s.active].move_next_line(wm)
+    } else if is_ctrl(code, key, mods, 'p') || (code == terminal.KEY_UP && m == 0u8) {
+        s.buffers[s.active].move_prev_line(wm)
+    } else if is_ctrl(code, key, mods, 'a') || (code == terminal.KEY_HOME && m == 0u8) {
+        s.buffers[s.active].move_line_start()
+    } else if is_ctrl(code, key, mods, 'e') || (code == terminal.KEY_END && m == 0u8) {
+        s.buffers[s.active].move_line_end()
+    } else if is_alt(code, key, mods, 'f') {
+        s.buffers[s.active].move_forward_word()
+    } else if is_alt(code, key, mods, 'b') {
+        s.buffers[s.active].move_backward_word()
+    } else if is_ctrl(code, key, mods, 'v') || (code == terminal.KEY_PAGE_DOWN && m == 0u8) {
+        s.buffers[s.active].move_page_down(eh, wm)
+    } else if is_alt(code, key, mods, 'v') || (code == terminal.KEY_PAGE_UP && m == 0u8) {
+        s.buffers[s.active].move_page_up(eh, wm)
+    } else if is_alt_lt(code, mods) {
+        s.buffers[s.active].move_buffer_start()
+    } else if is_alt_gt(code, mods) {
+        s.buffers[s.active].move_buffer_end()
+    } else if is_ctrl(code, key, mods, 'l') {
+        s.buffers[s.active].recenter(eh)
+    } else if is_ctrl(code, key, mods, 's') {
+        s.open_isearch(true)
+        return .Redraw
+    } else if is_ctrl(code, key, mods, 'r') {
+        s.open_isearch(false)
+        return .Redraw
+    } else if is_ctrl_space(code, key, mods) {
+        s.buffers[s.active].set_mark()
+        s.set_status("Mark set", false)
+    } else if is_ctrl(code, key, mods, 'k') {
+        is_kill = true
+        if s.buffers[s.active].kill_line() is .Some(k) {
+            record_kill(mut s, move k)
+        }
+    } else if is_alt(code, key, mods, 'd') {
+        is_kill = true
+        if s.buffers[s.active].kill_word_forward() is .Some(k) {
+            record_kill(mut s, move k)
+        }
+    } else if code == terminal.KEY_BACKSPACE && m == terminal.MOD_ALT {
+        is_kill = true
+        if s.buffers[s.active].kill_word_backward() is .Some(k) {
+            record_kill(mut s, move k)
+        }
+    } else if is_ctrl(code, key, mods, 'w') {
+        if s.buffers[s.active].kill_region() is .Some(k) {
+            is_kill = true
+            s.kill_ring = move k
+            s.last_was_kill = true
+        } else {
+            s.set_status("No region active", false)
+        }
+    } else if is_alt(code, key, mods, 'w') {
+        if s.buffers[s.active].copy_region() is .Some(k) {
+            s.kill_ring = move k
+            s.set_status("Region copied", false)
+        } else {
+            s.set_status("No region active", false)
+        }
+    } else if is_ctrl(code, key, mods, 'y') {
+        if s.kill_ring.len() > 0u64 {
+            let _ = s.buffers[s.active].insert_text(s.kill_ring)
+        }
+    } else if is_ctrl(code, key, mods, 'o') {
+        let _ = s.buffers[s.active].insert_open_line()
+    } else if is_ctrl(code, key, mods, 'd') || (code == terminal.KEY_DELETE && m == 0u8) {
+        let _ = s.buffers[s.active].delete_forward_char()
+    } else if code == terminal.KEY_BACKSPACE && m == 0u8 {
+        let _ = s.buffers[s.active].delete_backward_char()
+    } else if is_ctrl_undo(code, key, mods) {
+        if s.buffers[s.active].undo() { s.set_status("Undo", false) } else { s.set_status("No further undo", false) }
+    } else if is_alt_redo(code, key, mods) {
+        if s.buffers[s.active].redo() { s.set_status("Redo", false) } else { s.set_status("No further redo", false) }
+    } else if code == terminal.KEY_ENTER && m == 0u8 {
+        let _ = s.buffers[s.active].insert_text("\n")
+    } else if code == terminal.KEY_TAB && m == 0u8 {
+        let _ = s.buffers[s.active].insert_text("    ")
+    } else if is_printable_scalar(code, mods) {
+        let ch = std.text.from_scalar(code)
+        let _ = s.buffers[s.active].insert_text(ch)
+        s.status_msg = ""
+        s.status_is_err = false
+    } else {
+        handled = false
+    }
+
+    if !is_kill { s.last_was_kill = false }
+    if handled && s.overlay is .None {
+        s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+    }
+    .Redraw
+}
+
+/// Dispatches a single key press event (ignoring releases).
+pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs } {
+    if kind == terminal.KEY_RELEASE { return .None }
+    if !(s.overlay is .None) {
+        return handle_overlay_key(mut s, code, key, mods)
+    }
+    match s.prefix {
+        .CtrlX => handle_ctrl_x_key(mut s, code, key, mods),
+        .MetaG => handle_meta_g_key(mut s, code, key, mods),
+        .Esc => {
+            s.prefix = .None
+            if code == terminal.KEY_ESCAPE || is_ctrl(code, key, mods, 'g') {
+                s.set_status("Quit", false)
+                .Redraw
+            } else {
+                handle_normal_key(mut s, code, key, mods | terminal.MOD_ALT)
+            }
+        },
+        .None => handle_normal_key(mut s, code, key, mods),
+    }
+}
+
+/// Handles a routed widget message from `view.blood`.
+pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.sys.Fs } {
+    match msg {
+        .SwitchTab { idx } => {
+            if s.overlay is .None {
+                s.switch_to_index(idx)
+            }
+            .Redraw
+        },
+        .RunPaletteRow { row } => submit_palette_row(mut s, row),
+        .DismissOverlay => {
+            cancel_all(mut s)
+            .Redraw
+        },
+    }
+}
+
+priv fn handle_paste(mut s: EditorState, raw: str) -> tui.Action {
+    let keep_nl = s.overlay is .None
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    terminal.push_sanitized(mut b, raw, keep_nl)
+    let clean = std.bytes.Bytes.into_str_lossy(move b)
+    if clean.len() == 0u64 { return .Redraw }
+    match s.overlay {
+        .None => {
+            let _ = s.buffers[s.active].insert_text(clean)
+            let (ew, eh) = s.editor_dims()
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+            s.last_was_kill = false
+        },
+        .CommandPalette | .SwitchBuffer | .FindFile => {
+            let _ = s.prompt_input.paste(clean)
+            s.palette_selected = 0u64
+            s.refresh_matches()
+        },
+        .WriteFile | .GotoLine => {
+            let _ = s.prompt_input.paste(clean)
+        },
+        .ISearch { forward, origin_caret, origin_scroll } => {
+            let _ = s.prompt_input.paste(clean)
+            update_isearch(mut s, forward, origin_caret)
+        },
+        _ => (),
+    }
+    .Redraw
+}
+
+/// Handles an unrouted `terminal.Event` from `tui.run`.
+pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
+    match ev {
+        .Key { code, mods, kind, key, .. } => s.handle_key_event(code, key, mods, kind),
+        .Paste { span } => {
+            let lo = span.off.to_u64()
+            let hi = std.num.min<u64>(lo + span.len.to_u64(), rx.len())
+            if lo < hi {
+                let raw = std.text.from_utf8_lossy(rx[lo..hi])
+                handle_paste(mut s, raw)
+            } else {
+                .Redraw
+            }
+        },
+        .Mouse { kind, button, col, row, .. } => {
+            if !(s.overlay is .None) { return .None }
+            let (_ew, eh) = s.editor_dims()
+            if kind == terminal.MOUSE_SCROLL_UP {
+                s.buffers[s.active].scroll_lines(-3i64, eh)
+                .Redraw
+            } else if kind == terminal.MOUSE_SCROLL_DOWN {
+                s.buffers[s.active].scroll_lines(3i64, eh)
+                .Redraw
+            } else if kind == terminal.MOUSE_PRESS && button == 0u8 {
+                let gw = s.gutter_width()
+                let r64 = row.to_u64()
+                let c64 = col.to_u64()
+                if r64 >= 1u64 && r64 < 1u64 + eh && c64 >= gw {
+                    let target_line = s.buffers[s.active].scroll_y + (r64 - 1u64)
+                    let target_col = s.buffers[s.active].scroll_x + (c64 - gw)
+                    let max_line = s.buffers[s.active].line_count().saturating_sub(1u64)
+                    let clamped_line = std.num.min<u64>(target_line, max_line)
+                    s.buffers[s.active].caret = s.buffers[s.active].offset_at_line_col(clamped_line, target_col, s.width_method)
+                    s.buffers[s.active].clear_mark()
+                    s.buffers[s.active].goal_col = .None
+                    s.last_was_kill = false
+                    .Redraw
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        },
+        .Resize { cols, rows, .. } => {
+            s.viewport_cols = cols.to_u16()
+            s.viewport_rows = rows.to_u16()
+            .Redraw
+        },
+        _ => .None,
+    }
+}

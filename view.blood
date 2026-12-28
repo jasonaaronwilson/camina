@@ -1,0 +1,432 @@
+/// Declarative `pkg/tui` renderer for Emax: tab bar, line-number gutter, syntax-highlighted
+/// viewport-sliced editor box, Emacs modeline, echo area, Sublime-style fuzzy pop-up palettes,
+/// and docked bottom Emacs minibuffer.
+namespace emax
+
+priv fn tone_style(tone: syntax.Tone, th: tui.Theme) -> tui.Style {
+    match tone {
+        .Keyword => tui.Style.from_pen(th.ink(.Code(.Keyword))),
+        .Type => tui.Style.from_pen(th.ink(.Code(.Type))),
+        .StringLit => tui.Style.from_pen(th.ink(.Code(.Str))),
+        .Comment => tui.Style.from_pen(th.ink(.Code(.Comment))),
+        .Number | .Constant => tui.Style.from_pen(th.ink(.Code(.Literal))),
+        .Function => tui.Style { foreground: th.accent.foreground, attributes: th.accent.attributes },
+        .Property | .Parameter => tui.Style { foreground: th.link.foreground, attributes: th.link.attributes },
+        .Addition => tui.Style.from_pen(th.ok),
+        .Deletion => tui.Style.from_pen(th.danger),
+        .Info => tui.Style.from_pen(th.warn),
+        .Operator | .Punctuation => tui.Style { foreground: th.quiet.foreground },
+        _ => tui.Style.plain(),
+    }
+}
+
+priv fn emit_clipped_span<M>(
+    mut v: tui.View<M>,
+    win_start: u64,
+    start: u64,
+    end: u64,
+    style: tui.Style,
+    exclude: Option<(u64, u64)>,
+) {
+    if end <= start { return }
+    match exclude {
+        .None => {
+            v.input_span((start - win_start).to_u32(), (end - start).to_u32(), style)
+        },
+        .Some((xlo, xhi)) => {
+            if xhi <= start || xlo >= end {
+                v.input_span((start - win_start).to_u32(), (end - start).to_u32(), style)
+            } else {
+                if start < xlo {
+                    v.input_span((start - win_start).to_u32(), (xlo - start).to_u32(), style)
+                }
+                if xhi < end {
+                    v.input_span((xhi - win_start).to_u32(), (end - xhi).to_u32(), style)
+                }
+            }
+        },
+    }
+}
+
+priv fn draw_tab_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
+    let n = s.buffers.len()
+    let active_lang = lang_display_name(s.buffers[s.active].lang_hint)
+    v.row_keyed("tabs", width: .Fill, height: .fixed(1u16), background: th.sunken, padding: .x(1u8), gap: 1u8) { mut v =>
+        for i in 0..n {
+            let is_active = i == s.active
+            let bg = if is_active { th.selected } else { th.sunken }
+            let fg = if is_active { th.accent.foreground } else { th.quiet.foreground }
+            let suf = if s.buffers[i].is_dirty() { "*" } else { "" }
+            v.indexed(i) { mut v =>
+                v.box_keyed("tab", background: bg, hover_background: th.raised, padding: .x(1u8)) { mut v =>
+                    v.on_click(Msg.SwitchTab { idx: i })
+                    v.text_with_suffix(s.buffers[i].name, suf, foreground: fg, bold: is_active)
+                }
+            }
+        }
+        v.spacer(.Fill, .fixed(1u16))
+        v.text("[${active_lang}] ${s.active + 1u64}/${n}", foreground: th.faint.foreground)
+    }
+}
+
+priv fn draw_gutter(
+    mut v: tui.View<Msg>,
+    th: tui.Theme,
+    gutter_w: u64,
+    editor_h: u64,
+    top_line: u64,
+    total_lines: u64,
+    caret_line: u64,
+) {
+    if gutter_w == 0u64 { return }
+    let pad = tui.Insets { right: 1u8 }
+    v.col(width: .fixed(gutter_w.to_u16()), height: .Fill, background: th.sunken, padding: pad, clip: true) { mut v =>
+        for r in 0..editor_h {
+            let ln = top_line + r
+            if ln < total_lines {
+                let is_cur = ln == caret_line
+                let fg = if is_cur { th.accent.foreground } else { th.faint.foreground }
+                v.text("${ln + 1u64}", width: .Fill, align: .End, foreground: fg, bold: is_cur)
+            } else {
+                v.text("~", width: .Fill, align: .End, foreground: th.faint.foreground)
+            }
+        }
+    }
+}
+
+priv fn draw_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, editor_h: u64) {
+    let idx = s.active
+    let gutter_w = s.gutter_width()
+    let wm = s.width_method
+    let (top_line, end_line, win_start, win_end) = s.buffers[idx].visible_window_bounds(editor_h)
+    let total_lines = s.buffers[idx].line_count()
+    let (caret_line, caret_col) = s.buffers[idx].caret_line_col(wm)
+    let sel_opt = s.buffers[idx].selection_range()
+    let search_opt = s.search_match
+    let scroll_x = s.buffers[idx].scroll_x
+    let lang_hint = s.buffers[idx].lang_hint.clone()
+
+    let cur_row = caret_line.saturating_sub(top_line)
+
+    v.row(width: .Fill, height: .Fill, background: th.base) { mut v =>
+        draw_gutter(mut v, th, gutter_w, editor_h, top_line, total_lines, caret_line)
+
+        let text = s.buffers[idx].text_view()
+        let win_text = text[win_start..win_end]
+        let opts = tui.InputOptions {
+            foreground: th.text.foreground,
+            background: th.base,
+            cursor_col: caret_col.to_u32(),
+            cursor_row: cur_row.to_u32(),
+            scroll_x: scroll_x.to_u32(),
+            scroll_y: 0u32,
+            width: .Fill,
+            height: .Fill,
+            multiline: true,
+        }
+        v.input_box("editor_buf", win_text, opts)
+
+        // Clamp active ISearch match to viewport so syntax spans never clobber its contrast.
+        let search_vis: Option<(u64, u64)> = match search_opt {
+            .Some((mlo, mhi)) => {
+                let lo = std.num.max<u64>(mlo, win_start)
+                let hi = std.num.min<u64>(mhi, win_end)
+                if hi > lo { .Some((lo, hi)) } else { .None }
+            },
+            .None => .None,
+        }
+
+        // Syntax highlighting across visible lines only.
+        if lang_hint != "plain" && win_end > win_start {
+            let lexer = syntax.start(lang_hint)
+            let start_lex = if end_line <= 4000u64 {
+                0u64
+            } else if top_line > 200u64 {
+                top_line - 200u64
+            } else {
+                0u64
+            }
+            let spans = Vec.with_capacity<syntax.Span>(64u64)
+            let ln = start_lex
+            while ln < end_line {
+                let (ls, le) = s.buffers[idx].line_bounds(ln)
+                let line_slice = s.buffers[idx].text_view()[ls..le]
+                if ln < top_line {
+                    let pos = 0u64
+                    let line_n = line_slice.len()
+                    while pos < line_n {
+                        let run = syntax.next(mut lexer, line_slice, pos)
+                        if run.end <= pos { break }
+                        pos = run.end
+                    }
+                    if line_n == 0u64 {
+                        let _ = syntax.next(mut lexer, line_slice, 0u64)
+                    }
+                } else {
+                    spans.clear()
+                    syntax.lex_line(mut lexer, line_slice, mut spans)
+                    for k in 0..spans.len() {
+                        let sp = spans[k]
+                        if sp.end > sp.start && !(sp.tone is .Plain | .Space) {
+                            let st = tone_style(sp.tone, th)
+                            let abs_lo = ls + sp.start
+                            let abs_hi = ls + sp.end
+                            if abs_lo >= win_start && abs_hi <= win_end {
+                                emit_clipped_span(mut v, win_start, abs_lo, abs_hi, st, search_vis)
+                            }
+                        }
+                    }
+                }
+                ln += 1u64
+            }
+        }
+
+        // Active Emacs mark region highlight (background tint).
+        if sel_opt is .Some((slo, shi)) {
+            let lo = std.num.max<u64>(slo, win_start)
+            let hi = std.num.min<u64>(shi, win_end)
+            if hi > lo {
+                emit_clipped_span(mut v, win_start, lo, hi, tui.Style { background: th.selected }, search_vis)
+            }
+        }
+
+        // Active incremental search match highlight.
+        if search_vis is .Some((lo, hi)) {
+            let hi_st = tui.Style { foreground: th.base, background: th.warn.foreground, bold: true }
+            v.input_span((lo - win_start).to_u32(), (hi - lo).to_u32(), hi_st)
+        }
+    }
+}
+
+priv fn draw_modeline(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
+    let idx = s.active
+    let dirty = s.buffers[idx].is_dirty()
+    let (line, col) = s.buffers[idx].caret_line_col(s.width_method)
+    let total = s.buffers[idx].line_count()
+    let pct = if total <= 1u64 { 100u64 } else { ((line + 1u64) * 100u64) / total }
+    let has_mark = s.buffers[idx].mark is .Some(_)
+    let lang = lang_display_name(s.buffers[idx].lang_hint)
+    let eol = if s.buffers[idx].eol_crlf { "CRLF" } else { "LF" }
+    let pfx = match s.prefix {
+        .CtrlX => "C-x-",
+        .MetaG => "M-g-",
+        .Esc => "ESC-",
+        .None => "",
+    }
+    let path_str = match s.buffers[idx].path {
+        .Some(p) => p,
+        .None => "",
+    }
+
+    v.row_keyed("modeline", width: .Fill, height: .fixed(1u16), background: th.raised, padding: .x(1u8), gap: 1u8) { mut v =>
+        if dirty {
+            v.text("*", foreground: th.warn.foreground, bold: true)
+        } else {
+            v.text("-", foreground: th.ok.foreground, bold: true)
+        }
+        v.text(s.buffers[idx].name, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        if path_str.len() > 0u64 {
+            v.text_untrusted(path_str, foreground: th.quiet.foreground)
+        }
+        if has_mark {
+            v.text("[Mark]", foreground: th.accent.foreground, bold: true)
+        }
+        v.spacer(.Fill, .fixed(1u16))
+        if pfx.len() > 0u64 {
+            v.text(pfx, foreground: th.accent.foreground, bold: true)
+        }
+        v.text("Ln ${line + 1u64}, Col ${col + 1u64} (${pct}%)", foreground: th.text.foreground)
+        v.text(lang, foreground: th.quiet.foreground)
+        v.text(eol, foreground: th.faint.foreground)
+        v.text("UTF-8", foreground: th.faint.foreground)
+    }
+}
+
+priv fn draw_echo_area(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
+    v.row_keyed("echo", width: .Fill, height: .fixed(1u16), background: th.sunken, padding: .x(1u8)) { mut v =>
+        if s.overlay is .ConfirmQuit | .ConfirmKillBuffer {
+            v.text_untrusted(s.status_msg, foreground: th.warn.foreground, bold: true)
+        } else if s.status_msg.len() > 0u64 {
+            let fg = if s.status_is_err { th.danger.foreground } else { th.text.foreground }
+            v.text_untrusted(s.status_msg, foreground: fg)
+        } else {
+            let key_st = tui.Style { foreground: th.accent.foreground, bold: true }
+            let lbl_st = tui.Style { foreground: th.quiet.foreground }
+            v.rich { mut v =>
+                v.span("C-x C-f", key_st)
+                v.span(" Open   ", lbl_st)
+                v.span("C-x C-s", key_st)
+                v.span(" Save   ", lbl_st)
+                v.span("C-x b", key_st)
+                v.span(" Buffers   ", lbl_st)
+                v.span("M-x", key_st)
+                v.span(" Palette   ", lbl_st)
+                v.span("C-x C-c", key_st)
+                v.span(" Quit", lbl_st)
+            }
+        }
+    }
+}
+
+priv fn clamp_modal_width(vw: u16) -> u16 {
+    let raw = if vw > 4u16 { vw - 4u16 } else { vw }
+    let floored = if raw < 24u16 { vw } else { raw }
+    std.num.min<u16>(floored, 72u16)
+}
+
+priv fn draw_palette_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16) {
+    let modal_w = clamp_modal_width(vw)
+    let max_rows = if vh > 8u16 { std.num.min<u64>(10u64, (vh - 8u16).to_u64()) } else { 1u64 }
+    let off_y: i16 = if vh > 12u16 { 2i16 } else { 0i16 }
+    let input_w = if modal_w > 6u16 { modal_w - 6u16 } else { 1u16 }
+    s.prompt_input.sync_scroll(input_w, 1u16)
+
+    let (title, placeholder, footer): (str, str, str) = match s.overlay {
+        .CommandPalette => ("Command Palette (M-x)", "Type a command...", "Enter run  C-n/C-p move  C-g cancel"),
+        .SwitchBuffer => ("Switch Buffer (C-x b)", "Buffer name...", "Enter switch  C-n/C-p move  C-g cancel"),
+        .FindFile => ("Find File (C-x C-f) — ${s.file_dir}", "Path or fuzzy filter...", "Enter open  Tab complete  C-g cancel"),
+        _ => ("", "", ""),
+    }
+
+    let total = s.palette_matches.len()
+    let sel = if total == 0u64 { 0u64 } else if s.palette_selected >= total { total - 1u64 } else { s.palette_selected }
+    let win_start = if sel >= max_rows { sel + 1u64 - max_rows } else { 0u64 }
+    let win_end = std.num.min<u64>(total, win_start + max_rows)
+
+    v.overlay(
+        "palette",
+        width: .fixed(modal_w),
+        height: .Hug,
+        anchor: .TopCenter,
+        offset_y: off_y,
+        background: th.overlay,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .x(1u8),
+        backdrop: true,
+        trap_focus: true,
+    ) { mut v =>
+        v.on_backdrop_click(Msg.DismissOverlay)
+        v.text(title, foreground: th.title.foreground, bold: true)
+        v.row(width: .Fill, height: .fixed(1u16), gap: 0u8) { mut v =>
+            v.text("> ", foreground: th.accent.foreground, bold: true)
+            tui.text_input_themed(mut v, "palette_input", mut s.prompt_input, placeholder, .{ width: .Fill, background: th.overlay })
+        }
+        v.divider(foreground: th.border, border: .Single)
+        if total == 0u64 {
+            let empty_msg = if s.overlay is .FindFile {
+                "No matches — press Enter to create file"
+            } else if s.overlay is .SwitchBuffer {
+                "No matches — press Enter to create buffer"
+            } else {
+                "No matching commands"
+            }
+            v.text(empty_msg, foreground: th.faint.foreground, italic: true)
+        } else {
+            for idx in win_start..win_end {
+                let is_sel = idx == sel
+                let row_bg = if is_sel { th.selected } else { th.overlay }
+                let row_fg = if is_sel { th.accent.foreground } else { th.text.foreground }
+                let target_idx = s.palette_matches[idx]
+                v.indexed(idx) { mut v =>
+                    v.row_keyed("row", width: .Fill, height: .fixed(1u16), background: row_bg, hover_background: th.raised, gap: 1u8) { mut v =>
+                        v.on_click(Msg.RunPaletteRow { row: idx })
+                        match s.overlay {
+                            .CommandPalette => {
+                                let spec = s.palette_cmds[target_idx]
+                                v.text(spec.title, foreground: row_fg, bold: is_sel)
+                                v.text(spec.hint, foreground: th.quiet.foreground)
+                                v.spacer(.Fill, .fixed(1u16))
+                                if spec.shortcut.len() > 0u64 {
+                                    v.text(spec.shortcut, foreground: th.faint.foreground)
+                                }
+                            },
+                            .SwitchBuffer => {
+                                let suf = if s.buffers[target_idx].is_dirty() { "*" } else { "" }
+                                v.text_with_suffix(s.buffers[target_idx].name, suf, foreground: row_fg, bold: is_sel)
+                                if s.buffers[target_idx].path is .Some(p) {
+                                    v.text_untrusted(p, foreground: th.quiet.foreground)
+                                }
+                                v.spacer(.Fill, .fixed(1u16))
+                                v.text(lang_display_name(s.buffers[target_idx].lang_hint), foreground: th.faint.foreground)
+                            },
+                            .FindFile => {
+                                let entry = s.file_entries[target_idx]
+                                let suf = if entry.is_dir { "/" } else { "" }
+                                let fg = if entry.is_dir && !is_sel { th.link.foreground } else { row_fg }
+                                v.text_with_suffix(entry.name, suf, foreground: fg, bold: is_sel || entry.is_dir)
+                                v.spacer(.Fill, .fixed(1u16))
+                                v.text(if entry.is_dir { "dir" } else { "file" }, foreground: th.faint.foreground)
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+            }
+        }
+        v.text(footer, foreground: th.faint.foreground)
+    }
+}
+
+priv fn draw_minibuffer(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16) {
+    let label = match s.overlay {
+        .WriteFile => "Write file: ",
+        .GotoLine => "Goto line: ",
+        .ISearch { forward, .. } => if forward { "I-search: " } else { "I-search backward: " },
+        _ => "",
+    }
+    let lw = ui.tokens.str_width_with(label, s.width_method).to_u16()
+    let input_w = if vw > lw + 2u16 { vw - lw - 2u16 } else { 1u16 }
+    s.prompt_input.sync_scroll(input_w, 1u16)
+    let y_off: i16 = if vh > 0u16 { (vh - 1u16).to_i16() } else { 0i16 }
+
+    v.overlay(
+        "minibuf",
+        width: .Fill,
+        height: .fixed(1u16),
+        anchor: .Absolute,
+        offset_x: 0i16,
+        offset_y: y_off,
+        background: th.raised,
+        backdrop: false,
+        trap_focus: true,
+    ) { mut v =>
+        v.row(width: .Fill, height: .fixed(1u16), background: th.raised, padding: .x(1u8)) { mut v =>
+            v.text(label, foreground: th.accent.foreground, bold: true)
+            tui.text_input(
+                mut v,
+                "minibuf_input",
+                mut s.prompt_input,
+                "",
+                .{ width: .Fill, foreground: th.text.foreground, background: th.raised },
+            )
+        }
+    }
+}
+
+/// Renders the entire editor frame into `v`.
+pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
+    let vw = v.width()
+    let vh = v.height()
+    s.viewport_cols = vw
+    s.viewport_rows = vh
+    s.width_method = v.width_method
+
+    let (ew, eh) = s.editor_dims()
+    s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+
+    let th = tui.Theme.from(s.theme_mode, v.color_depth())
+    v.with_theme(th) { mut v =>
+        v.col(width: .Fill, height: .Fill, background: th.base) { mut v =>
+            draw_tab_bar(s, mut v, th)
+            draw_editor_pane(mut s, mut v, th, eh)
+            draw_modeline(mut s, mut v, th)
+            draw_echo_area(s, mut v, th)
+        }
+        match s.overlay {
+            .CommandPalette | .SwitchBuffer | .FindFile => draw_palette_modal(mut s, mut v, th, vw, vh),
+            .WriteFile | .GotoLine | .ISearch { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
+            .None | .ConfirmKillBuffer | .ConfirmQuit => (),
+        }
+    }
+}

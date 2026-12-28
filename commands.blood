@@ -1,0 +1,92 @@
+/// Sublime-style command palette registry exposing Emacs-named commands via `tui.CommandSpec`.
+namespace emax
+
+/// Stable command identifiers executable from the `M-x` command palette.
+@derive(Copy, std.Eq, std.Show)
+pub enum CommandId {
+    FindFile,
+    SaveBuffer,
+    WriteFile,
+    SaveSomeBuffers,
+    RevertBuffer,
+    SwitchBuffer,
+    KillBuffer,
+    NewBuffer,
+    NextBuffer,
+    PrevBuffer,
+    GotoLine,
+    ISearchForward,
+    ISearchBackward,
+    BeginningOfBuffer,
+    EndOfBuffer,
+    Recenter,
+    MarkWholeBuffer,
+    Undo,
+    Redo,
+    KillLine,
+    Yank,
+    ToggleLineNumbers,
+    ToggleTheme,
+    Quit,
+}
+
+/// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
+pub fn build_command_specs() -> Vec<tui.CommandSpec> {
+    let cmds = Vec.with_capacity<tui.CommandSpec>(24u64)
+    cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
+    cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
+    cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
+    cmds.push(tui.CommandSpec { id: 3u32, title: "save-some-buffers", hint: "Save all modified file buffers", shortcut: "C-x s", group: "File" })
+    cmds.push(tui.CommandSpec { id: 4u32, title: "revert-buffer", hint: "Reload current file from disk", shortcut: "", group: "File" })
+    cmds.push(tui.CommandSpec { id: 5u32, title: "switch-to-buffer", hint: "Fuzzy switch between open buffers", shortcut: "C-x b", group: "Buffer" })
+    cmds.push(tui.CommandSpec { id: 6u32, title: "kill-buffer", hint: "Close the current buffer", shortcut: "C-x k", group: "Buffer" })
+    cmds.push(tui.CommandSpec { id: 7u32, title: "new-buffer", hint: "Create a new empty buffer", shortcut: "", group: "Buffer" })
+    cmds.push(tui.CommandSpec { id: 8u32, title: "next-buffer", hint: "Switch to next buffer", shortcut: "C-x Right", group: "Buffer" })
+    cmds.push(tui.CommandSpec { id: 9u32, title: "previous-buffer", hint: "Switch to previous buffer", shortcut: "C-x Left", group: "Buffer" })
+    cmds.push(tui.CommandSpec { id: 10u32, title: "goto-line", hint: "Jump to a 1-based line number", shortcut: "M-g g", group: "Navigation" })
+    cmds.push(tui.CommandSpec { id: 11u32, title: "isearch-forward", hint: "Incremental search forward", shortcut: "C-s", group: "Search" })
+    cmds.push(tui.CommandSpec { id: 12u32, title: "isearch-backward", hint: "Incremental search backward", shortcut: "C-r", group: "Search" })
+    cmds.push(tui.CommandSpec { id: 13u32, title: "beginning-of-buffer", hint: "Jump to start of buffer", shortcut: "M-<", group: "Navigation" })
+    cmds.push(tui.CommandSpec { id: 14u32, title: "end-of-buffer", hint: "Jump to end of buffer", shortcut: "M->", group: "Navigation" })
+    cmds.push(tui.CommandSpec { id: 15u32, title: "recenter-top-bottom", hint: "Recenter viewport around point", shortcut: "C-l", group: "Navigation" })
+    cmds.push(tui.CommandSpec { id: 16u32, title: "mark-whole-buffer", hint: "Select the entire buffer", shortcut: "C-x h", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 17u32, title: "undo", hint: "Undo last edit", shortcut: "C-/", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 18u32, title: "redo", hint: "Redo last undone edit", shortcut: "M-_", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 19u32, title: "kill-line", hint: "Kill to end of line", shortcut: "C-k", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 20u32, title: "yank", hint: "Paste from kill ring", shortcut: "C-y", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 21u32, title: "toggle-line-numbers", hint: "Show or hide line number gutter", shortcut: "", group: "View" })
+    cmds.push(tui.CommandSpec { id: 22u32, title: "toggle-theme", hint: "Switch between dark and light theme", shortcut: "", group: "View" })
+    cmds.push(tui.CommandSpec { id: 23u32, title: "save-buffers-kill-terminal", hint: "Exit editor", shortcut: "C-x C-c", group: "File" })
+    cmds
+}
+
+/// Maps a stable `CommandSpec.id` back to `CommandId`.
+pub fn command_from_id(id: u32) -> Option<CommandId> {
+    match id {
+        0u32 => .Some(.FindFile),
+        1u32 => .Some(.SaveBuffer),
+        2u32 => .Some(.WriteFile),
+        3u32 => .Some(.SaveSomeBuffers),
+        4u32 => .Some(.RevertBuffer),
+        5u32 => .Some(.SwitchBuffer),
+        6u32 => .Some(.KillBuffer),
+        7u32 => .Some(.NewBuffer),
+        8u32 => .Some(.NextBuffer),
+        9u32 => .Some(.PrevBuffer),
+        10u32 => .Some(.GotoLine),
+        11u32 => .Some(.ISearchForward),
+        12u32 => .Some(.ISearchBackward),
+        13u32 => .Some(.BeginningOfBuffer),
+        14u32 => .Some(.EndOfBuffer),
+        15u32 => .Some(.Recenter),
+        16u32 => .Some(.MarkWholeBuffer),
+        17u32 => .Some(.Undo),
+        18u32 => .Some(.Redo),
+        19u32 => .Some(.KillLine),
+        20u32 => .Some(.Yank),
+        21u32 => .Some(.ToggleLineNumbers),
+        22u32 => .Some(.ToggleTheme),
+        23u32 => .Some(.Quit),
+        _ => .None,
+    }
+}

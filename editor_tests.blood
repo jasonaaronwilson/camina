@@ -1,0 +1,545 @@
+/// Unit and headless `tui.TestApp` integration tests for Emax.
+namespace emax
+
+priv fn press_key(mut s: EditorState, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    s.handle_key_event(code, 0u32, mods, terminal.KEY_PRESS)
+}
+
+priv fn type_ascii(mut s: EditorState, text: str) needs { std.sys.Fs } {
+    let bs: [u8] = text
+    for i in 0..bs.len() {
+        let _ = press_key(mut s, bs[i].to_u32(), 0u8)
+    }
+}
+
+priv fn assert_clean_audit(app: tui.TestApp<Msg>, label: str) needs { std.test.Asserts } {
+    let frame_issues = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    if frame_issues.len() > 0u64 {
+        let first = frame_issues[0u64]
+        std.test.fail_msg("${label}: audit_frame failed: ${first.rule}: ${first.detail}")
+    }
+    let focus_issues = tui.audit_focus(app.rt)
+    if focus_issues.len() > 0u64 {
+        let first = focus_issues[0u64]
+        std.test.fail_msg("${label}: audit_focus failed: ${first.rule}: ${first.detail}")
+    }
+}
+
+priv fn draw_and_audit(mut app: tui.TestApp<Msg>, mut s: EditorState, label: str) needs { std.test.Asserts } {
+    let _ = app.draw { mut v => draw_editor(mut s, mut v) }
+    assert_clean_audit(app, label)
+}
+
+test "cursor motion covers C-f C-b C-n C-p sticky goal_col C-a C-e M-f M-b C-v M-v M-< M-> C-l" {
+    provide { std.sys.MemFs } {
+        let s = EditorState.new()
+        let content = "hello world\nhi\nabcdefghijkl\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n"
+        s.buffers[0u64] = Buffer.new(1u64, "*t*", .None, move content)
+        s.viewport_cols = 80u16
+        s.viewport_rows = 8u16
+
+        // C-f / C-b
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 2u64
+        let _ = press_key(mut s, 'b', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 1u64
+
+        // C-e -> col 11, then C-n onto "hi" (clamps to col 2), then C-n onto "abcdefghijkl" (restores col 11!)
+        let _ = press_key(mut s, 'e', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret_line_col(.Unicode) == (0u64, 11u64)
+        let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret_line_col(.Unicode) == (1u64, 2u64)
+        let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret_line_col(.Unicode) == (2u64, 11u64)
+        let _ = press_key(mut s, 'p', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret_line_col(.Unicode) == (1u64, 2u64)
+
+        // C-a / M-f / M-b
+        let _ = press_key(mut s, 'p', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 0u64
+        let _ = press_key(mut s, 'f', terminal.MOD_ALT)
+        assert s.buffers[0u64].caret == 5u64
+        let _ = press_key(mut s, 'f', terminal.MOD_ALT)
+        assert s.buffers[0u64].caret == 11u64
+        let _ = press_key(mut s, 'b', terminal.MOD_ALT)
+        assert s.buffers[0u64].caret == 6u64
+
+        // C-v / M-v (page_h = 8 - 3 = 5, step = 3)
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'v', terminal.MOD_CTRL)
+        let (ln_dn, _c_dn) = s.buffers[0u64].caret_line_col(.Unicode)
+        assert ln_dn == 3u64
+        let _ = press_key(mut s, 'v', terminal.MOD_ALT)
+        let (ln_up, _c_up) = s.buffers[0u64].caret_line_col(.Unicode)
+        assert ln_up == 0u64
+
+        // M-> with MOD_ALT and Kitty MOD_ALT | MOD_SHIFT, then M-<
+        let _ = press_key(mut s, '>', terminal.MOD_ALT)
+        assert s.buffers[0u64].caret == s.buffers[0u64].text_len()
+        let _ = press_key(mut s, '<', terminal.MOD_ALT | terminal.MOD_SHIFT)
+        assert s.buffers[0u64].caret == 0u64
+        let _ = press_key(mut s, '>', terminal.MOD_ALT | terminal.MOD_SHIFT)
+        assert s.buffers[0u64].caret == s.buffers[0u64].text_len()
+
+        // M-g g goto-line
+        let _ = press_key(mut s, 'g', terminal.MOD_ALT)
+        let _ = press_key(mut s, 'g', 0u8)
+        type_ascii(mut s, "5")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        let (ln5, _c5) = s.buffers[0u64].caret_line_col(.Unicode)
+        assert ln5 == 4u64
+
+        // C-l recenter cycles center -> top -> bottom
+        let _ = press_key(mut s, 'l', terminal.MOD_CTRL)
+        let sc_center = s.buffers[0u64].scroll_y
+        assert sc_center == 2u64
+        let _ = press_key(mut s, 'l', terminal.MOD_CTRL)
+        let sc_top = s.buffers[0u64].scroll_y
+        assert sc_top == 4u64
+        let _ = press_key(mut s, 'l', terminal.MOD_CTRL)
+        let sc_bot = s.buffers[0u64].scroll_y
+        assert sc_bot == 0u64
+    }
+}
+
+test "utf-8 grapheme stepping moves cleanly over multibyte characters" {
+    provide { std.sys.MemFs } {
+        let s = EditorState.new()
+        let txt = "aé中z"
+        s.buffers[0u64] = Buffer.new(1u64, "*u*", .None, move txt)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 1u64
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 3u64
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 6u64
+        let _ = press_key(mut s, 'b', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 3u64
+        let _ = press_key(mut s, 'b', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 1u64
+    }
+}
+
+test "editing kill ring mark region undo redo dirty tracking and bracketed paste" {
+    provide { std.sys.MemFs } {
+        let s = EditorState.new()
+        type_ascii(mut s, "abc")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8)
+        type_ascii(mut s, "de")
+        assert buffer_text_str(mut s.buffers[0u64]) == "abc\n    de"
+        assert s.buffers[0u64].is_dirty()
+
+        // Backspace & C-d & C-o
+        let _ = press_key(mut s, terminal.KEY_BACKSPACE, 0u8)
+        assert buffer_text_str(mut s.buffers[0u64]) == "abc\n    d"
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'o', terminal.MOD_CTRL)
+        assert buffer_text_str(mut s.buffers[0u64]) == "abc\n\n    d"
+        let _ = press_key(mut s, 'd', terminal.MOD_CTRL)
+        assert buffer_text_str(mut s.buffers[0u64]) == "abc\n    d"
+
+        // Consecutive C-k appends to kill ring
+        let _ = press_key(mut s, '<', terminal.MOD_ALT)
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL)
+        assert s.kill_ring == "abc\n"
+        assert buffer_text_str(mut s.buffers[0u64]) == "    d"
+
+        // C-y yanks back
+        let _ = press_key(mut s, 'y', terminal.MOD_CTRL)
+        assert buffer_text_str(mut s.buffers[0u64]) == "abc\n    d"
+
+        // C-SPC mark + C-w kill region + M-w copy region
+        let _ = press_key(mut s, '<', terminal.MOD_ALT)
+        let _ = press_key(mut s, 32u32, terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'w', terminal.MOD_CTRL)
+        assert s.kill_ring == "abc"
+        assert buffer_text_str(mut s.buffers[0u64]) == "\n    d"
+
+        // C-x h + M-w
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'h', 0u8)
+        let _ = press_key(mut s, 'w', terminal.MOD_ALT)
+        assert s.kill_ring == "\n    d"
+        assert s.buffers[0u64].mark is .None
+
+        // Undo via C-/ and C-_, redo via M-_
+        let _ = press_key(mut s, '/', terminal.MOD_CTRL)
+        assert buffer_text_str(mut s.buffers[0u64]) == "abc\n    d"
+        let _ = press_key(mut s, '_', terminal.MOD_ALT | terminal.MOD_SHIFT)
+        assert buffer_text_str(mut s.buffers[0u64]) == "\n    d"
+        let _ = press_key(mut s, '_', terminal.MOD_CTRL)
+        assert buffer_text_str(mut s.buffers[0u64]) == "abc\n    d"
+
+        // Bracketed paste event (with ANSI hazard stripped)
+        let paste_raw: [u8] = b"!"
+        let ev = terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: paste_raw.len().to_u32() } }
+        let _ = s.handle_event(ev, paste_raw)
+        assert std.text.contains(buffer_text_str(mut s.buffers[0u64]), "!")
+
+        // Undo back to initial clean state clears dirty flag
+        let s2 = EditorState.new()
+        assert !s2.buffers[0u64].is_dirty()
+        let _ = press_key(mut s2, 'x', 0u8)
+        assert s2.buffers[0u64].is_dirty()
+        let _ = press_key(mut s2, '/', terminal.MOD_CTRL)
+        assert !s2.buffers[0u64].is_dirty()
+        assert buffer_text_str(mut s2.buffers[0u64]) == ""
+    }
+}
+
+test "ESC acts as Meta prefix and C-g cancels prefixes and overlays" {
+    provide { std.sys.MemFs } {
+        let s = EditorState.new()
+        type_ascii(mut s, "one two")
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+
+        // ESC f -> forward word
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        assert s.prefix is .Esc
+        let _ = press_key(mut s, 'f', 0u8)
+        assert s.buffers[0u64].caret == 3u64
+
+        // ESC < -> buffer start, ESC > -> buffer end
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        let _ = press_key(mut s, '<', 0u8)
+        assert s.buffers[0u64].caret == 0u64
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        let _ = press_key(mut s, '>', 0u8)
+        assert s.buffers[0u64].caret == 7u64
+
+        // ESC x -> command palette, then C-g cancels
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        let _ = press_key(mut s, 'x', 0u8)
+        assert s.overlay is .CommandPalette
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        assert s.overlay is .None
+
+        // C-x then C-g cancels prefix
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        assert s.prefix is .CtrlX
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        assert s.prefix is .None
+    }
+}
+
+test "file load save save-as save-some CRLF preservation and error handling with MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("proj/sub")?
+        std.sys.write_text("proj/hello.blood", "fn hi() {}\n")?
+        std.sys.write_text("proj/sub/notes.txt", "line1\r\nline2\r\n")?
+
+        let s = EditorState.new()
+        let args: Vec<str> = ["proj/hello.blood", "proj/new.txt"]
+        s.load_args(args)
+        assert s.buffers.len() == 2u64
+        assert s.active == 0u64
+        assert s.buffers[0u64].name == "hello.blood"
+        assert s.buffers[0u64].lang_hint == "blood"
+        assert s.buffers[1u64].name == "new.txt"
+        assert buffer_text_str(mut s.buffers[1u64]) == ""
+
+        // Edit and save via C-x C-s
+        let _ = press_key(mut s, '>', terminal.MOD_ALT)
+        type_ascii(mut s, "// ok")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[0u64].is_dirty()
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        assert !s.buffers[0u64].is_dirty()
+        assert std.sys.Fs.read_text("proj/hello.blood")? == "fn hi() {}\n// ok\n"
+
+        // CRLF preservation round-trip via C-x C-f
+        s.open_path("proj/sub/notes.txt")
+        assert s.buffers[s.active].eol_crlf
+        let _ = press_key(mut s, '>', terminal.MOD_ALT)
+        type_ascii(mut s, "line3")
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        assert std.sys.Fs.read_text("proj/sub/notes.txt")? == "line1\r\nline2\r\nline3"
+
+        // C-x C-w save-as updates name, path, and lang_hint
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'w', terminal.MOD_CTRL)
+        assert s.overlay is .WriteFile
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL)
+        type_ascii(mut s, "proj/saved.rs")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].name == "saved.rs"
+        assert s.buffers[s.active].lang_hint == "rs"
+        assert !s.buffers[s.active].is_dirty()
+        assert std.sys.Fs.exists("proj/saved.rs")?
+
+        // C-x s saves modified file buffers
+        s.switch_to_index(1u64)
+        type_ascii(mut s, "hello new")
+        assert s.buffers[1u64].is_dirty()
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 's', 0u8)
+        assert !s.buffers[1u64].is_dirty()
+        assert std.sys.Fs.read_text("proj/new.txt")? == "hello new"
+
+        // Opening a directory sets error status without crashing
+        let before_n = s.buffers.len()
+        s.open_path("proj/sub")
+        assert s.buffers.len() == before_n
+        assert s.status_is_err
+    }
+}
+
+test "C-x C-f fuzzy find-file descends directories opens files and creates new files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("ws/alpha")?
+        std.sys.write_text("ws/alpha/code.blood", "pub fn ok() {}\n")?
+        std.sys.write_text("ws/readme.md", "# hi\n")?
+
+        let s = EditorState.new()
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        assert s.overlay is .FindFile
+        type_ascii(mut s, "ws/alpha")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        // Descended into ws/alpha
+        assert s.overlay is .FindFile
+        assert s.file_dir == "ws/alpha"
+        type_ascii(mut s, "cod")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].name == "code.blood"
+        assert buffer_text_str(mut s.buffers[s.active]) == "pub fn ok() {}\n"
+
+        // Create a brand new file through C-x C-f
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL)
+        type_ascii(mut s, "ws/brand_new_file.txt")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].name == "brand_new_file.txt"
+        assert s.buffers[s.active].path is .Some(_)
+    }
+}
+
+test "real TempDir file round-trip save and reload" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("emax-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let fp = td.join("demo.blood")?
+        std.sys.write_text(fp, "namespace demo\n")?
+
+        let s = EditorState.new()
+        s.open_path(fp)
+        let _ = press_key(mut s, '>', terminal.MOD_ALT)
+        type_ascii(mut s, "pub fn main() {}")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.save_active()
+        assert std.sys.Fs.read_text(fp)? == "namespace demo\npub fn main() {}\n"
+    }
+}
+
+test "buffers disambiguate duplicate names switch with C-x b cycle and confirm dirty kill" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("a")?
+        std.sys.Fs.make_dir_all("b")?
+        std.sys.write_text("a/file.txt", "AAA")?
+        std.sys.write_text("b/file.txt", "BBB")?
+
+        let s = EditorState.new()
+        s.open_path("a/file.txt")
+        s.open_path("b/file.txt")
+        assert s.buffers.len() == 2u64
+        assert s.buffers[0u64].name == "file.txt"
+        assert s.buffers[1u64].name == "file.txt<2>"
+        assert s.active == 1u64
+
+        // C-x b Enter switches back to previous buffer (idx 0)
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'b', 0u8)
+        assert s.overlay is .SwitchBuffer
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.active == 0u64
+
+        // C-x Right / C-x Left cycle buffers
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, terminal.KEY_RIGHT, 0u8)
+        assert s.active == 1u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, terminal.KEY_LEFT, 0u8)
+        assert s.active == 0u64
+
+        // SwitchTab widget msg
+        let _ = s.handle_msg(Msg.SwitchTab { idx: 1u64 })
+        assert s.active == 1u64
+
+        // Dirty buffer kill prompt: n cancels, y kills
+        type_ascii(mut s, "!")
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', 0u8)
+        assert s.overlay is .ConfirmKillBuffer
+        let _ = press_key(mut s, 'n', 0u8)
+        assert s.buffers.len() == 2u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', 0u8)
+        let _ = press_key(mut s, 'y', 0u8)
+        assert s.buffers.len() == 1u64
+
+        // Killing last clean buffer opens a fresh *scratch*
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', 0u8)
+        assert s.buffers.len() == 1u64
+        assert s.buffers[0u64].name == "*scratch*"
+
+        // C-x b with non-matching name creates a new buffer
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'b', 0u8)
+        type_ascii(mut s, "notes-buf")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers.len() == 2u64
+        assert s.buffers[s.active].name == "notes-buf"
+    }
+}
+
+test "M-x command palette fuzzy filters and executes commands and C-s C-r isearch works" {
+    provide { std.sys.MemFs } {
+        let s = EditorState.new()
+        assert s.show_line_numbers
+        assert s.theme_mode is .Dark
+
+        // M-x "togg" -> toggle-line-numbers
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        assert s.overlay is .CommandPalette
+        type_ascii(mut s, "tgln")
+        assert s.palette_matches.len() > 0u64
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert !s.show_line_numbers
+
+        // M-x "tht" / "theme" -> toggle-theme
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "theme")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.theme_mode is .Light
+
+        // C-s incremental search forward and backward, C-g restores origin
+        type_ascii(mut s, "alpha beta alpha gamma")
+        let _ = press_key(mut s, '<', terminal.MOD_ALT)
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        type_ascii(mut s, "alpha")
+        assert s.buffers[0u64].caret == 0u64
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 11u64
+        let _ = press_key(mut s, 'r', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 0u64
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert s.buffers[0u64].caret == 0u64
+    }
+}
+
+test "natural exit protects dirty buffers and bare C-c does not force quit" {
+    provide { std.sys.MemFs } {
+        let s = EditorState.new()
+
+        // Bare C-c returns Redraw, never None
+        let cc_act = press_key(mut s, 'c', terminal.MOD_CTRL)
+        assert cc_act is .Redraw
+
+        // Clean C-x C-c returns Quit immediately
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let q1 = press_key(mut s, 'c', terminal.MOD_CTRL)
+        assert q1 is .Quit
+
+        // Dirty C-x C-c prompts ConfirmQuit; n cancels, y quits
+        type_ascii(mut s, "dirty")
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let q2 = press_key(mut s, 'c', terminal.MOD_CTRL)
+        assert q2 is .Redraw
+        assert s.overlay is .ConfirmQuit
+        let _ = press_key(mut s, 'n', 0u8)
+        assert s.overlay is .None
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        assert s.overlay is .ConfirmQuit
+        let q3 = press_key(mut s, 'y', 0u8)
+        assert q3 is .Quit
+    }
+}
+
+test "TestApp renders and passes audit_frame and audit_focus across modes and sizes" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("main.blood", "namespace app\npub fn main() -> u8 {\n    0u8\n}\n")?
+        let s = EditorState.new()
+        s.open_path("main.blood")
+        let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "normal-80x24")
+        assert app.contains("main.blood")
+        assert app.contains("namespace app")
+        assert app.contains("Ln 2, Col 3")
+        assert app.rt.grid.cursor_visible
+        // Row 0 is tab bar, row 1 is line 1, row 2 is line 2; gutter is 4 cols, col index 2 => x = 6, y = 2.
+        assert app.rt.grid.cursor_row == 2u64
+        assert app.rt.grid.cursor_col == 6u64
+
+        // Command palette at 80x24 and 40x12
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        draw_and_audit(mut app, mut s, "palette-80x24")
+        assert app.contains("Command Palette")
+        assert app.contains("find-file")
+        assert app.rt.grid.cursor_visible
+        assert app.rt.grid.cursor_row == 4u64
+
+        app.resize(40u16, 12u16)
+        draw_and_audit(mut app, mut s, "palette-40x12")
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+
+        // SwitchBuffer at 80x24 and 40x12
+        app.resize(80u16, 24u16)
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'b', 0u8)
+        draw_and_audit(mut app, mut s, "buffers-80x24")
+        assert app.contains("Switch Buffer")
+        app.resize(40u16, 12u16)
+        draw_and_audit(mut app, mut s, "buffers-40x12")
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+
+        // FindFile at 80x24 and 40x12
+        app.resize(80u16, 24u16)
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        draw_and_audit(mut app, mut s, "findfile-80x24")
+        assert app.contains("Find File")
+        app.resize(40u16, 12u16)
+        draw_and_audit(mut app, mut s, "findfile-40x12")
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+
+        // GotoLine minibuffer at 80x24 and 40x12
+        app.resize(80u16, 24u16)
+        let _ = press_key(mut s, 'g', terminal.MOD_ALT)
+        let _ = press_key(mut s, 'g', 0u8)
+        draw_and_audit(mut app, mut s, "minibuf-80x24")
+        assert app.contains("Goto line:")
+        assert app.rt.grid.cursor_visible
+        assert app.rt.grid.cursor_row == 23u64
+        app.resize(40u16, 12u16)
+        draw_and_audit(mut app, mut s, "minibuf-40x12")
+        assert app.rt.grid.cursor_row == 11u64
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+
+        // Light theme at 80x24
+        s.theme_mode = .Light
+        app.resize(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "light-80x24")
+        assert app.contains("main.blood")
+    }
+}

@@ -1,0 +1,849 @@
+/// `ui.doc.Document`-backed text buffer with a cached line-start index for O(1) line lookup,
+/// grapheme-aware Emacs cursor motion, kill/mark/region operations, undo/redo dirty tracking,
+/// and viewport-only slicing.
+namespace emax
+
+priv const BUFFER_MAX_UNDO_EDITS: u64 = 256u64
+priv const BUFFER_MAX_UNDO_BYTES: u64 = 4_194_304u64
+
+/// One open text buffer backed by `ui.doc.Document`.
+pub struct Buffer {
+    pub id: u64,
+    pub name: str,
+    pub path: Option<str>,
+    priv doc: ui.doc.Document,
+    priv cache: str,
+    priv cache_rev: u64,
+    priv cache_valid: bool,
+    priv line_starts: Vec<u64>,
+    pub caret: u64,
+    pub mark: Option<u64>,
+    pub goal_col: Option<u64>,
+    pub scroll_y: u64,
+    pub scroll_x: u64,
+    pub lang_hint: str,
+    pub eol_crlf: bool,
+    priv dirty: bool,
+    priv saved_undo_len: Option<u64>,
+    priv recenter_phase: u8,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn ext_of_name(name: str) -> str {
+    let bs: [u8] = name
+    let n = bs.len()
+    let slash = match std.bytes.rfind_byte(bs, '/') {
+        .Some(i) => i + 1u64,
+        .None => 0u64,
+    }
+    let dot_opt = std.bytes.rfind_byte(bs[slash..n], '.')
+    let .Some(rel_dot) = dot_opt else { return "" }
+    let start = slash + rel_dot + 1u64
+    if start >= n { return "" }
+    let out = std.text.with_capacity(n - start)
+    for i in start..n {
+        let lb = ascii_lower_byte(bs[i])
+        if lb >= 32u8 && lb < 127u8 {
+            out.push_byte(lb)
+        } else {
+            return ""
+        }
+    }
+    out
+}
+
+/// Maps a filename or path to a `syntax.start` language hint.
+pub fn detect_lang_hint(name: str) -> str {
+    let ext = ext_of_name(name)
+    if ext == "blood" { return "blood" }
+    if ext == "rs" { return "rs" }
+    if ext == "py" || ext == "py3" { return "py" }
+    if ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" { return "ts" }
+    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "hpp" || ext == "hxx" || ext == "m" || ext == "mm" { return "c" }
+    if ext == "sh" || ext == "bash" || ext == "zsh" || ext == "ksh" || ext == "fish" { return "sh" }
+    if ext == "json" || ext == "jsonc" || ext == "json5" { return "json" }
+    if ext == "sql" || ext == "sqlite" || ext == "mysql" || ext == "postgres" { return "sql" }
+    if ext == "yml" || ext == "yaml" || ext == "toml" { return "yaml" }
+    if ext == "swift" { return "swift" }
+    if ext == "kt" || ext == "kts" { return "kt" }
+    if ext == "diff" || ext == "patch" || ext == "udiff" { return "diff" }
+    "plain"
+}
+
+/// Human-readable label for a language hint produced by `detect_lang_hint`.
+pub fn lang_display_name(hint: str) -> str {
+    if hint == "blood" { return "Blood" }
+    if hint == "rs" { return "Rust" }
+    if hint == "py" { return "Python" }
+    if hint == "ts" { return "JS/TS" }
+    if hint == "c" { return "C/C++" }
+    if hint == "sh" { return "Shell" }
+    if hint == "json" { return "JSON" }
+    if hint == "sql" { return "SQL" }
+    if hint == "yaml" { return "Config" }
+    if hint == "swift" { return "Swift" }
+    if hint == "kt" { return "Kotlin" }
+    if hint == "diff" { return "Diff" }
+    "Plain"
+}
+
+/// Normalizes CRLF and standalone CR to LF, reporting whether CRLF line endings were seen.
+priv fn normalize_crlf(raw: str) -> (str, bool) {
+    let bs: [u8] = raw
+    let n = bs.len()
+    let first_cr = std.bytes.find_byte(bs, 0u64, n, '\r')
+    if first_cr >= n {
+        return (raw.clone(), false)
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let had_crlf = false
+    let i = 0u64
+    while i < n {
+        let hit = std.bytes.find_byte(bs, i, n, '\r')
+        if hit > i {
+            out.push_bytes(bs[i..hit])
+        }
+        if hit >= n { break }
+        if hit + 1u64 < n && bs[hit + 1u64] == '\n' {
+            had_crlf = true
+            out.push_byte('\n')
+            i = hit + 2u64
+        } else {
+            out.push_byte('\n')
+            i = hit + 1u64
+        }
+    }
+    (std.bytes.Bytes.into_str_lossy(move out), had_crlf)
+}
+
+priv fn make_history_limit() -> ui.doc.HistoryLimit {
+    ui.doc.HistoryLimit { edits: BUFFER_MAX_UNDO_EDITS, bytes: BUFFER_MAX_UNDO_BYTES }
+}
+
+priv fn clamp_char_offset(text: str, at: u64) -> u64 {
+    if at >= text.len() {
+        text.len()
+    } else {
+        std.text.floor_char_boundary(text, at)
+    }
+}
+
+priv fn rebuild_line_starts(text: str, mut starts: Vec<u64>) {
+    starts.clear()
+    starts.push(0u64)
+    let bs: [u8] = text
+    let n = bs.len()
+    let pos = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(bs, pos, n, '\n')
+        if nl >= n { break }
+        starts.push(nl + 1u64)
+        pos = nl + 1u64
+    }
+}
+
+priv fn is_word_scalar(c: u32) -> bool {
+    if c >= 'a' && c <= 'z' { return true }
+    if c >= 'A' && c <= 'Z' { return true }
+    if c >= '0' && c <= '9' { return true }
+    if c == '_' { return true }
+    if c < 128u32 { return false }
+    if c == 0x85u32 || c == 0xA0u32 || c == 0x1680u32 || (c >= 0x2000u32 && c <= 0x206Fu32)
+        || (c >= 0x2190u32 && c <= 0x2BFFu32) || (c >= 0x3000u32 && c <= 0x303Fu32)
+        || (c >= 0x1F000u32 && c <= 0x1FAFFu32) {
+        return false
+    }
+    true
+}
+
+priv fn forward_word_offset(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let p = clamp_char_offset(text, at)
+    while p < n {
+        if is_word_scalar(text.scalar_at(p)) { break }
+        p = std.text.next_grapheme(text, p)
+    }
+    while p < n {
+        if !is_word_scalar(text.scalar_at(p)) { break }
+        p = std.text.next_grapheme(text, p)
+    }
+    p
+}
+
+priv fn backward_word_offset(text: str, at: u64) -> u64 {
+    let p = clamp_char_offset(text, at)
+    while p > 0u64 {
+        let q = std.text.prev_grapheme(text, p)
+        if is_word_scalar(text.scalar_at(q)) { break }
+        p = q
+    }
+    while p > 0u64 {
+        let q = std.text.prev_grapheme(text, p)
+        if !is_word_scalar(text.scalar_at(q)) { break }
+        p = q
+    }
+    p
+}
+
+/// Creates a new clean buffer initialized from `raw_text` (normalizing CRLF to LF in memory).
+pub fn Buffer.new(id: u64, move name: str, path: Option<str>, move raw_text: str) -> Buffer {
+    let (norm, eol_crlf) = normalize_crlf(raw_text)
+    let hint_src = match path {
+        .Some(p) => p,
+        .None => name,
+    }
+    let lang_hint = detect_lang_hint(hint_src)
+    let p_owned: Option<str> = match path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let starts = Vec.with_capacity<u64>(64u64)
+    starts.push(0u64)
+    let b = Buffer {
+        id,
+        name: move name,
+        path: move p_owned,
+        doc: ui.doc.Document.new(move norm, make_history_limit()),
+        cache: "",
+        cache_rev: 0u64,
+        cache_valid: false,
+        line_starts: starts,
+        caret: 0u64,
+        mark: .None,
+        goal_col: .None,
+        scroll_y: 0u64,
+        scroll_x: 0u64,
+        lang_hint,
+        eol_crlf,
+        dirty: false,
+        saved_undo_len: .Some(0u64),
+        recenter_phase: 0u8,
+    }
+    b.sync()
+    move b
+}
+
+/// Refreshes the cached UTF-8 mirror and line-start index when the document revision changed.
+pub fn Buffer.sync(mut b: Buffer) {
+    let rev = b.doc.rev()
+    if !b.cache_valid || b.cache_rev != rev {
+        b.cache.clear()
+        b.doc.push_text(mut b.cache)
+        rebuild_line_starts(b.cache, mut b.line_starts)
+        b.cache_rev = rev
+        b.cache_valid = true
+    }
+    b.caret = clamp_char_offset(b.cache, b.caret)
+    if b.mark is .Some(m) {
+        b.mark = .Some(clamp_char_offset(b.cache, m))
+    }
+}
+
+/// Whether the buffer has unsaved edits.
+pub fn Buffer.is_dirty(b: Buffer) -> bool {
+    b.dirty
+}
+
+/// Returns text formatted for writing to disk, preserving CRLF if originally loaded with CRLF.
+pub fn Buffer.text_for_save(mut b: Buffer) -> str {
+    b.sync()
+    if !b.eol_crlf {
+        return b.cache.clone()
+    }
+    let bs: [u8] = b.cache
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n + b.line_starts.len())
+    let i = 0u64
+    while i < n {
+        let nl = std.bytes.find_byte(bs, i, n, '\n')
+        if nl > i {
+            out.push_bytes(bs[i..nl])
+        }
+        if nl >= n { break }
+        out.push_byte('\r')
+        out.push_byte('\n')
+        i = nl + 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Records that the buffer was saved to `path` under display name `new_name`.
+pub fn Buffer.mark_saved(mut b: Buffer, path: str, move new_name: str) {
+    b.lang_hint = detect_lang_hint(path)
+    b.path = .Some(path.clone())
+    b.name = move new_name
+    b.dirty = false
+    b.saved_undo_len = .Some(b.doc.undo_len())
+}
+
+/// Replaces buffer contents with freshly read disk text (resetting history and cursor).
+pub fn Buffer.replace_all_from_disk(mut b: Buffer, move raw_text: str) {
+    let (norm, eol_crlf) = normalize_crlf(raw_text)
+    b.doc = ui.doc.Document.new(move norm, make_history_limit())
+    b.eol_crlf = eol_crlf
+    b.caret = 0u64
+    b.mark = .None
+    b.goal_col = .None
+    b.scroll_y = 0u64
+    b.scroll_x = 0u64
+    b.dirty = false
+    b.saved_undo_len = .Some(0u64)
+    b.recenter_phase = 0u8
+    b.cache_valid = false
+    b.sync()
+}
+
+/// Current byte length of the normalized buffer text.
+pub fn Buffer.text_len(mut b: Buffer) -> u64 {
+    b.sync()
+    b.cache.len()
+}
+
+/// Cloned copy of the full normalized buffer text (shared by tests in this namespace).
+priv fn buffer_text_str(mut b: Buffer) -> str {
+    b.sync()
+    b.cache.clone()
+}
+
+/// Borrows the cached buffer text (caller must ensure `b.sync()` ran first).
+pub fn Buffer.text_view(b: Buffer) -> view str from { b } {
+    b.cache
+}
+
+/// Number of lines in the buffer (always >= 1).
+pub fn Buffer.line_count(mut b: Buffer) -> u64 {
+    b.sync()
+    if b.line_starts.len() == 0u64 { 1u64 } else { b.line_starts.len() }
+}
+
+/// Returns `(start, end)` content byte offsets for 0-based `line` (excluding trailing LF).
+pub fn Buffer.line_bounds(mut b: Buffer, line: u64) -> (u64, u64) {
+    b.sync()
+    let total = b.line_starts.len()
+    if total == 0u64 { return (0u64, 0u64) }
+    let idx = if line >= total { total - 1u64 } else { line }
+    let start = b.line_starts[idx]
+    let end = if idx + 1u64 < total {
+        b.line_starts[idx + 1u64].saturating_sub(1u64)
+    } else {
+        b.cache.len()
+    }
+    (start, end)
+}
+
+/// Binary searches `b.line_starts` for the 0-based line containing byte offset `off`.
+pub fn Buffer.line_of_offset(mut b: Buffer, off: u64) -> u64 {
+    b.sync()
+    let total = b.line_starts.len()
+    if total <= 1u64 { return 0u64 }
+    let lo = 0u64
+    let hi = total
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if b.line_starts[mid] <= off {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Returns 0-based `(line, visual_cell_col)` for the current caret under `wm`.
+pub fn Buffer.caret_line_col(mut b: Buffer, wm: ui.tokens.WidthMethod) -> (u64, u64) {
+    b.sync()
+    let line = b.line_of_offset(b.caret)
+    let start = b.line_starts[line]
+    let col = ui.tokens.str_width_range_with(b.cache, start, b.caret, wm, 0u64)
+    (line, col)
+}
+
+/// Maps 0-based `(line, target_col)` to a grapheme-aligned byte offset on that line.
+pub fn Buffer.offset_at_line_col(mut b: Buffer, line: u64, target_col: u64, wm: ui.tokens.WidthMethod) -> u64 {
+    let (start, end) = b.line_bounds(line)
+    let pos = start
+    let col = 0u64
+    while pos < end {
+        if col >= target_col { break }
+        let next = std.text.next_grapheme(b.cache, pos)
+        let stop = if next > end { end } else { next }
+        let w = ui.tokens.cluster_width_with(b.cache, pos, stop, wm)
+        if col + w > target_col { break }
+        col += w
+        pos = stop
+    }
+    pos
+}
+
+/// Returns the sorted `(lo, hi)` byte range of the active Emacs region, if non-empty.
+pub fn Buffer.selection_range(mut b: Buffer) -> Option<(u64, u64)> {
+    b.sync()
+    let .Some(m) = b.mark else { return .None }
+    if m == b.caret { return .None }
+    if m < b.caret { .Some((m, b.caret)) } else { .Some((b.caret, m)) }
+}
+
+/// Returns `(top_line, end_line, win_start_byte, win_end_byte)` for a viewport of `max_rows`.
+pub fn Buffer.visible_window_bounds(mut b: Buffer, max_rows: u64) -> (u64, u64, u64, u64) {
+    b.sync()
+    let total = b.line_starts.len()
+    if total == 0u64 { return (0u64, 1u64, 0u64, 0u64) }
+    let top_line = if b.scroll_y >= total { total - 1u64 } else { b.scroll_y }
+    let rows = if max_rows == 0u64 { 1u64 } else { max_rows }
+    let end_line = std.num.min<u64>(total, top_line + rows)
+    let win_start = b.line_starts[top_line]
+    let win_end = if end_line < total {
+        b.line_starts[end_line].saturating_sub(1u64)
+    } else {
+        b.cache.len()
+    }
+    (top_line, end_line, win_start, win_end)
+}
+
+/// Moves caret forward by one grapheme cluster (`C-f` / Right).
+pub fn Buffer.move_forward_char(mut b: Buffer) {
+    b.sync()
+    if b.caret < b.cache.len() {
+        b.caret = std.text.next_grapheme(b.cache, b.caret)
+    }
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+}
+
+/// Moves caret backward by one grapheme cluster (`C-b` / Left).
+pub fn Buffer.move_backward_char(mut b: Buffer) {
+    b.sync()
+    if b.caret > 0u64 {
+        b.caret = std.text.prev_grapheme(b.cache, b.caret)
+    }
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+}
+
+/// Moves caret down one line while preserving sticky `goal_col` (`C-n` / Down).
+pub fn Buffer.move_next_line(mut b: Buffer, wm: ui.tokens.WidthMethod) {
+    let (line, col) = b.caret_line_col(wm)
+    let total = b.line_starts.len()
+    if line + 1u64 >= total { return }
+    let target_col = match b.goal_col {
+        .Some(gc) => gc,
+        .None => col,
+    }
+    b.caret = b.offset_at_line_col(line + 1u64, target_col, wm)
+    b.goal_col = .Some(target_col)
+    b.recenter_phase = 0u8
+}
+
+/// Moves caret up one line while preserving sticky `goal_col` (`C-p` / Up).
+pub fn Buffer.move_prev_line(mut b: Buffer, wm: ui.tokens.WidthMethod) {
+    let (line, col) = b.caret_line_col(wm)
+    if line == 0u64 { return }
+    let target_col = match b.goal_col {
+        .Some(gc) => gc,
+        .None => col,
+    }
+    b.caret = b.offset_at_line_col(line - 1u64, target_col, wm)
+    b.goal_col = .Some(target_col)
+    b.recenter_phase = 0u8
+}
+
+/// Moves caret to the start of the current line (`C-a` / Home).
+pub fn Buffer.move_line_start(mut b: Buffer) {
+    b.sync()
+    let line = b.line_of_offset(b.caret)
+    b.caret = b.line_starts[line]
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+}
+
+/// Moves caret to the end of the current line (`C-e` / End).
+pub fn Buffer.move_line_end(mut b: Buffer) {
+    b.sync()
+    let line = b.line_of_offset(b.caret)
+    let (_start, end) = b.line_bounds(line)
+    b.caret = end
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+}
+
+/// Moves caret forward to the end of the next word (`M-f`).
+pub fn Buffer.move_forward_word(mut b: Buffer) {
+    b.sync()
+    b.caret = forward_word_offset(b.cache, b.caret)
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+}
+
+/// Moves caret backward to the start of the previous word (`M-b`).
+pub fn Buffer.move_backward_word(mut b: Buffer) {
+    b.sync()
+    b.caret = backward_word_offset(b.cache, b.caret)
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+}
+
+/// Moves caret down by one page (`C-v` / PageDown).
+pub fn Buffer.move_page_down(mut b: Buffer, page_h: u64, wm: ui.tokens.WidthMethod) {
+    let (line, col) = b.caret_line_col(wm)
+    let total = b.line_starts.len()
+    let max_line = if total > 0u64 { total - 1u64 } else { 0u64 }
+    let step = if page_h > 2u64 { page_h - 2u64 } else { 1u64 }
+    let target_col = match b.goal_col {
+        .Some(gc) => gc,
+        .None => col,
+    }
+    let next_line = if line + step > max_line { max_line } else { line + step }
+    let max_scroll = if total > page_h { total - page_h } else { 0u64 }
+    b.scroll_y = std.num.min<u64>(b.scroll_y + step, max_scroll)
+    b.caret = b.offset_at_line_col(next_line, target_col, wm)
+    b.goal_col = .Some(target_col)
+    b.recenter_phase = 0u8
+}
+
+/// Moves caret up by one page (`M-v` / PageUp).
+pub fn Buffer.move_page_up(mut b: Buffer, page_h: u64, wm: ui.tokens.WidthMethod) {
+    let (line, col) = b.caret_line_col(wm)
+    let step = if page_h > 2u64 { page_h - 2u64 } else { 1u64 }
+    let target_col = match b.goal_col {
+        .Some(gc) => gc,
+        .None => col,
+    }
+    let prev_line = line.saturating_sub(step)
+    b.scroll_y = b.scroll_y.saturating_sub(step)
+    b.caret = b.offset_at_line_col(prev_line, target_col, wm)
+    b.goal_col = .Some(target_col)
+    b.recenter_phase = 0u8
+}
+
+/// Moves caret to the beginning of the buffer (`M-<`).
+pub fn Buffer.move_buffer_start(mut b: Buffer) {
+    b.sync()
+    b.caret = 0u64
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+}
+
+/// Moves caret to the end of the buffer (`M->`).
+pub fn Buffer.move_buffer_end(mut b: Buffer) {
+    b.sync()
+    b.caret = b.cache.len()
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+}
+
+/// Moves caret to the start of 1-based line `one_based` (`M-g g`).
+pub fn Buffer.goto_line(mut b: Buffer, one_based: u64) {
+    b.sync()
+    let total = b.line_starts.len()
+    let clamped = if one_based <= 1u64 {
+        0u64
+    } else if one_based > total {
+        total.saturating_sub(1u64)
+    } else {
+        one_based - 1u64
+    }
+    b.caret = b.line_starts[clamped]
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+}
+
+/// Cycles vertical recentering (`C-l`): center, top, bottom.
+pub fn Buffer.recenter(mut b: Buffer, view_h: u64) {
+    b.sync()
+    let h = if view_h == 0u64 { 1u64 } else { view_h }
+    let line = b.line_of_offset(b.caret)
+    let total = b.line_starts.len()
+    let max_scroll = if total > h { total - h } else { 0u64 }
+    let raw = match b.recenter_phase {
+        0u8 => line.saturating_sub(h / 2u64),
+        1u8 => line,
+        _ => line.saturating_sub(h.saturating_sub(1u64)),
+    }
+    b.scroll_y = std.num.min<u64>(raw, max_scroll)
+    b.recenter_phase = (b.recenter_phase + 1u8) % 3u8
+}
+
+/// Adjusts `scroll_y` and `scroll_x` so the caret remains inside `view_w x view_h`.
+pub fn Buffer.ensure_cursor_visible(mut b: Buffer, view_w: u64, view_h: u64, wm: ui.tokens.WidthMethod) {
+    let (line, col) = b.caret_line_col(wm)
+    let total = b.line_starts.len()
+    let h = if view_h == 0u64 { 1u64 } else { view_h }
+    let w = if view_w == 0u64 { 1u64 } else { view_w }
+    let max_sy = if total > h { total - h } else { 0u64 }
+    if line < b.scroll_y {
+        b.scroll_y = line
+    } else if line >= b.scroll_y + h {
+        b.scroll_y = line + 1u64 - h
+    }
+    if b.scroll_y > max_sy {
+        b.scroll_y = max_sy
+    }
+    let caret_w = if b.caret < b.cache.len() {
+        let (_s, le) = b.line_bounds(line)
+        if b.caret < le {
+            let ce = std.text.cluster_bounded(b.cache, b.caret, le).end
+            if ce > b.caret {
+                let cw = ui.tokens.cluster_width_with(b.cache, b.caret, ce, wm)
+                std.num.max<u64>(1u64, std.num.min<u64>(cw, w))
+            } else {
+                1u64
+            }
+        } else {
+            1u64
+        }
+    } else {
+        1u64
+    }
+    let right_span = w - caret_w
+    if col < b.scroll_x {
+        b.scroll_x = col
+    } else if col - b.scroll_x > right_span {
+        b.scroll_x = col - right_span
+    }
+}
+
+/// Scrolls the viewport vertically by signed `delta` lines (for mouse wheel).
+pub fn Buffer.scroll_lines(mut b: Buffer, delta: i64, view_h: u64) {
+    b.sync()
+    let total = b.line_starts.len()
+    let h = if view_h == 0u64 { 1u64 } else { view_h }
+    let max_sy = if total > h { total - h } else { 0u64 }
+    if delta < 0i64 {
+        let step = if delta == std.i64.MIN { max_sy } else { (0i64 - delta).to_u64() }
+        b.scroll_y = b.scroll_y.saturating_sub(step)
+    } else if delta > 0i64 {
+        let step = delta.to_u64()
+        b.scroll_y = std.num.min<u64>(std.u64.saturating_add(b.scroll_y, step), max_sy)
+    }
+}
+
+priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bool {
+    let prev_undo = b.doc.undo_len()
+    if b.saved_undo_len is .Some(su) {
+        if prev_undo < su || prev_undo >= BUFFER_MAX_UNDO_EDITS {
+            b.saved_undo_len = .None
+        }
+    }
+    let rev = b.doc.rev()
+    let sel = ui.doc.Selection { anchor: start, caret: end }
+    let .Some(delta) = b.doc.apply(rev, ui.doc.Edit.Replace { selection: sel, text: move text }) else {
+        return false
+    }
+    if b.saved_undo_len is .Some(_) && b.doc.undo_len() != prev_undo + 1u64 {
+        b.saved_undo_len = .None
+    }
+    b.cache_valid = false
+    b.sync()
+    b.caret = ui.doc.boundary(b.cache, delta.at + delta.inserted_len, ui.doc.Edge.After)
+    b.mark = .None
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+    b.dirty = true
+    true
+}
+
+/// Inserts UTF-8 `text` at the current caret.
+pub fn Buffer.insert_text(mut b: Buffer, text: str) -> bool {
+    if text.len() == 0u64 { return false }
+    b.sync()
+    let p = b.caret
+    apply_replace(mut b, p, p, text.clone())
+}
+
+/// Inserts a newline at the caret and keeps the caret before the inserted newline (`C-o`).
+pub fn Buffer.insert_open_line(mut b: Buffer) -> bool {
+    b.sync()
+    let p = b.caret
+    if apply_replace(mut b, p, p, "\n") {
+        b.caret = clamp_char_offset(b.cache, p)
+        true
+    } else {
+        false
+    }
+}
+
+/// Deletes the grapheme cluster before the caret (`Backspace`).
+pub fn Buffer.delete_backward_char(mut b: Buffer) -> bool {
+    b.sync()
+    if b.caret == 0u64 { return false }
+    let p = b.caret
+    let q = std.text.prev_grapheme(b.cache, p)
+    apply_replace(mut b, q, p, "")
+}
+
+/// Deletes the grapheme cluster at/after the caret (`C-d` / `Delete`).
+pub fn Buffer.delete_forward_char(mut b: Buffer) -> bool {
+    b.sync()
+    let p = b.caret
+    if p >= b.cache.len() { return false }
+    let q = std.text.next_grapheme(b.cache, p)
+    apply_replace(mut b, p, q, "")
+}
+
+/// Kills to the end of the current line, or kills the trailing LF when already at EOL (`C-k`).
+pub fn Buffer.kill_line(mut b: Buffer) -> Option<str> {
+    b.sync()
+    let p = b.caret
+    let line = b.line_of_offset(p)
+    let (_start, le) = b.line_bounds(line)
+    let end = if p < le {
+        le
+    } else if le < b.cache.len() {
+        le + 1u64
+    } else {
+        le
+    }
+    if end <= p { return .None }
+    let killed = b.cache[p..end].clone()
+    if apply_replace(mut b, p, end, "") { .Some(killed) } else { .None }
+}
+
+/// Kills forward to the end of the next word (`M-d`).
+pub fn Buffer.kill_word_forward(mut b: Buffer) -> Option<str> {
+    b.sync()
+    let p = b.caret
+    let target = forward_word_offset(b.cache, p)
+    if target <= p { return .None }
+    let killed = b.cache[p..target].clone()
+    if apply_replace(mut b, p, target, "") { .Some(killed) } else { .None }
+}
+
+/// Kills backward to the start of the previous word (`M-Backspace`).
+pub fn Buffer.kill_word_backward(mut b: Buffer) -> Option<str> {
+    b.sync()
+    let p = b.caret
+    let target = backward_word_offset(b.cache, p)
+    if target >= p { return .None }
+    let killed = b.cache[target..p].clone()
+    if apply_replace(mut b, target, p, "") { .Some(killed) } else { .None }
+}
+
+/// Sets the Emacs mark at the current caret (`C-SPC`).
+pub fn Buffer.set_mark(mut b: Buffer) {
+    b.sync()
+    b.mark = .Some(b.caret)
+}
+
+/// Clears the active Emacs mark (`C-g`).
+pub fn Buffer.clear_mark(mut b: Buffer) {
+    b.mark = .None
+}
+
+/// Selects the entire buffer (`C-x h`): mark at 0, caret at end.
+pub fn Buffer.mark_whole_buffer(mut b: Buffer) {
+    b.sync()
+    b.mark = .Some(0u64)
+    b.caret = b.cache.len()
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+}
+
+/// Kills the active region between mark and caret (`C-w`).
+pub fn Buffer.kill_region(mut b: Buffer) -> Option<str> {
+    let .Some((lo, hi)) = b.selection_range() else { return .None }
+    let killed = b.cache[lo..hi].clone()
+    if apply_replace(mut b, lo, hi, "") { .Some(killed) } else { .None }
+}
+
+/// Copies the active region and clears the mark (`M-w`).
+pub fn Buffer.copy_region(mut b: Buffer) -> Option<str> {
+    let .Some((lo, hi)) = b.selection_range() else { return .None }
+    let copied = b.cache[lo..hi].clone()
+    b.mark = .None
+    .Some(copied)
+}
+
+priv fn step_history(mut b: Buffer, redo: bool) -> bool {
+    let rev = b.doc.rev()
+    let edit: ui.doc.Edit = if redo { .Redo } else { .Undo }
+    let .Some(delta) = b.doc.apply(rev, edit) else { return false }
+    b.cache_valid = false
+    b.sync()
+    b.caret = ui.doc.boundary(b.cache, delta.at + delta.inserted_len, ui.doc.Edge.After)
+    b.mark = .None
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+    b.dirty = match b.saved_undo_len {
+        .Some(su) => b.doc.undo_len() != su,
+        .None => true,
+    }
+    true
+}
+
+/// Undoes the last document edit (`C-/` or `C-_`).
+pub fn Buffer.undo(mut b: Buffer) -> bool {
+    step_history(mut b, false)
+}
+
+/// Redoes the last undone document edit (`M-_`).
+pub fn Buffer.redo(mut b: Buffer) -> bool {
+    step_history(mut b, true)
+}
+
+priv fn match_at_ci(hay: [u8], pos: u64, needle: [u8]) -> bool {
+    let qn = needle.len()
+    if pos + qn > hay.len() { return false }
+    for j in 0..qn {
+        if ascii_lower_byte(hay[pos + j]) != ascii_lower_byte(needle[j]) {
+            return false
+        }
+    }
+    true
+}
+
+/// ASCII-case-insensitive forward substring search starting at `from`, wrapping around EOF.
+pub fn Buffer.search_forward(mut b: Buffer, query: str, from: u64) -> Option<u64> {
+    b.sync()
+    let qn = query.len()
+    if qn == 0u64 { return .None }
+    let n = b.cache.len()
+    if qn > n { return .None }
+    let hay: [u8] = b.cache
+    let needle: [u8] = query
+    let max_start = n - qn
+    let start = if from > max_start { 0u64 } else { from }
+    for pos in start..=max_start {
+        if match_at_ci(hay, pos, needle) && b.cache.is_char_boundary(pos) && b.cache.is_char_boundary(pos + qn) {
+            return .Some(pos)
+        }
+    }
+    for pos in 0..start {
+        if match_at_ci(hay, pos, needle) && b.cache.is_char_boundary(pos) && b.cache.is_char_boundary(pos + qn) {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+/// ASCII-case-insensitive backward substring search starting at or before `from`, wrapping around BOF.
+pub fn Buffer.search_backward(mut b: Buffer, query: str, from: u64) -> Option<u64> {
+    b.sync()
+    let qn = query.len()
+    if qn == 0u64 { return .None }
+    let n = b.cache.len()
+    if qn > n { return .None }
+    let hay: [u8] = b.cache
+    let needle: [u8] = query
+    let max_start = n - qn
+    let start = if from > max_start { max_start } else { from }
+    loop (pos: u64 = start) {
+        if match_at_ci(hay, pos, needle) && b.cache.is_char_boundary(pos) && b.cache.is_char_boundary(pos + qn) {
+            return .Some(pos)
+        }
+        if pos == 0u64 { break }
+        continue(pos - 1u64)
+    }
+    if start < max_start {
+        loop (pos: u64 = max_start) {
+            if match_at_ci(hay, pos, needle) && b.cache.is_char_boundary(pos) && b.cache.is_char_boundary(pos + qn) {
+                return .Some(pos)
+            }
+            if pos <= start + 1u64 { break }
+            continue(pos - 1u64)
+        }
+    }
+    .None
+}

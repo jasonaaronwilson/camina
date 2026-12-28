@@ -1,0 +1,660 @@
+/// Major modes (`Markdown`, `Text`, `Fundamental`, and source languages) and `M-q` paragraph
+/// filling for prose buffers.
+namespace emax
+
+/// Major mode controlling syntax highlighting and mode-specific commands such as `M-q`.
+@derive(Copy, std.Eq, std.Show)
+pub enum MajorMode {
+    Fundamental,
+    Text,
+    Markdown,
+    Blood,
+    Rust,
+    Python,
+    JsTs,
+    Cpp,
+    Shell,
+    Json,
+    Sql,
+    Config,
+    Swift,
+    Kotlin,
+    Diff,
+}
+
+/// Human-readable label shown in the tab bar, modeline, and buffer switcher.
+pub fn MajorMode.display_name(m: MajorMode) -> str {
+    match m {
+        .Fundamental => "Fundamental",
+        .Text => "Text",
+        .Markdown => "Markdown",
+        .Blood => "Blood",
+        .Rust => "Rust",
+        .Python => "Python",
+        .JsTs => "JS/TS",
+        .Cpp => "C/C++",
+        .Shell => "Shell",
+        .Json => "JSON",
+        .Sql => "SQL",
+        .Config => "Config",
+        .Swift => "Swift",
+        .Kotlin => "Kotlin",
+        .Diff => "Diff",
+    }
+}
+
+/// `syntax.start` language hint associated with a major mode.
+pub fn MajorMode.syntax_hint(m: MajorMode) -> str {
+    match m {
+        .Blood => "blood",
+        .Rust => "rs",
+        .Python => "py",
+        .JsTs => "ts",
+        .Cpp => "c",
+        .Shell => "sh",
+        .Json => "json",
+        .Sql => "sql",
+        .Config => "yaml",
+        .Swift => "swift",
+        .Kotlin => "kt",
+        .Diff => "diff",
+        .Fundamental | .Text | .Markdown => "plain",
+    }
+}
+
+/// Whether `m` is a prose mode that supports `M-q` (`fill-paragraph`).
+pub fn MajorMode.is_prose(m: MajorMode) -> bool {
+    m is .Markdown | .Text
+}
+
+/// Whether `m` represents a source-code or structured-data mode.
+pub fn MajorMode.is_source(m: MajorMode) -> bool {
+    !(m is .Fundamental | .Text | .Markdown)
+}
+
+priv fn lower_str_ascii(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.text.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let lb = ascii_lower_byte(bs[i])
+        if lb < 128u8 {
+            out.push_byte(lb)
+        } else {
+            return ""
+        }
+    }
+    out
+}
+
+/// Detects the major mode for a buffer filename or path.
+pub fn detect_major_mode(name: str) -> MajorMode {
+    let ext = ext_of_name(name)
+    if ext == "md" || ext == "markdown" || ext == "mdown" || ext == "mkd" || ext == "mdx" {
+        return .Markdown
+    }
+    if ext == "txt" || ext == "text" || ext == "rst" || ext == "org" || ext == "adoc" || ext == "asciidoc" {
+        return .Text
+    }
+    if ext == "blood" { return .Blood }
+    if ext == "rs" { return .Rust }
+    if ext == "py" || ext == "py3" { return .Python }
+    if ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" || ext == "mts" || ext == "cts" {
+        return .JsTs
+    }
+    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "hpp" || ext == "hxx" || ext == "m" || ext == "mm" {
+        return .Cpp
+    }
+    if ext == "sh" || ext == "bash" || ext == "zsh" || ext == "ksh" || ext == "fish" { return .Shell }
+    if ext == "json" || ext == "jsonc" || ext == "json5" { return .Json }
+    if ext == "sql" || ext == "sqlite" || ext == "mysql" || ext == "postgres" { return .Sql }
+    if ext == "yml" || ext == "yaml" || ext == "toml" { return .Config }
+    if ext == "swift" { return .Swift }
+    if ext == "kt" || ext == "kts" { return .Kotlin }
+    if ext == "diff" || ext == "patch" || ext == "udiff" { return .Diff }
+    if ext.len() == 0u64 {
+        let base = lower_str_ascii(basename_of(name))
+        if base == "readme" || base == "license" || base == "copying" || base == "changelog"
+            || base == "todo" || base == "notes" || base == "authors" || base == "news" {
+            return .Text
+        }
+    }
+    .Fundamental
+}
+
+/// Outcome of `Buffer.fill_paragraph`.
+@derive(Copy, std.Eq, std.Show)
+pub enum FillResult {
+    Filled,
+    Unchanged,
+    NothingToFill,
+    UnsupportedMode,
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn leading_ws_end(line: str) -> u64 {
+    let bs: [u8] = line
+    let n = bs.len()
+    let i = 0u64
+    while i < n && is_ws_byte(bs[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn is_blank_line(line: str) -> bool {
+    leading_ws_end(line) >= line.len()
+}
+
+priv fn make_spaces(count: u64) -> str {
+    let out = std.text.with_capacity(count)
+    for _ in 0..count {
+        out.push_byte(' ')
+    }
+    out
+}
+
+priv fn append_words_from_slice(s: str, mut words: Vec<str>) {
+    let bs: [u8] = s
+    let n = bs.len()
+    let i = 0u64
+    while i < n {
+        while i < n && is_ws_byte(bs[i]) {
+            i += 1u64
+        }
+        let start = i
+        while i < n && !is_ws_byte(bs[i]) {
+            i += 1u64
+        }
+        if i > start {
+            words.push(s[start..i].clone())
+        }
+    }
+}
+
+priv fn wrap_words(words: Vec<str>, first_prefix: str, cont_prefix: str, fill_col: u64, wm: ui.tokens.WidthMethod) -> str {
+    if words.len() == 0u64 {
+        return first_prefix.clone()
+    }
+    let out = std.text.with_capacity(128u64)
+    out.push(first_prefix)
+    let line_w = ui.tokens.str_width_with(first_prefix, wm)
+    let cont_w = ui.tokens.str_width_with(cont_prefix, wm)
+    let first_on_line = true
+    for i in 0..words.len() {
+        let w = words[i]
+        let ww = ui.tokens.str_width_with(w, wm)
+        if first_on_line {
+            out.push(w)
+            line_w += ww
+            first_on_line = false
+        } else if line_w + 1u64 + ww <= fill_col {
+            out.push_byte(' ')
+            out.push(w)
+            line_w += 1u64 + ww
+        } else {
+            out.push_byte('\n')
+            out.push(cont_prefix)
+            out.push(w)
+            line_w = cont_w + ww
+        }
+    }
+    out
+}
+
+/// Parses leading blockquote markers (`>` with optional up to 3 leading spaces and optional
+/// single space after each `>`), returning `(quote_depth, inner_byte_start)`.
+priv fn parse_blockquote(line: str) -> (u64, u64) {
+    let bs: [u8] = line
+    let n = bs.len()
+    let pos = 0u64
+    let depth = 0u64
+    while pos < n {
+        let sp = 0u64
+        while pos < n && sp < 3u64 && bs[pos] == ' ' {
+            pos += 1u64
+            sp += 1u64
+        }
+        if pos < n && bs[pos] == '>' {
+            depth += 1u64
+            pos += 1u64
+            if pos < n && bs[pos] == ' ' {
+                pos += 1u64
+            }
+        } else {
+            if depth == 0u64 {
+                return (0u64, 0u64)
+            }
+            pos -= sp
+            return (depth, pos)
+        }
+    }
+    (depth, pos)
+}
+
+priv fn parse_fence(inner: str) -> Option<(u8, u64)> {
+    let bs: [u8] = inner
+    let n = bs.len()
+    let pos = 0u64
+    while pos < n && pos < 3u64 && bs[pos] == ' ' {
+        pos += 1u64
+    }
+    if pos >= n || bs[pos] == ' ' || bs[pos] == '\t' {
+        return .None
+    }
+    let ch = bs[pos]
+    if ch != '`' && ch != '~' {
+        return .None
+    }
+    let count = 0u64
+    while pos + count < n && bs[pos + count] == ch {
+        count += 1u64
+    }
+    if count < 3u64 {
+        return .None
+    }
+    let rest = pos + count
+    if ch == '`' {
+        for j in rest..n {
+            if bs[j] == '`' {
+                return .None
+            }
+        }
+    }
+    .Some((ch, count))
+}
+
+priv fn is_closing_fence(inner: str, fence_ch: u8, fence_len: u64) -> bool {
+    let bs: [u8] = inner
+    let n = bs.len()
+    let pos = 0u64
+    while pos < n && pos < 3u64 && bs[pos] == ' ' {
+        pos += 1u64
+    }
+    if pos >= n || bs[pos] != fence_ch {
+        return false
+    }
+    let count = 0u64
+    while pos + count < n && bs[pos + count] == fence_ch {
+        count += 1u64
+    }
+    if count < fence_len {
+        return false
+    }
+    is_blank_line(inner[pos + count..n])
+}
+
+priv fn is_in_fenced_code(mut b: Buffer, target_line: u64) -> bool {
+    let in_fence = false
+    let fence_ch = 0u8
+    let fence_len = 0u64
+    for ln in 0..=target_line {
+        let (ls, le) = b.line_bounds(ln)
+        let line_s = b.text_view()[ls..le]
+        let (_qd, inner_start) = parse_blockquote(line_s)
+        let inner = line_s[inner_start..line_s.len()]
+        if !in_fence {
+            if parse_fence(inner) is .Some((ch, cnt)) {
+                in_fence = true
+                fence_ch = ch
+                fence_len = cnt
+                if ln == target_line { return true }
+            } else if ln == target_line {
+                return false
+            }
+        } else if is_closing_fence(inner, fence_ch, fence_len) {
+            if ln == target_line { return true }
+            in_fence = false
+            fence_ch = 0u8
+            fence_len = 0u64
+        } else if ln == target_line {
+            return true
+        }
+    }
+    in_fence
+}
+
+priv fn is_atx_heading(inner: str) -> bool {
+    let bs: [u8] = inner
+    let n = bs.len()
+    let pos = 0u64
+    while pos < n && pos < 3u64 && bs[pos] == ' ' {
+        pos += 1u64
+    }
+    if pos >= n || bs[pos] != '#' {
+        return false
+    }
+    let hashes = 0u64
+    while pos + hashes < n && bs[pos + hashes] == '#' {
+        hashes += 1u64
+    }
+    if hashes < 1u64 || hashes > 6u64 {
+        return false
+    }
+    let after = pos + hashes
+    after >= n || is_ws_byte(bs[after])
+}
+
+priv fn is_setext_underline(inner: str) -> bool {
+    let bs: [u8] = inner
+    let n = bs.len()
+    let pos = 0u64
+    while pos < n && pos < 3u64 && bs[pos] == ' ' {
+        pos += 1u64
+    }
+    if pos >= n || (bs[pos] != '=' && bs[pos] != '-') {
+        return false
+    }
+    let ch = bs[pos]
+    let count = 0u64
+    while pos + count < n && bs[pos + count] == ch {
+        count += 1u64
+    }
+    count >= 1u64 && is_blank_line(inner[pos + count..n])
+}
+
+priv fn is_thematic_break(inner: str) -> bool {
+    let bs: [u8] = inner
+    let n = bs.len()
+    let pos = 0u64
+    while pos < n && pos < 3u64 && bs[pos] == ' ' {
+        pos += 1u64
+    }
+    if pos >= n { return false }
+    let ch = bs[pos]
+    if ch != '-' && ch != '*' && ch != '_' {
+        return false
+    }
+    let count = 0u64
+    while pos < n {
+        let c = bs[pos]
+        if c == ch {
+            count += 1u64
+        } else if !is_ws_byte(c) {
+            return false
+        }
+        pos += 1u64
+    }
+    count >= 3u64
+}
+
+priv fn is_table_row(inner: str) -> bool {
+    let bs: [u8] = inner
+    let lead = leading_ws_end(inner)
+    lead < bs.len() && bs[lead] == '|'
+}
+
+priv fn is_html_block_line(inner: str) -> bool {
+    let bs: [u8] = inner
+    let n = bs.len()
+    let pos = 0u64
+    while pos < n && pos < 3u64 && bs[pos] == ' ' {
+        pos += 1u64
+    }
+    if pos + 1u64 >= n || bs[pos] != '<' {
+        return false
+    }
+    let next = bs[pos + 1u64]
+    (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || next == '/' || next == '!'
+}
+
+priv fn is_md_barrier(inner: str) -> bool {
+    if is_blank_line(inner) { return true }
+    if parse_fence(inner) is .Some(_) { return true }
+    if is_atx_heading(inner) { return true }
+    if is_setext_underline(inner) { return true }
+    if is_thematic_break(inner) { return true }
+    if is_table_row(inner) { return true }
+    if is_html_block_line(inner) { return true }
+    false
+}
+
+priv fn is_md_indented_code(inner: str, q_depth: u64) -> bool {
+    if q_depth > 0u64 { return false }
+    let bs: [u8] = inner
+    let n = bs.len()
+    if n == 0u64 { return false }
+    if bs[0u64] == '\t' { return true }
+    let sp = 0u64
+    while sp < n && bs[sp] == ' ' {
+        sp += 1u64
+    }
+    sp >= 4u64
+}
+
+/// Parses an unordered (`-`, `*`, `+`, optional GFM `[ ]`/`[x]`/`[X]`) or ordered (`1.`, `1)`)
+/// list marker at the start of `inner`, returning `(content_byte_start, continuation_indent_width)`.
+priv fn parse_list_marker(inner: str, wm: ui.tokens.WidthMethod) -> Option<(u64, u64)> {
+    let bs: [u8] = inner
+    let n = bs.len()
+    let pos = 0u64
+    while pos < n && pos < 3u64 && bs[pos] == ' ' {
+        pos += 1u64
+    }
+    if pos >= n { return .None }
+    let marker_end = 0u64
+    let ch = bs[pos]
+    if ch == '-' || ch == '*' || ch == '+' {
+        marker_end = pos + 1u64
+    } else if ch >= '0' && ch <= '9' {
+        let d = 0u64
+        while pos + d < n && d < 9u64 && bs[pos + d] >= '0' && bs[pos + d] <= '9' {
+            d += 1u64
+        }
+        if d == 0u64 || pos + d >= n { return .None }
+        let sep = bs[pos + d]
+        if sep != '.' && sep != ')' { return .None }
+        marker_end = pos + d + 1u64
+    } else {
+        return .None
+    }
+    if marker_end >= n || !is_ws_byte(bs[marker_end]) {
+        return .None
+    }
+    let cont_w = ui.tokens.str_width_range_with(inner, 0u64, marker_end, wm, 0u64) + 1u64
+    let cstart = marker_end
+    while cstart < n && is_ws_byte(bs[cstart]) {
+        cstart += 1u64
+    }
+    // Optional GFM task-list checkbox: `[ ] `, `[x] `, `[X] `.
+    if (ch == '-' || ch == '*' || ch == '+') && cstart + 3u64 < n
+        && bs[cstart] == '['
+        && (bs[cstart + 1u64] == ' ' || bs[cstart + 1u64] == 'x' || bs[cstart + 1u64] == 'X')
+        && bs[cstart + 2u64] == ']'
+        && is_ws_byte(bs[cstart + 3u64]) {
+        cstart += 3u64
+        while cstart < n && is_ws_byte(bs[cstart]) {
+            cstart += 1u64
+        }
+    }
+    .Some((cstart, cont_w))
+}
+
+priv fn line_quote_info(mut b: Buffer, line: u64) -> (u64, u64, str) {
+    let (ls, le) = b.line_bounds(line)
+    let line_s = b.text_view()[ls..le]
+    let (qd, inner_start) = parse_blockquote(line_s)
+    let inner = line_s[inner_start..line_s.len()].clone()
+    (qd, inner_start, inner)
+}
+
+priv fn fill_paragraph_text(mut b: Buffer, fill_col: u64, wm: ui.tokens.WidthMethod) -> FillResult {
+    let total = b.line_starts.len()
+    if total == 0u64 { return .NothingToFill }
+    let caret_line = b.line_of_offset(b.caret)
+    let (cs, ce) = b.line_bounds(caret_line)
+    if is_blank_line(b.text_view()[cs..ce]) {
+        return .NothingToFill
+    }
+    let start_line = caret_line
+    while start_line > 0u64 {
+        let (ps, pe) = b.line_bounds(start_line - 1u64)
+        if is_blank_line(b.text_view()[ps..pe]) { break }
+        start_line -= 1u64
+    }
+    let end_line = caret_line
+    while end_line + 1u64 < total {
+        let (ns, ne) = b.line_bounds(end_line + 1u64)
+        if is_blank_line(b.text_view()[ns..ne]) { break }
+        end_line += 1u64
+    }
+    let (s0, e0) = b.line_bounds(start_line)
+    let first_lead = leading_ws_end(b.text_view()[s0..e0])
+    let first_prefix = b.text_view()[s0..s0 + first_lead].clone()
+    let cont_prefix = if end_line > start_line {
+        let (s1, e1) = b.line_bounds(start_line + 1u64)
+        let l1 = leading_ws_end(b.text_view()[s1..e1])
+        b.text_view()[s1..s1 + l1].clone()
+    } else {
+        first_prefix.clone()
+    }
+    let words = Vec.with_capacity<str>(32u64)
+    for ln in start_line..=end_line {
+        let (ls, le) = b.line_bounds(ln)
+        let line_s = b.text_view()[ls..le]
+        append_words_from_slice(line_s, mut words)
+    }
+    let filled = wrap_words(words, first_prefix, cont_prefix, fill_col, wm)
+    let (range_start, _se) = b.line_bounds(start_line)
+    let (_es, range_end) = b.line_bounds(end_line)
+    if b.cache[range_start..range_end] == filled {
+        return .Unchanged
+    }
+    if apply_replace(mut b, range_start, range_end, move filled) {
+        .Filled
+    } else {
+        .Unchanged
+    }
+}
+
+priv fn fill_paragraph_markdown(mut b: Buffer, fill_col: u64, wm: ui.tokens.WidthMethod) -> FillResult {
+    let total = b.line_starts.len()
+    if total == 0u64 { return .NothingToFill }
+    let caret_line = b.line_of_offset(b.caret)
+    if is_in_fenced_code(mut b, caret_line) {
+        return .NothingToFill
+    }
+    let (q_depth, _c_istart, c_inner) = line_quote_info(mut b, caret_line)
+    if is_md_barrier(c_inner) {
+        return .NothingToFill
+    }
+    let caret_is_list = parse_list_marker(c_inner, wm) is .Some(_)
+    if !caret_is_list && caret_line + 1u64 < total {
+        let (nq, _nis, n_inner) = line_quote_info(mut b, caret_line + 1u64)
+        if nq == q_depth && is_setext_underline(n_inner) {
+            return .NothingToFill
+        }
+    }
+
+    // Walk upward to paragraph/list-item start.
+    let start_line = caret_line
+    if !caret_is_list {
+        while start_line > 0u64 {
+            let (pq, _pis, p_inner) = line_quote_info(mut b, start_line - 1u64)
+            if pq != q_depth || is_md_barrier(p_inner) { break }
+            start_line -= 1u64
+            if parse_list_marker(p_inner, wm) is .Some(_) {
+                break
+            }
+        }
+    }
+    let (s_qd, s_istart, s_inner) = line_quote_info(mut b, start_line)
+    let list_info = parse_list_marker(s_inner, wm)
+    let starts_list = list_info is .Some(_)
+    if !starts_list && is_md_indented_code(s_inner, s_qd) {
+        return .NothingToFill
+    }
+
+    // Walk downward to paragraph/list-item end.
+    let end_line = caret_line
+    while end_line + 1u64 < total {
+        let (nq, _nis, n_inner) = line_quote_info(mut b, end_line + 1u64)
+        if nq != q_depth || is_md_barrier(n_inner) { break }
+        if parse_list_marker(n_inner, wm) is .Some(_) { break }
+        if !starts_list && is_md_indented_code(n_inner, nq) { break }
+        end_line += 1u64
+    }
+    if !starts_list && end_line + 1u64 < total {
+        let (nq, _nis, n_inner) = line_quote_info(mut b, end_line + 1u64)
+        if nq == q_depth && is_setext_underline(n_inner) {
+            if end_line > start_line {
+                end_line -= 1u64
+            } else {
+                return .NothingToFill
+            }
+        }
+    }
+
+    let (range_start, _s_end) = b.line_bounds(start_line)
+    let q_prefix = if s_qd > 0u64 {
+        let raw_q = b.text_view()[range_start..range_start + s_istart]
+        let rbs: [u8] = raw_q
+        if rbs.len() > 0u64 && rbs[rbs.len() - 1u64] == ' ' {
+            raw_q.clone()
+        } else {
+            "${raw_q} "
+        }
+    } else {
+        ""
+    }
+    let first_prefix = match list_info {
+        .Some((list_cstart, _list_cont_w)) => "${q_prefix}${s_inner[0u64..list_cstart]}",
+        .None => {
+            let lead1 = leading_ws_end(s_inner)
+            "${q_prefix}${s_inner[0u64..lead1]}"
+        },
+    }
+    let cont_prefix = match list_info {
+        .Some((_list_cstart, list_cont_w)) => "${q_prefix}${make_spaces(list_cont_w)}",
+        .None => {
+            if end_line > start_line {
+                let (_nq, _nis, n_inner) = line_quote_info(mut b, start_line + 1u64)
+                let lead2 = leading_ws_end(n_inner)
+                "${q_prefix}${n_inner[0u64..lead2]}"
+            } else {
+                first_prefix.clone()
+            }
+        },
+    }
+
+    let words = Vec.with_capacity<str>(32u64)
+    for ln in start_line..=end_line {
+        let (_lq, _lis, l_inner) = line_quote_info(mut b, ln)
+        if ln == start_line {
+            match list_info {
+                .Some((list_cstart, _list_cont_w)) => {
+                    append_words_from_slice(l_inner[list_cstart..l_inner.len()], mut words)
+                },
+                .None => append_words_from_slice(l_inner, mut words),
+            }
+        } else {
+            append_words_from_slice(l_inner, mut words)
+        }
+    }
+    let filled = wrap_words(words, first_prefix, cont_prefix, fill_col, wm)
+    let (_es, range_end) = b.line_bounds(end_line)
+    if b.cache[range_start..range_end] == filled {
+        return .Unchanged
+    }
+    if apply_replace(mut b, range_start, range_end, move filled) {
+        .Filled
+    } else {
+        .Unchanged
+    }
+}
+
+/// Reflows the paragraph at the caret to `fill_col` columns in Markdown or Text major modes (`M-q`).
+pub fn Buffer.fill_paragraph(mut b: Buffer, fill_col: u64, wm: ui.tokens.WidthMethod) -> FillResult {
+    if !b.major_mode.is_prose() {
+        return .UnsupportedMode
+    }
+    b.sync()
+    let eff_col = if fill_col == 0u64 { 70u64 } else { fill_col }
+    match b.major_mode {
+        .Markdown => fill_paragraph_markdown(mut b, eff_col, wm),
+        .Text => fill_paragraph_text(mut b, eff_col, wm),
+        _ => .UnsupportedMode,
+    }
+}

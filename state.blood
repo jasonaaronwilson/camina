@@ -95,6 +95,7 @@ pub struct EditorState {
     pub viewport_cols: u16 = 80u16,
     pub viewport_rows: u16 = 24u16,
     pub width_method: ui.tokens.WidthMethod = .Unicode,
+    pub fill_column: u64 = 70u64,
     pub is_split: bool = false,
     pub active_pane: ActivePane = .Top,
     pub other_pane: PaneView = PaneView {},
@@ -420,6 +421,34 @@ priv fn switch_other_window_inner(mut s: EditorState, reveal_caret: bool) {
 /// Switches focus between the top and bottom panes (`C-x o`).
 pub fn EditorState.switch_other_window(mut s: EditorState) {
     switch_other_window_inner(mut s, true)
+}
+
+/// Switches the active buffer's major mode and updates syntax highlighting.
+pub fn EditorState.set_active_major_mode(mut s: EditorState, mode: MajorMode) {
+    s.buffers[s.active].set_major_mode(mode)
+    s.set_status("Mode: ${mode.display_name()}", false)
+}
+
+/// Reflows the paragraph at the caret in Markdown or Text major modes (`M-q`).
+pub fn EditorState.fill_paragraph_active(mut s: EditorState) {
+    match s.buffers[s.active].fill_paragraph(s.fill_column, s.width_method) {
+        .Filled => {
+            sync_other_pane_after_edit(mut s)
+            let (ew, eh) = s.editor_dims()
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+            s.set_status("Filled paragraph", false)
+        },
+        .Unchanged => {
+            s.set_status("Paragraph already filled", false)
+        },
+        .NothingToFill => {
+            s.set_status("Nothing to fill", false)
+        },
+        .UnsupportedMode => {
+            let mode_name = s.buffers[s.active].major_mode.display_name()
+            s.set_status("M-q only works in Markdown/Text modes (current: ${mode_name})", false)
+        },
+    }
 }
 
 /// Closes the active pane and promotes the other pane full-screen (`C-x 0`).
@@ -1123,7 +1152,12 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .ISearchBackward => { s.open_isearch(false); .Redraw },
         .BeginningOfBuffer => { s.buffers[s.active].move_buffer_start(); .Redraw },
         .EndOfBuffer => { s.buffers[s.active].move_buffer_end(); .Redraw },
-        .Recenter => { s.buffers[s.active].recenter(eh); .Redraw },
+        .Recenter => {
+            s.buffers[s.active].recenter(eh)
+            s.status_msg = ""
+            s.status_is_err = false
+            .Redraw
+        },
         .MarkWholeBuffer => { s.buffers[s.active].mark_whole_buffer(); s.set_status("Mark set", false); .Redraw },
         .Undo => {
             if s.buffers[s.active].undo() {
@@ -1176,6 +1210,10 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .DeleteOtherWindows => { s.delete_other_windows(); .Redraw },
         .OtherWindow => { s.switch_other_window(); .Redraw },
         .DeleteWindow => { s.delete_active_window(); .Redraw },
+        .FillParagraph => { s.fill_paragraph_active(); .Redraw },
+        .MarkdownMode => { s.set_active_major_mode(.Markdown); .Redraw },
+        .TextMode => { s.set_active_major_mode(.Text); .Redraw },
+        .FundamentalMode => { s.set_active_major_mode(.Fundamental); .Redraw },
     }
 }
 
@@ -1257,6 +1295,15 @@ priv fn tab_complete_find_file(mut s: EditorState) needs { std.sys.Fs } {
     s.refresh_matches()
 }
 
+priv fn tab_complete_switch_buffer(mut s: EditorState) {
+    if s.palette_matches.len() == 0u64 || s.palette_selected >= s.palette_matches.len() { return }
+    let bi = s.palette_matches[s.palette_selected]
+    let name = s.buffers[bi].name.clone()
+    s.prompt_input.set_text(move name)
+    s.palette_selected = 0u64
+    s.refresh_matches()
+}
+
 priv fn handle_confirm_key(mut s: EditorState, code: u32, key: u32, mods: u8, kill_buf: bool) -> tui.Action {
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         cancel_all(mut s)
@@ -1309,6 +1356,10 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
             }
             if code == terminal.KEY_TAB && (s.overlay is .FindFile) {
                 tab_complete_find_file(mut s)
+                return .Redraw
+            }
+            if code == terminal.KEY_TAB && (s.overlay is .SwitchBuffer) {
+                tab_complete_switch_buffer(mut s)
                 return .Redraw
             }
             let act = s.prompt_input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
@@ -1423,6 +1474,10 @@ priv fn handle_ctrl_x_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     }
     if is_ctrl(code, key, mods, 'w') {
         s.open_write_file_prompt()
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'b') {
+        s.open_buffer_switcher()
         return .Redraw
     }
     let m = mod_bits(mods)
@@ -1550,6 +1605,10 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         s.buffers[s.active].move_buffer_end()
     } else if is_ctrl(code, key, mods, 'l') {
         s.buffers[s.active].recenter(eh)
+        s.status_msg = ""
+        s.status_is_err = false
+    } else if is_alt(code, key, mods, 'q') {
+        s.fill_paragraph_active()
     } else if is_ctrl(code, key, mods, 's') {
         s.open_isearch(true)
         return .Redraw

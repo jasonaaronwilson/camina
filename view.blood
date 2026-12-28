@@ -50,7 +50,7 @@ priv fn emit_clipped_span<M>(
 
 priv fn draw_tab_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
     let n = s.buffers.len()
-    let active_lang = lang_display_name(s.buffers[s.active].lang_hint)
+    let active_lang = s.buffers[s.active].major_mode.display_name()
     v.row_keyed("tabs", width: .Fill, height: .fixed(1u16), background: th.sunken, padding: .x(1u8), gap: 1u8) { mut v =>
         for i in 0..n {
             let is_active = i == s.active
@@ -186,7 +186,7 @@ priv fn draw_active_editor_pane(
             }
 
             // Syntax highlighting across visible lines only.
-            if lang_hint != "plain" && win_end > win_start {
+            if s.buffers[idx].major_mode.is_source() && win_end > win_start {
                 let lexer = syntax.start(lang_hint)
                 let start_lex = if end_line <= 4000u64 {
                     0u64
@@ -259,7 +259,7 @@ priv fn draw_inactive_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: 
     let (caret_line, _caret_col) = s.buffers[idx].line_col_at(s.other_pane.caret, wm)
     let scroll_x = s.other_pane.scroll_x
     let lang_hint = s.buffers[idx].lang_hint.clone()
-    let use_syntax = lang_hint != "plain" && win_end > win_start
+    let use_syntax = s.buffers[idx].major_mode.is_source() && win_end > win_start
 
     let lexer = syntax.start(lang_hint)
     let spans = Vec.with_capacity<syntax.Span>(64u64)
@@ -372,7 +372,7 @@ priv fn draw_modeline(
     let total = s.buffers[idx].line_count()
     let pct = if total <= 1u64 { 100u64 } else { ((line + 1u64) * 100u64) / total }
     let has_mark = s.buffers[idx].mark is .Some(_)
-    let lang = lang_display_name(s.buffers[idx].lang_hint)
+    let lang = s.buffers[idx].major_mode.display_name()
     let eol = if s.buffers[idx].eol_crlf { "CRLF" } else { "LF" }
     let pfx = if is_active {
         match s.prefix {
@@ -411,7 +411,7 @@ priv fn draw_modeline(
             v.text(pfx, foreground: th.accent.foreground, bold: true)
         }
         v.text("Ln ${line + 1u64}, Col ${col + 1u64} (${pct}%)", foreground: pos_fg)
-        v.text(lang, foreground: if is_active { th.quiet.foreground } else { th.faint.foreground })
+        v.text("(${lang})", foreground: if is_active { th.quiet.foreground } else { th.faint.foreground })
         v.text(eol, foreground: th.faint.foreground)
         v.text("UTF-8", foreground: th.faint.foreground)
     }
@@ -458,7 +458,15 @@ priv fn draw_palette_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tui.The
 
     let (title, placeholder, footer): (str, str, str) = match s.overlay {
         .CommandPalette => ("Command Palette (M-x)", "Type a command...", "Enter run  C-n/C-p move  C-g cancel"),
-        .SwitchBuffer => ("Switch Buffer (C-x b)", "Buffer name...", "Enter switch  C-n/C-p move  C-g cancel"),
+        .SwitchBuffer => {
+            let ph = if s.palette_matches.len() > 0u64 {
+                let def_idx = s.palette_matches[0u64]
+                "Buffer name (default: ${s.buffers[def_idx].name})..."
+            } else {
+                "Buffer name..."
+            }
+            ("Switch Buffer (C-x b)", ph, "Enter switch  Tab complete  C-n/C-p move  C-g cancel")
+        },
         .FindFile => ("Find File (C-x C-f) — ${s.file_dir}", "Path or fuzzy filter...", "Enter open  Tab complete  C-g cancel"),
         _ => ("", "", ""),
     }
@@ -523,7 +531,7 @@ priv fn draw_palette_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tui.The
                                     v.text_untrusted(p, foreground: th.quiet.foreground)
                                 }
                                 v.spacer(.Fill, .fixed(1u16))
-                                v.text(lang_display_name(s.buffers[target_idx].lang_hint), foreground: th.faint.foreground)
+                                v.text(s.buffers[target_idx].major_mode.display_name(), foreground: th.faint.foreground)
                             },
                             .FindFile => {
                                 let entry = s.file_entries[target_idx]

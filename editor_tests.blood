@@ -783,3 +783,274 @@ test "TestApp renders split panes moves cursor on C-x o keeps Tab focus and pass
         assert !s.is_split
     }
 }
+
+test "C-x b tab completion C-x C-b and C-l recenter near EOF and short files" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("alpha.txt", "alpha body\n")?
+        std.sys.write_text("beta.md", "beta body\n")?
+        std.sys.write_text("gamma.blood", "namespace g\n")?
+
+        let s = EditorState.new()
+        s.open_path("alpha.txt")
+        s.open_path("beta.md")
+        s.open_path("gamma.blood")
+        assert s.buffers[s.active].name == "gamma.blood"
+
+        // C-x b + fuzzy filter + Tab completion + Enter switches buffer
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'b', 0u8)
+        assert s.overlay is .SwitchBuffer
+        type_ascii(mut s, "alp")
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8)
+        assert s.prompt_input.text() == "alpha.txt"
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].name == "alpha.txt"
+
+        // C-x C-b also opens the buffer switcher
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'b', terminal.MOD_CTRL)
+        assert s.overlay is .SwitchBuffer
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        assert s.overlay is .None
+
+        // C-l cycles center -> top -> bottom on a short file (total < h)
+        let short_txt = "a\nb\nc"
+        s.buffers[s.active] = Buffer.new(10u64, "short.txt", .None, move short_txt)
+        s.viewport_cols = 80u16
+        s.viewport_rows = 15u16 // eh = 12
+        let _ = press_key(mut s, '>', terminal.MOD_ALT)
+        s.set_status("temp status", false)
+        let _ = press_key(mut s, 'l', terminal.MOD_CTRL)
+        assert s.buffers[s.active].scroll_y == 0u64
+        assert s.status_msg == ""
+        let _ = press_key(mut s, 'l', terminal.MOD_CTRL)
+        assert s.buffers[s.active].scroll_y == 2u64
+        let _ = press_key(mut s, 'l', terminal.MOD_CTRL)
+        assert s.buffers[s.active].scroll_y == 0u64
+
+        // C-l cycles center (18) -> top (24) -> bottom (13) near EOF and draw keeps scroll_y
+        let lines = std.text.with_capacity(128u64)
+        for i in 0..25 {
+            if i > 0 { lines.push_byte('\n') }
+            lines.push("l${i}")
+        }
+        s.buffers[s.active] = Buffer.new(11u64, "long.txt", .None, move lines)
+        let _ = press_key(mut s, '>', terminal.MOD_ALT)
+        let _ = press_key(mut s, 'l', terminal.MOD_CTRL)
+        assert s.buffers[s.active].scroll_y == 18u64
+        let _ = press_key(mut s, 'l', terminal.MOD_CTRL)
+        assert s.buffers[s.active].scroll_y == 24u64
+        let _ = press_key(mut s, 'l', terminal.MOD_CTRL)
+        assert s.buffers[s.active].scroll_y == 13u64
+        let _ = press_key(mut s, 'l', terminal.MOD_CTRL)
+        assert s.buffers[s.active].scroll_y == 18u64
+
+        let app = tui.TestApp.new<Msg>(80u16, 15u16)
+        draw_and_audit(mut app, mut s, "recenter-eof-80x15")
+        assert s.buffers[s.active].scroll_y == 18u64
+    }
+}
+
+test "major modes detect markdown text source and fundamental and support M-x switching" {
+    provide { std.sys.MemFs } {
+        assert detect_major_mode("doc.md") is .Markdown
+        assert detect_major_mode("notes.markdown") is .Markdown
+        assert detect_major_mode("todo.txt") is .Text
+        assert detect_major_mode("dir/LICENSE") is .Text
+        assert detect_major_mode("README") is .Text
+        assert detect_major_mode("app.blood") is .Blood
+        assert detect_major_mode("lib.rs") is .Rust
+        assert detect_major_mode("run.py") is .Python
+        assert detect_major_mode("mod.ts") is .JsTs
+        assert detect_major_mode("main.c") is .Cpp
+        assert detect_major_mode("build.sh") is .Shell
+        assert detect_major_mode("cfg.json") is .Json
+        assert detect_major_mode("q.sql") is .Sql
+        assert detect_major_mode("a.yaml") is .Config
+        assert detect_major_mode("v.swift") is .Swift
+        assert detect_major_mode("m.kt") is .Kotlin
+        assert detect_major_mode("p.diff") is .Diff
+        assert detect_major_mode("*scratch*") is .Fundamental
+        assert detect_major_mode("unknown.xyz") is .Fundamental
+
+        assert MajorMode.Markdown.is_prose()
+        assert MajorMode.Text.is_prose()
+        assert !MajorMode.Blood.is_prose()
+        assert !MajorMode.Fundamental.is_prose()
+        assert MajorMode.Blood.is_source()
+        assert !MajorMode.Markdown.is_source()
+
+        let s = EditorState.new()
+        assert s.buffers[s.active].major_mode is .Fundamental
+
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "mode-fundamental")
+        assert app.contains("(Fundamental)")
+
+        // C-x C-w save-as updates major_mode and lang_hint
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'w', terminal.MOD_CTRL)
+        type_ascii(mut s, "notes.md")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].major_mode is .Markdown
+        assert s.buffers[s.active].lang_hint == "plain"
+        draw_and_audit(mut app, mut s, "mode-markdown")
+        assert app.contains("(Markdown)")
+
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'w', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL)
+        type_ascii(mut s, "prog.blood")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].major_mode is .Blood
+        assert s.buffers[s.active].lang_hint == "blood"
+        draw_and_audit(mut app, mut s, "mode-blood")
+        assert app.contains("(Blood)")
+
+        // M-x mode switching commands
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "text-mode")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].major_mode is .Text
+        draw_and_audit(mut app, mut s, "mode-text")
+        assert app.contains("(Text)")
+
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "markdown-mode")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].major_mode is .Markdown
+
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "fundamental-mode")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].major_mode is .Fundamental
+
+        // SwitchBuffer overlay with default placeholder & mode labels passes audits at 80x24 and 40x12
+        s.open_path("notes.md")
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'b', 0u8)
+        draw_and_audit(mut app, mut s, "switchbuf-mode-80x24")
+        app.resize(40u16, 12u16)
+        draw_and_audit(mut app, mut s, "switchbuf-mode-40x12")
+    }
+}
+
+priv fn goto_substring(mut b: Buffer, needle: str) {
+    let off = match b.search_forward(needle, 0u64) {
+        .Some(p) => p,
+        .None => 0u64,
+    }
+    let ln = b.line_of_offset(off)
+    b.goto_line(ln + 1u64)
+}
+
+test "M-q fill-paragraph reflows text and markdown buffers and refuses source buffers" {
+    provide { std.sys.MemFs } {
+        // Source and Fundamental buffers refuse M-q without changing text or dirty flag
+        let s = EditorState.new()
+        let fund_txt = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen"
+        s.buffers[0u64] = Buffer.new(1u64, "*scratch*", .None, fund_txt.clone())
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        assert !s.buffers[0u64].is_dirty()
+        assert std.text.contains(s.status_msg, "Markdown/Text")
+        assert buffer_text_str(mut s.buffers[0u64]) == fund_txt
+
+        std.sys.write_text("code.blood", "pub fn demo() { let x = \"one two three four five six seven eight nine ten eleven\"; }\n")?
+        s.open_path("code.blood")
+        let code_orig = buffer_text_str(mut s.buffers[s.active])
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        assert !s.buffers[s.active].is_dirty()
+        assert std.text.contains(s.status_msg, "Blood")
+        assert buffer_text_str(mut s.buffers[s.active]) == code_orig
+
+        // Text mode: reflows, preserves blank lines and indent, idempotent, single C-/ undo
+        let text_orig = "  alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho\n  sigma tau upsilon\n\nSecond paragraph."
+        s.buffers[s.active] = Buffer.new(3u64, "notes.txt", .None, text_orig.clone())
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        let filled_text = buffer_text_str(mut s.buffers[s.active])
+        let expected_text = "  alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu\n  nu xi omicron pi rho sigma tau upsilon\n\nSecond paragraph."
+        assert filled_text == expected_text
+        assert s.status_msg == "Filled paragraph"
+
+        // Idempotent second M-q
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        assert s.status_msg == "Paragraph already filled"
+        assert buffer_text_str(mut s.buffers[s.active]) == expected_text
+
+        // Single undo restores exact original
+        let _ = press_key(mut s, '/', terminal.MOD_CTRL)
+        assert buffer_text_str(mut s.buffers[s.active]) == text_orig
+
+        // Markdown mode: stops at headings, fences, tables, HRs; handles lists, tasks, blockquotes
+        let md_src = "# Heading line that should stay completely untouched even when very very long\n\nFirst line of a plain paragraph that is definitely longer than seventy characters in total.\n***\n- one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen\n  continuation words\n- next item stays separate\n- [ ] task item with enough words to wrap nicely past the seventy column fill width limit\n1. ordered item with enough words to wrap cleanly past the seventy column fill width\n> quote one two three four five six seven eight nine ten eleven twelve thirteen fourteen\n>\n> second quote paragraph\n```\nlet fenced = \"one two three four five six seven eight nine ten eleven twelve thirteen\";\n```\n| col1 | col2 | very long table row that must never be wrapped by fill paragraph |\nSetext Title\n============\n    indented code line one two three four five six seven eight nine ten eleven twelve\n"
+        s.buffers[s.active] = Buffer.new(4u64, "doc.md", .None, move md_src)
+
+        // Heading untouched
+        s.buffers[s.active].goto_line(1u64)
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        assert s.status_msg == "Nothing to fill"
+
+        // Plain paragraph wrapped and stopped before ***
+        s.buffers[s.active].goto_line(3u64)
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        let after_p = buffer_text_str(mut s.buffers[s.active])
+        assert std.text.contains(after_p, "First line of a plain paragraph that is definitely longer than seventy\ncharacters in total.\n***")
+
+        // Unordered list item wrapped with hanging indent from its continuation line via ESC q
+        goto_substring(mut s.buffers[s.active], "continuation")
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        let _ = press_key(mut s, 'q', 0u8)
+        let after_ul = buffer_text_str(mut s.buffers[s.active])
+        assert std.text.contains(after_ul, "- one two three four five six seven eight nine ten eleven twelve\n  thirteen fourteen fifteen continuation words\n- next item stays separate")
+
+        // Task list item wrapped with 2-space hanging indent via M-x fill-paragraph
+        goto_substring(mut s.buffers[s.active], "task item")
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "fill-paragraph")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        let after_task = buffer_text_str(mut s.buffers[s.active])
+        assert std.text.contains(after_task, "- [ ] task item with enough words to wrap nicely past the seventy\n  column fill width limit")
+
+        // Ordered list item wrapped with 3-space hanging indent
+        goto_substring(mut s.buffers[s.active], "ordered item")
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        let after_ord = buffer_text_str(mut s.buffers[s.active])
+        assert std.text.contains(after_ord, "1. ordered item with enough words to wrap cleanly past the seventy\n   column fill width")
+
+        // Blockquote wrapped and stops at bare > separator
+        goto_substring(mut s.buffers[s.active], "quote one")
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        let after_q = buffer_text_str(mut s.buffers[s.active])
+        assert std.text.contains(after_q, "> quote one two three four five six seven eight nine ten eleven twelve\n> thirteen fourteen\n>\n> second quote paragraph")
+
+        // Fenced code, table, setext heading, and indented code are untouched
+        goto_substring(mut s.buffers[s.active], "let fenced")
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        assert s.status_msg == "Nothing to fill"
+
+        goto_substring(mut s.buffers[s.active], "| col1")
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        assert s.status_msg == "Nothing to fill"
+
+        goto_substring(mut s.buffers[s.active], "Setext Title")
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        assert s.status_msg == "Nothing to fill"
+
+        goto_substring(mut s.buffers[s.active], "indented code")
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        assert s.status_msg == "Nothing to fill"
+
+        // Split pane viewing same Markdown file stays valid after M-q
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        goto_substring(mut s.buffers[s.active], "second quote")
+        let _ = press_key(mut s, 'q', terminal.MOD_ALT)
+        let max_off = s.buffers[s.active].text_len()
+        assert s.other_pane.caret <= max_off
+        assert s.other_pane.scroll_y < s.buffers[s.active].line_count()
+    }
+}

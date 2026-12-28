@@ -32,11 +32,15 @@ pub enum CommandId {
     DeleteOtherWindows,
     OtherWindow,
     DeleteWindow,
+    FillParagraph,
+    MarkdownMode,
+    TextMode,
+    FundamentalMode,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(28u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(32u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -65,6 +69,10 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 25u32, title: "delete-other-windows", hint: "Keep only the active pane", shortcut: "C-x 1", group: "Window" })
     cmds.push(tui.CommandSpec { id: 26u32, title: "other-window", hint: "Switch focus to the other pane", shortcut: "C-x o", group: "Window" })
     cmds.push(tui.CommandSpec { id: 27u32, title: "delete-window", hint: "Close the active pane", shortcut: "C-x 0", group: "Window" })
+    cmds.push(tui.CommandSpec { id: 28u32, title: "fill-paragraph", hint: "Reflow paragraph in Markdown/Text mode", shortcut: "M-q", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 29u32, title: "markdown-mode", hint: "Switch buffer to Markdown major mode", shortcut: "", group: "Mode" })
+    cmds.push(tui.CommandSpec { id: 30u32, title: "text-mode", hint: "Switch buffer to Text major mode", shortcut: "", group: "Mode" })
+    cmds.push(tui.CommandSpec { id: 31u32, title: "fundamental-mode", hint: "Switch buffer to Fundamental major mode", shortcut: "", group: "Mode" })
     cmds
 }
 
@@ -99,6 +107,10 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         25u32 => .Some(.DeleteOtherWindows),
         26u32 => .Some(.OtherWindow),
         27u32 => .Some(.DeleteWindow),
+        28u32 => .Some(.FillParagraph),
+        29u32 => .Some(.MarkdownMode),
+        30u32 => .Some(.TextMode),
+        31u32 => .Some(.FundamentalMode),
         _ => .None,
     }
 }

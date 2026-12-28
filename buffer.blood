@@ -21,6 +21,7 @@ pub struct Buffer {
     pub goal_col: Option<u64>,
     pub scroll_y: u64,
     pub scroll_x: u64,
+    pub major_mode: MajorMode,
     pub lang_hint: str,
     pub eol_crlf: bool,
     priv dirty: bool,
@@ -58,20 +59,7 @@ priv fn ext_of_name(name: str) -> str {
 
 /// Maps a filename or path to a `syntax.start` language hint.
 pub fn detect_lang_hint(name: str) -> str {
-    let ext = ext_of_name(name)
-    if ext == "blood" { return "blood" }
-    if ext == "rs" { return "rs" }
-    if ext == "py" || ext == "py3" { return "py" }
-    if ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs" { return "ts" }
-    if ext == "c" || ext == "h" || ext == "cc" || ext == "cpp" || ext == "cxx" || ext == "hpp" || ext == "hxx" || ext == "m" || ext == "mm" { return "c" }
-    if ext == "sh" || ext == "bash" || ext == "zsh" || ext == "ksh" || ext == "fish" { return "sh" }
-    if ext == "json" || ext == "jsonc" || ext == "json5" { return "json" }
-    if ext == "sql" || ext == "sqlite" || ext == "mysql" || ext == "postgres" { return "sql" }
-    if ext == "yml" || ext == "yaml" || ext == "toml" { return "yaml" }
-    if ext == "swift" { return "swift" }
-    if ext == "kt" || ext == "kts" { return "kt" }
-    if ext == "diff" || ext == "patch" || ext == "udiff" { return "diff" }
-    "plain"
+    detect_major_mode(name).syntax_hint()
 }
 
 /// Human-readable label for a language hint produced by `detect_lang_hint`.
@@ -196,7 +184,8 @@ pub fn Buffer.new(id: u64, move name: str, path: Option<str>, move raw_text: str
         .Some(p) => p,
         .None => name,
     }
-    let lang_hint = detect_lang_hint(hint_src)
+    let major_mode = detect_major_mode(hint_src)
+    let lang_hint = major_mode.syntax_hint()
     let p_owned: Option<str> = match path {
         .Some(p) => .Some(p.clone()),
         .None => .None,
@@ -217,6 +206,7 @@ pub fn Buffer.new(id: u64, move name: str, path: Option<str>, move raw_text: str
         goal_col: .None,
         scroll_y: 0u64,
         scroll_x: 0u64,
+        major_mode,
         lang_hint,
         eol_crlf,
         dirty: false,
@@ -272,9 +262,15 @@ pub fn Buffer.text_for_save(mut b: Buffer) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+/// Sets the buffer's major mode and updates its syntax-highlighting hint accordingly.
+pub fn Buffer.set_major_mode(mut b: Buffer, mode: MajorMode) {
+    b.major_mode = mode
+    b.lang_hint = mode.syntax_hint()
+}
+
 /// Records that the buffer was saved to `path` under display name `new_name`.
 pub fn Buffer.mark_saved(mut b: Buffer, path: str, move new_name: str) {
-    b.lang_hint = detect_lang_hint(path)
+    b.set_major_mode(detect_major_mode(path))
     b.path = .Some(path.clone())
     b.name = move new_name
     b.dirty = false
@@ -595,7 +591,7 @@ pub fn Buffer.recenter(mut b: Buffer, view_h: u64) {
     let h = if view_h == 0u64 { 1u64 } else { view_h }
     let line = b.line_of_offset(b.caret)
     let total = b.line_starts.len()
-    let max_scroll = if total > h { total - h } else { 0u64 }
+    let max_scroll = total.saturating_sub(1u64)
     let raw = match b.recenter_phase {
         0u8 => line.saturating_sub(h / 2u64),
         1u8 => line,
@@ -611,7 +607,7 @@ pub fn Buffer.ensure_cursor_visible(mut b: Buffer, view_w: u64, view_h: u64, wm:
     let total = b.line_starts.len()
     let h = if view_h == 0u64 { 1u64 } else { view_h }
     let w = if view_w == 0u64 { 1u64 } else { view_w }
-    let max_sy = if total > h { total - h } else { 0u64 }
+    let max_sy = total.saturating_sub(1u64)
     if line < b.scroll_y {
         b.scroll_y = line
     } else if line >= b.scroll_y + h {

@@ -3,7 +3,10 @@
 /// and docked bottom Emacs minibuffer.
 namespace emax
 
-priv fn tone_style(tone: syntax.Tone, th: tui.Theme) -> tui.Style {
+priv fn tone_style(tone: syntax.Tone, th: tui.Theme, ov: ThemeOverrides) -> tui.Style {
+    if resolve_syntax_override(tone, ov, th.depth) is .Some(custom) {
+        return custom
+    }
     match tone {
         .Keyword => tui.Style.from_pen(th.ink(.Code(.Keyword))),
         .Type => tui.Style.from_pen(th.ink(.Code(.Type))),
@@ -186,6 +189,7 @@ priv fn draw_active_editor_pane(
             }
 
             // Syntax highlighting across visible lines only.
+            let ov = s.theme_overrides.clone()
             if s.buffers[idx].major_mode.is_source() && win_end > win_start {
                 let lexer = syntax.start(lang_hint)
                 let start_lex = if end_line <= 4000u64 {
@@ -217,7 +221,7 @@ priv fn draw_active_editor_pane(
                         for k in 0..spans.len() {
                             let sp = spans[k]
                             if sp.end > sp.start && !(sp.tone is .Plain | .Space) {
-                                let st = tone_style(sp.tone, th)
+                                let st = tone_style(sp.tone, th, ov)
                                 let abs_lo = ls + sp.start
                                 let abs_hi = ls + sp.end
                                 if abs_lo >= win_start && abs_hi <= win_end {
@@ -260,6 +264,7 @@ priv fn draw_inactive_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: 
     let scroll_x = s.other_pane.scroll_x
     let lang_hint = s.buffers[idx].lang_hint.clone()
     let use_syntax = s.buffers[idx].major_mode.is_source() && win_end > win_start
+    let ov = s.theme_overrides.clone()
 
     let lexer = syntax.start(lang_hint)
     let spans = Vec.with_capacity<syntax.Span>(64u64)
@@ -341,7 +346,7 @@ priv fn draw_inactive_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: 
                                         if slo > cur {
                                             v.span(line_slice[cur..slo], plain_st)
                                         }
-                                        let st = if sp.tone is .Plain | .Space { plain_st } else { tone_style(sp.tone, th) }
+                                        let st = if sp.tone is .Plain | .Space { plain_st } else { tone_style(sp.tone, th, ov) }
                                         v.span(line_slice[slo..shi], st)
                                         cur = shi
                                     }
@@ -379,6 +384,7 @@ priv fn draw_modeline(
             .CtrlX => "C-x-",
             .MetaG => "M-g-",
             .Esc => "ESC-",
+            .Custom { first } => "${format_key_stroke(first)}-",
             .None => "",
         }
     } else {
@@ -599,7 +605,7 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
     s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
     let lay = s.split_layout()
 
-    let th = tui.Theme.from(s.theme_mode, v.color_depth())
+    let th = resolve_theme(s.theme_mode, s.theme_overrides, v.color_depth())
     v.with_theme(th) { mut v =>
         v.col(width: .Fill, height: .Fill, background: th.base) { mut v =>
             draw_tab_bar(s, mut v, th)

@@ -4,9 +4,14 @@ namespace emax
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
         let state = EditorState.new()
+        state.set_config_path(home_config_path())
+        let cfg_warn = state.load_config()
         state.load_args(std.os.args())
+        if cfg_warn is .Some(msg) {
+            state.set_status(move msg, true)
+        }
         let config = tui.RunConfig { title: "emax", mouse: true, kitty: true }
-        let rt = tui.Runtime.new<Msg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let rt = tui.Runtime.new<Msg>(80u16, 24u16, state.theme_mode, terminal.caps_from_env(), config)
         let wake = terminal.WakeChannel.open()
         defer terminal.WakeChannel.close(move wake)
         let inbox = std.sync.Channel.new<Msg>(16u64)

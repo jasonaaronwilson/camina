@@ -1,0 +1,813 @@
+/// User configuration loaded from `~/.emax.json`: theme presets, granular color overrides,
+/// editor options, and rebindable single- and two-chord Emacs keybindings.
+namespace emax
+
+/// Parsed color specification from `~/.emax.json`.
+@derive(Copy, std.Eq, std.Show)
+pub enum ColorSpec {
+    Default,
+    Rgb { r: u8, g: u8, b: u8 },
+    Palette { idx: u8 },
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn rgb_hex(r: u8, g: u8, b: u8) -> Option<ColorSpec> {
+    .Some(.Rgb { r, g, b })
+}
+
+/// Parses `"default"`/`"none"`, `"#RGB"`, `"#RRGGBB"`, or `"ansi:0..255"`.
+pub fn parse_color_spec(raw: str) -> Option<ColorSpec> {
+    let trimmed = raw.trim()
+    let low = lower_str_ascii(trimmed)
+    if low.len() == 0u64 { return .None }
+    if low == "default" || low == "none" {
+        return .Some(.Default)
+    }
+    if low.starts_with("ansi:") {
+        let rest = low[5u64..low.len()]
+        let v = try {
+            std.num.parse_u64(rest)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        if v <= 255u64 {
+            return .Some(.Palette { idx: v.to_u8() })
+        }
+        return .None
+    }
+    let bs: [u8] = low
+    if bs[0u64] == '#' {
+        if bs.len() == 4u64 {
+            let .Some(r) = hex_nibble(bs[1u64]) else { return .None }
+            let .Some(g) = hex_nibble(bs[2u64]) else { return .None }
+            let .Some(b) = hex_nibble(bs[3u64]) else { return .None }
+            return rgb_hex(r * 17u8, g * 17u8, b * 17u8)
+        }
+        if bs.len() == 7u64 {
+            let .Some(r0) = hex_nibble(bs[1u64]) else { return .None }
+            let .Some(r1) = hex_nibble(bs[2u64]) else { return .None }
+            let .Some(g0) = hex_nibble(bs[3u64]) else { return .None }
+            let .Some(g1) = hex_nibble(bs[4u64]) else { return .None }
+            let .Some(b0) = hex_nibble(bs[5u64]) else { return .None }
+            let .Some(b1) = hex_nibble(bs[6u64]) else { return .None }
+            return rgb_hex(r0 * 16u8 + r1, g0 * 16u8 + g1, b0 * 16u8 + b1)
+        }
+    }
+    .None
+}
+
+/// Resolves a `ColorSpec` for the terminal color depth, falling back on C16/Mono.
+pub fn resolve_color_spec(spec: ColorSpec, depth: std.sys.ColorDepth, fallback: ui.tokens.PackedColor) -> ui.tokens.PackedColor {
+    match spec {
+        .Default => ui.tokens.PackedColor.default(),
+        .Rgb { r, g, b } => match depth {
+            .Truecolor => ui.tokens.PackedColor.from_raw(terminal.pack_color(terminal.rgb(r, g, b))),
+            .C256 => ui.tokens.PackedColor.from_raw(terminal.pack_color(terminal.palette(terminal.rgb_to_ansi256_euclidean(r, g, b)))),
+            .C16 | .Mono => fallback,
+        },
+        .Palette { idx } => match depth {
+            .Truecolor | .C256 => ui.tokens.PackedColor.from_raw(terminal.pack_color(terminal.palette(idx))),
+            .C16 | .Mono => fallback,
+        },
+    }
+}
+
+/// Optional color overrides for UI surfaces, inks, and syntax-highlighting tokens.
+pub struct ThemeOverrides {
+    pub sunken: Option<ColorSpec> = .None,
+    pub base: Option<ColorSpec> = .None,
+    pub raised: Option<ColorSpec> = .None,
+    pub overlay: Option<ColorSpec> = .None,
+    pub selected: Option<ColorSpec> = .None,
+    pub border: Option<ColorSpec> = .None,
+    pub border_focus: Option<ColorSpec> = .None,
+    pub text: Option<ColorSpec> = .None,
+    pub title: Option<ColorSpec> = .None,
+    pub quiet: Option<ColorSpec> = .None,
+    pub faint: Option<ColorSpec> = .None,
+    pub accent: Option<ColorSpec> = .None,
+    pub link: Option<ColorSpec> = .None,
+    pub ok: Option<ColorSpec> = .None,
+    pub warn: Option<ColorSpec> = .None,
+    pub danger: Option<ColorSpec> = .None,
+    pub keyword: Option<ColorSpec> = .None,
+    pub type_tok: Option<ColorSpec> = .None,
+    pub string: Option<ColorSpec> = .None,
+    pub comment: Option<ColorSpec> = .None,
+    pub number: Option<ColorSpec> = .None,
+    pub function: Option<ColorSpec> = .None,
+    pub property: Option<ColorSpec> = .None,
+    pub operator: Option<ColorSpec> = .None,
+    pub addition: Option<ColorSpec> = .None,
+    pub deletion: Option<ColorSpec> = .None,
+    pub info: Option<ColorSpec> = .None,
+}
+
+/// Returns an empty set of theme overrides.
+pub fn ThemeOverrides.empty() -> ThemeOverrides {
+    ThemeOverrides {}
+}
+
+priv fn c_rgb(r: u8, g: u8, b: u8) -> Option<ColorSpec> {
+    .Some(.Rgb { r, g, b })
+}
+
+/// Applies one of the built-in theme presets onto `(base_mode, ov)`.
+pub fn apply_theme_preset(raw_name: str, mut base_mode: ui.tokens.Theme, mut ov: ThemeOverrides) -> bool {
+    let name = lower_str_ascii(raw_name.trim())
+    match name {
+        "dark" => {
+            base_mode = .Dark
+            ov = ThemeOverrides.empty()
+            true
+        },
+        "light" => {
+            base_mode = .Light
+            ov = ThemeOverrides.empty()
+            true
+        },
+        "catppuccin-mocha" | "catppuccin" | "mocha" => {
+            base_mode = .Dark
+            ov = ThemeOverrides {
+                sunken: c_rgb(0x18u8, 0x18u8, 0x25u8),
+                base: c_rgb(0x1eu8, 0x1eu8, 0x2eu8),
+                raised: c_rgb(0x31u8, 0x32u8, 0x44u8),
+                overlay: c_rgb(0x18u8, 0x18u8, 0x25u8),
+                selected: c_rgb(0x45u8, 0x47u8, 0x5au8),
+                border: c_rgb(0x58u8, 0x5bu8, 0x70u8),
+                border_focus: c_rgb(0xcbu8, 0xa6u8, 0xf7u8),
+                text: c_rgb(0xcdu8, 0xd6u8, 0xf4u8),
+                title: c_rgb(0xcdu8, 0xd6u8, 0xf4u8),
+                quiet: c_rgb(0xbau8, 0xc2u8, 0xdeu8),
+                faint: c_rgb(0x6cu8, 0x70u8, 0x86u8),
+                accent: c_rgb(0xcbu8, 0xa6u8, 0xf7u8),
+                link: c_rgb(0x89u8, 0xb4u8, 0xfau8),
+                ok: c_rgb(0xa6u8, 0xe3u8, 0xa1u8),
+                warn: c_rgb(0xf9u8, 0xe2u8, 0xafu8),
+                danger: c_rgb(0xf3u8, 0x8bu8, 0xa8u8),
+                keyword: c_rgb(0xcbu8, 0xa6u8, 0xf7u8),
+                type_tok: c_rgb(0xf9u8, 0xe2u8, 0xafu8),
+                string: c_rgb(0xa6u8, 0xe3u8, 0xa1u8),
+                comment: c_rgb(0x6cu8, 0x70u8, 0x86u8),
+                number: c_rgb(0xfau8, 0xb3u8, 0x87u8),
+                function: c_rgb(0x89u8, 0xb4u8, 0xfau8),
+                property: c_rgb(0x89u8, 0xdcu8, 0xebu8),
+                operator: c_rgb(0x94u8, 0xe2u8, 0xd5u8),
+                addition: c_rgb(0xa6u8, 0xe3u8, 0xa1u8),
+                deletion: c_rgb(0xf3u8, 0x8bu8, 0xa8u8),
+                info: c_rgb(0x89u8, 0xdcu8, 0xebu8),
+            }
+            true
+        },
+        "gruvbox-dark" | "gruvbox" => {
+            base_mode = .Dark
+            ov = ThemeOverrides {
+                sunken: c_rgb(0x1du8, 0x20u8, 0x21u8),
+                base: c_rgb(0x28u8, 0x28u8, 0x28u8),
+                raised: c_rgb(0x3cu8, 0x38u8, 0x36u8),
+                overlay: c_rgb(0x1du8, 0x20u8, 0x21u8),
+                selected: c_rgb(0x50u8, 0x49u8, 0x45u8),
+                border: c_rgb(0x66u8, 0x5cu8, 0x54u8),
+                border_focus: c_rgb(0xfau8, 0xbdu8, 0x2fu8),
+                text: c_rgb(0xebu8, 0xdbu8, 0xb2u8),
+                title: c_rgb(0xfbu8, 0xf1u8, 0xc7u8),
+                quiet: c_rgb(0xd5u8, 0xc4u8, 0xa1u8),
+                faint: c_rgb(0x92u8, 0x83u8, 0x74u8),
+                accent: c_rgb(0xfau8, 0xbdu8, 0x2fu8),
+                link: c_rgb(0x83u8, 0xa5u8, 0x98u8),
+                ok: c_rgb(0xb8u8, 0xbbu8, 0x26u8),
+                warn: c_rgb(0xfeu8, 0x80u8, 0x19u8),
+                danger: c_rgb(0xfbu8, 0x49u8, 0x34u8),
+                keyword: c_rgb(0xfbu8, 0x49u8, 0x34u8),
+                type_tok: c_rgb(0xfau8, 0xbdu8, 0x2fu8),
+                string: c_rgb(0xb8u8, 0xbbu8, 0x26u8),
+                comment: c_rgb(0x92u8, 0x83u8, 0x74u8),
+                number: c_rgb(0xd3u8, 0x86u8, 0x9bu8),
+                function: c_rgb(0x8eu8, 0xc0u8, 0x7cu8),
+                property: c_rgb(0x83u8, 0xa5u8, 0x98u8),
+                operator: c_rgb(0xfeu8, 0x80u8, 0x19u8),
+                addition: c_rgb(0xb8u8, 0xbbu8, 0x26u8),
+                deletion: c_rgb(0xfbu8, 0x49u8, 0x34u8),
+                info: c_rgb(0x83u8, 0xa5u8, 0x98u8),
+            }
+            true
+        },
+        "nord" => {
+            base_mode = .Dark
+            ov = ThemeOverrides {
+                sunken: c_rgb(0x27u8, 0x2cu8, 0x36u8),
+                base: c_rgb(0x2eu8, 0x34u8, 0x40u8),
+                raised: c_rgb(0x3bu8, 0x42u8, 0x52u8),
+                overlay: c_rgb(0x27u8, 0x2cu8, 0x36u8),
+                selected: c_rgb(0x43u8, 0x4cu8, 0x5eu8),
+                border: c_rgb(0x4cu8, 0x56u8, 0x6au8),
+                border_focus: c_rgb(0x88u8, 0xc0u8, 0xd0u8),
+                text: c_rgb(0xe5u8, 0xe9u8, 0xf0u8),
+                title: c_rgb(0xecu8, 0xefu8, 0xf4u8),
+                quiet: c_rgb(0xd8u8, 0xdeu8, 0xe9u8),
+                faint: c_rgb(0x7bu8, 0x88u8, 0xa1u8),
+                accent: c_rgb(0x88u8, 0xc0u8, 0xd0u8),
+                link: c_rgb(0x81u8, 0xa1u8, 0xc1u8),
+                ok: c_rgb(0xa3u8, 0xbeu8, 0x8cu8),
+                warn: c_rgb(0xebu8, 0xcbu8, 0x8bu8),
+                danger: c_rgb(0xbfu8, 0x61u8, 0x6au8),
+                keyword: c_rgb(0x81u8, 0xa1u8, 0xc1u8),
+                type_tok: c_rgb(0x8fu8, 0xbcu8, 0xbbu8),
+                string: c_rgb(0xa3u8, 0xbeu8, 0x8cu8),
+                comment: c_rgb(0x7bu8, 0x88u8, 0xa1u8),
+                number: c_rgb(0xb4u8, 0x8eu8, 0xadu8),
+                function: c_rgb(0x88u8, 0xc0u8, 0xd0u8),
+                property: c_rgb(0xd8u8, 0xdeu8, 0xe9u8),
+                operator: c_rgb(0x81u8, 0xa1u8, 0xc1u8),
+                addition: c_rgb(0xa3u8, 0xbeu8, 0x8cu8),
+                deletion: c_rgb(0xbfu8, 0x61u8, 0x6au8),
+                info: c_rgb(0x88u8, 0xc0u8, 0xd0u8),
+            }
+            true
+        },
+        "solarized-dark" => {
+            base_mode = .Dark
+            ov = ThemeOverrides {
+                sunken: c_rgb(0x00u8, 0x21u8, 0x2bu8),
+                base: c_rgb(0x00u8, 0x2bu8, 0x36u8),
+                raised: c_rgb(0x07u8, 0x36u8, 0x42u8),
+                overlay: c_rgb(0x00u8, 0x21u8, 0x2bu8),
+                selected: c_rgb(0x09u8, 0x43u8, 0x52u8),
+                border: c_rgb(0x58u8, 0x6eu8, 0x75u8),
+                border_focus: c_rgb(0x26u8, 0x8bu8, 0xd2u8),
+                text: c_rgb(0x93u8, 0xa1u8, 0xa1u8),
+                title: c_rgb(0xeeu8, 0xe8u8, 0xd5u8),
+                quiet: c_rgb(0x83u8, 0x94u8, 0x96u8),
+                faint: c_rgb(0x58u8, 0x6eu8, 0x75u8),
+                accent: c_rgb(0x26u8, 0x8bu8, 0xd2u8),
+                link: c_rgb(0x2au8, 0xa1u8, 0x98u8),
+                ok: c_rgb(0x85u8, 0x99u8, 0x00u8),
+                warn: c_rgb(0xb5u8, 0x89u8, 0x00u8),
+                danger: c_rgb(0xdcu8, 0x32u8, 0x2fu8),
+                keyword: c_rgb(0x85u8, 0x99u8, 0x00u8),
+                type_tok: c_rgb(0xb5u8, 0x89u8, 0x00u8),
+                string: c_rgb(0x2au8, 0xa1u8, 0x98u8),
+                comment: c_rgb(0x58u8, 0x6eu8, 0x75u8),
+                number: c_rgb(0xd3u8, 0x36u8, 0x82u8),
+                function: c_rgb(0x26u8, 0x8bu8, 0xd2u8),
+                property: c_rgb(0x2au8, 0xa1u8, 0x98u8),
+                operator: c_rgb(0x93u8, 0xa1u8, 0xa1u8),
+                addition: c_rgb(0x85u8, 0x99u8, 0x00u8),
+                deletion: c_rgb(0xdcu8, 0x32u8, 0x2fu8),
+                info: c_rgb(0x26u8, 0x8bu8, 0xd2u8),
+            }
+            true
+        },
+        "solarized-light" => {
+            base_mode = .Light
+            ov = ThemeOverrides {
+                sunken: c_rgb(0xeeu8, 0xe8u8, 0xd5u8),
+                base: c_rgb(0xfdu8, 0xf6u8, 0xe3u8),
+                raised: c_rgb(0xeeu8, 0xe8u8, 0xd5u8),
+                overlay: c_rgb(0xfdu8, 0xf6u8, 0xe3u8),
+                selected: c_rgb(0xdau8, 0xd3u8, 0xbdu8),
+                border: c_rgb(0x93u8, 0xa1u8, 0xa1u8),
+                border_focus: c_rgb(0x26u8, 0x8bu8, 0xd2u8),
+                text: c_rgb(0x58u8, 0x6eu8, 0x75u8),
+                title: c_rgb(0x07u8, 0x36u8, 0x42u8),
+                quiet: c_rgb(0x65u8, 0x7bu8, 0x83u8),
+                faint: c_rgb(0x83u8, 0x94u8, 0x96u8),
+                accent: c_rgb(0x26u8, 0x8bu8, 0xd2u8),
+                link: c_rgb(0x2au8, 0xa1u8, 0x98u8),
+                ok: c_rgb(0x6cu8, 0x7cu8, 0x00u8),
+                warn: c_rgb(0xb5u8, 0x89u8, 0x00u8),
+                danger: c_rgb(0xdcu8, 0x32u8, 0x2fu8),
+                keyword: c_rgb(0x6cu8, 0x7cu8, 0x00u8),
+                type_tok: c_rgb(0xb5u8, 0x89u8, 0x00u8),
+                string: c_rgb(0x2au8, 0xa1u8, 0x98u8),
+                comment: c_rgb(0x83u8, 0x94u8, 0x96u8),
+                number: c_rgb(0xd3u8, 0x36u8, 0x82u8),
+                function: c_rgb(0x26u8, 0x8bu8, 0xd2u8),
+                property: c_rgb(0x2au8, 0xa1u8, 0x98u8),
+                operator: c_rgb(0x65u8, 0x7bu8, 0x83u8),
+                addition: c_rgb(0x6cu8, 0x7cu8, 0x00u8),
+                deletion: c_rgb(0xdcu8, 0x32u8, 0x2fu8),
+                info: c_rgb(0x26u8, 0x8bu8, 0xd2u8),
+            }
+            true
+        },
+        "tokyo-night" | "tokyonight" => {
+            base_mode = .Dark
+            ov = ThemeOverrides {
+                sunken: c_rgb(0x16u8, 0x16u8, 0x1eu8),
+                base: c_rgb(0x1au8, 0x1bu8, 0x26u8),
+                raised: c_rgb(0x24u8, 0x28u8, 0x3bu8),
+                overlay: c_rgb(0x16u8, 0x16u8, 0x1eu8),
+                selected: c_rgb(0x2eu8, 0x3cu8, 0x64u8),
+                border: c_rgb(0x41u8, 0x48u8, 0x68u8),
+                border_focus: c_rgb(0x7au8, 0xa2u8, 0xf7u8),
+                text: c_rgb(0xc0u8, 0xcau8, 0xf5u8),
+                title: c_rgb(0xc0u8, 0xcau8, 0xf5u8),
+                quiet: c_rgb(0xa9u8, 0xb1u8, 0xd6u8),
+                faint: c_rgb(0x56u8, 0x5fu8, 0x89u8),
+                accent: c_rgb(0x7au8, 0xa2u8, 0xf7u8),
+                link: c_rgb(0x7du8, 0xcfu8, 0xffu8),
+                ok: c_rgb(0x9eu8, 0xceu8, 0x6au8),
+                warn: c_rgb(0xe0u8, 0xafu8, 0x68u8),
+                danger: c_rgb(0xf7u8, 0x76u8, 0x8eu8),
+                keyword: c_rgb(0xbbu8, 0x9au8, 0xf7u8),
+                type_tok: c_rgb(0x2au8, 0xc3u8, 0xdeu8),
+                string: c_rgb(0x9eu8, 0xceu8, 0x6au8),
+                comment: c_rgb(0x56u8, 0x5fu8, 0x89u8),
+                number: c_rgb(0xffu8, 0x9eu8, 0x64u8),
+                function: c_rgb(0x7au8, 0xa2u8, 0xf7u8),
+                property: c_rgb(0x73u8, 0xdau8, 0xcau8),
+                operator: c_rgb(0x89u8, 0xddu8, 0xffu8),
+                addition: c_rgb(0x9eu8, 0xceu8, 0x6au8),
+                deletion: c_rgb(0xf7u8, 0x76u8, 0x8eu8),
+                info: c_rgb(0x7du8, 0xcfu8, 0xffu8),
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Applies one granular color override key (e.g. `"base"`, `"accent"`, `"keyword"`).
+pub fn apply_color_override(mut ov: ThemeOverrides, raw_key: str, spec: ColorSpec) -> bool {
+    let key = lower_str_ascii(raw_key.trim())
+    match key {
+        "sunken" => { ov.sunken = .Some(spec); true },
+        "base" => { ov.base = .Some(spec); true },
+        "raised" => { ov.raised = .Some(spec); true },
+        "overlay" => { ov.overlay = .Some(spec); true },
+        "selected" => { ov.selected = .Some(spec); true },
+        "border" => { ov.border = .Some(spec); true },
+        "border_focus" => { ov.border_focus = .Some(spec); true },
+        "text" => { ov.text = .Some(spec); true },
+        "title" => { ov.title = .Some(spec); true },
+        "quiet" => { ov.quiet = .Some(spec); true },
+        "faint" => { ov.faint = .Some(spec); true },
+        "accent" => { ov.accent = .Some(spec); true },
+        "link" => { ov.link = .Some(spec); true },
+        "ok" => { ov.ok = .Some(spec); true },
+        "warn" => { ov.warn = .Some(spec); true },
+        "danger" => { ov.danger = .Some(spec); true },
+        "keyword" => { ov.keyword = .Some(spec); true },
+        "type" => { ov.type_tok = .Some(spec); true },
+        "string" => { ov.string = .Some(spec); true },
+        "comment" => { ov.comment = .Some(spec); true },
+        "number" | "literal" | "constant" => { ov.number = .Some(spec); true },
+        "function" => { ov.function = .Some(spec); true },
+        "property" | "parameter" => { ov.property = .Some(spec); true },
+        "operator" | "punctuation" => { ov.operator = .Some(spec); true },
+        "addition" => { ov.addition = .Some(spec); true },
+        "deletion" => { ov.deletion = .Some(spec); true },
+        "info" => { ov.info = .Some(spec); true },
+        _ => false,
+    }
+}
+
+priv fn apply_opt_color(opt: Option<ColorSpec>, depth: std.sys.ColorDepth, fallback: ui.tokens.PackedColor) -> ui.tokens.PackedColor {
+    match opt {
+        .Some(sp) => resolve_color_spec(sp, depth, fallback),
+        .None => fallback,
+    }
+}
+
+priv fn apply_opt_pen(opt: Option<ColorSpec>, depth: std.sys.ColorDepth, base: tui.InkPen) -> tui.InkPen {
+    tui.InkPen {
+        foreground: apply_opt_color(opt, depth, base.foreground),
+        attributes: base.attributes,
+    }
+}
+
+/// Builds a `tui.Theme` from `(base_mode, ov)` adapted to the terminal's color depth.
+pub fn resolve_theme(base_mode: ui.tokens.Theme, ov: ThemeOverrides, depth: std.sys.ColorDepth) -> tui.Theme {
+    let th = tui.Theme.from(base_mode, depth)
+    tui.Theme {
+        sunken: apply_opt_color(ov.sunken, depth, th.sunken),
+        base: apply_opt_color(ov.base, depth, th.base),
+        raised: apply_opt_color(ov.raised, depth, th.raised),
+        overlay: apply_opt_color(ov.overlay, depth, th.overlay),
+        selected: apply_opt_color(ov.selected, depth, th.selected),
+        text: apply_opt_pen(ov.text, depth, th.text),
+        title: apply_opt_pen(ov.title, depth, th.title),
+        quiet: apply_opt_pen(ov.quiet, depth, th.quiet),
+        faint: apply_opt_pen(ov.faint, depth, th.faint),
+        accent: apply_opt_pen(ov.accent, depth, th.accent),
+        link: apply_opt_pen(ov.link, depth, th.link),
+        ok: apply_opt_pen(ov.ok, depth, th.ok),
+        warn: apply_opt_pen(ov.warn, depth, th.warn),
+        danger: apply_opt_pen(ov.danger, depth, th.danger),
+        border: apply_opt_color(ov.border, depth, th.border),
+        border_focus: apply_opt_color(ov.border_focus, depth, th.border_focus),
+        depth,
+        mode: base_mode,
+    }
+}
+
+/// Resolves an overridden syntax token style, or `None` on C16/Mono or when unconfigured.
+pub fn resolve_syntax_override(tone: syntax.Tone, ov: ThemeOverrides, depth: std.sys.ColorDepth) -> Option<tui.Style> {
+    if depth is .C16 | .Mono { return .None }
+    let (opt, bold, italic): (Option<ColorSpec>, bool, bool) = match tone {
+        .Keyword => (ov.keyword, true, false),
+        .Type => (ov.type_tok, false, false),
+        .StringLit => (ov.string, false, false),
+        .Comment => (ov.comment, false, true),
+        .Number | .Constant => (ov.number, false, false),
+        .Function => (ov.function, false, false),
+        .Property | .Parameter => (ov.property, false, false),
+        .Operator | .Punctuation => (ov.operator, false, false),
+        .Addition => (ov.addition, false, false),
+        .Deletion => (ov.deletion, false, false),
+        .Info => (ov.info, false, false),
+        _ => (.None, false, false),
+    }
+    let .Some(spec) = opt else { return .None }
+    let fg = resolve_color_spec(spec, depth, ui.tokens.PackedColor.default())
+    .Some(tui.Style { foreground: fg, bold, italic })
+}
+
+/// One parsed keyboard chord (`code` + masked `MOD_*` bits).
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct KeyStroke {
+    pub code: u32,
+    pub mods: u8,
+}
+
+/// A single- or two-chord Emacs key sequence.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct KeySeq {
+    pub first: KeyStroke,
+    pub second: Option<KeyStroke>,
+}
+
+/// One custom binding entry loaded from `~/.emax.json` (`cmd == .None` means unbound).
+pub struct CustomBinding {
+    pub label: str,
+    pub seq: KeySeq,
+    pub cmd: Option<CommandId>,
+}
+
+/// Result of consulting custom keybindings for an incoming key event.
+@derive(Copy, std.Eq, std.Show)
+pub enum BindingMatch {
+    NotFound,
+    Bound { cmd: CommandId },
+    Unbound,
+}
+
+/// Parses one chord token such as `"C-z"`, `"M-p"`, `"C-M-f"`, `"C-SPC"`, `"M-<"`, or `"F5"`.
+pub fn parse_key_stroke(raw: str) -> Option<KeyStroke> {
+    let s = raw.trim()
+    let n = s.len()
+    if n == 0u64 { return .None }
+    let mods = 0u8
+    let pos = 0u64
+    loop {
+        if n - pos > 6u64 && s.is_char_boundary(pos + 6u64) && lower_str_ascii(s[pos..pos + 6u64]) == "super-" {
+            mods = mods | terminal.MOD_SUPER
+            pos += 6u64
+        } else if n - pos > 2u64 && s.is_char_boundary(pos + 2u64) {
+            let pfx = lower_str_ascii(s[pos..pos + 2u64])
+            if pfx == "c-" {
+                mods = mods | terminal.MOD_CTRL
+                pos += 2u64
+            } else if pfx == "m-" || pfx == "a-" {
+                mods = mods | terminal.MOD_ALT
+                pos += 2u64
+            } else if pfx == "s-" {
+                mods = mods | terminal.MOD_SHIFT
+                pos += 2u64
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    if pos >= n { return .None }
+    let rest = s[pos..n]
+    let bs: [u8] = rest
+    if bs.len() == 1u64 {
+        let b = bs[0u64]
+        if b < 32u8 || b >= 127u8 { return .None }
+        let code = if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0u8 {
+            ascii_lower_byte(b).to_u32()
+        } else {
+            b.to_u32()
+        }
+        return .Some(KeyStroke { code, mods })
+    }
+    let key_low = lower_str_ascii(rest)
+    let named: Option<u32> = match key_low {
+        "spc" | "space" => .Some(32u32),
+        "ret" | "enter" | "return" => .Some(terminal.KEY_ENTER),
+        "tab" => .Some(terminal.KEY_TAB),
+        "esc" | "escape" => .Some(terminal.KEY_ESCAPE),
+        "backspace" | "bs" => .Some(terminal.KEY_BACKSPACE),
+        "delete" | "del" => .Some(terminal.KEY_DELETE),
+        "insert" | "ins" => .Some(terminal.KEY_INSERT),
+        "left" => .Some(terminal.KEY_LEFT),
+        "right" => .Some(terminal.KEY_RIGHT),
+        "up" => .Some(terminal.KEY_UP),
+        "down" => .Some(terminal.KEY_DOWN),
+        "home" => .Some(terminal.KEY_HOME),
+        "end" => .Some(terminal.KEY_END),
+        "pageup" | "pgup" | "prior" => .Some(terminal.KEY_PAGE_UP),
+        "pagedown" | "pgdn" | "next" => .Some(terminal.KEY_PAGE_DOWN),
+        "f1" => .Some(terminal.KEY_F1),
+        "f2" => .Some(terminal.KEY_F1 + 1u32),
+        "f3" => .Some(terminal.KEY_F1 + 2u32),
+        "f4" => .Some(terminal.KEY_F1 + 3u32),
+        "f5" => .Some(terminal.KEY_F1 + 4u32),
+        "f6" => .Some(terminal.KEY_F1 + 5u32),
+        "f7" => .Some(terminal.KEY_F1 + 6u32),
+        "f8" => .Some(terminal.KEY_F1 + 7u32),
+        "f9" => .Some(terminal.KEY_F1 + 8u32),
+        "f10" => .Some(terminal.KEY_F1 + 9u32),
+        "f11" => .Some(terminal.KEY_F1 + 10u32),
+        "f12" => .Some(terminal.KEY_F1 + 11u32),
+        _ => .None,
+    }
+    match named {
+        .Some(code) => .Some(KeyStroke { code, mods }),
+        .None => .None,
+    }
+}
+
+/// Parses a single- or two-chord Emacs key sequence (e.g. `"C-z"`, `"C-x r"`, `"C-c 2"`).
+pub fn parse_key_seq(raw: str) -> Option<KeySeq> {
+    let bs: [u8] = raw.trim()
+    let n = bs.len()
+    if n == 0u64 { return .None }
+    let tokens = Vec.with_capacity<str>(3u64)
+    let i = 0u64
+    while i < n {
+        while i < n && bs[i] == ' ' {
+            i += 1u64
+        }
+        let start = i
+        while i < n && bs[i] != ' ' {
+            i += 1u64
+        }
+        if i > start {
+            tokens.push(raw.trim()[start..i].clone())
+        }
+    }
+    if tokens.len() == 1u64 {
+        let .Some(first) = parse_key_stroke(tokens[0u64]) else { return .None }
+        return .Some(KeySeq { first, second: .None })
+    }
+    if tokens.len() == 2u64 {
+        let .Some(first) = parse_key_stroke(tokens[0u64]) else { return .None }
+        let .Some(second) = parse_key_stroke(tokens[1u64]) else { return .None }
+        return .Some(KeySeq { first, second: .Some(second) })
+    }
+    .None
+}
+
+/// Formats a `KeyStroke` for prefix display in the modeline and echo area.
+pub fn format_key_stroke(ks: KeyStroke) -> str {
+    let out = std.text.with_capacity(16u64)
+    if (ks.mods & terminal.MOD_CTRL) != 0u8 { out.push("C-") }
+    if (ks.mods & terminal.MOD_ALT) != 0u8 { out.push("M-") }
+    if (ks.mods & terminal.MOD_SHIFT) != 0u8 { out.push("S-") }
+    if (ks.mods & terminal.MOD_SUPER) != 0u8 { out.push("Super-") }
+    if ks.code == 32u32 { out.push("SPC") }
+    else if ks.code == terminal.KEY_ENTER { out.push("RET") }
+    else if ks.code == terminal.KEY_TAB { out.push("TAB") }
+    else if ks.code == terminal.KEY_ESCAPE { out.push("ESC") }
+    else if ks.code == terminal.KEY_BACKSPACE { out.push("BS") }
+    else if ks.code == terminal.KEY_DELETE { out.push("DEL") }
+    else if ks.code == terminal.KEY_INSERT { out.push("INS") }
+    else if ks.code == terminal.KEY_LEFT { out.push("Left") }
+    else if ks.code == terminal.KEY_RIGHT { out.push("Right") }
+    else if ks.code == terminal.KEY_UP { out.push("Up") }
+    else if ks.code == terminal.KEY_DOWN { out.push("Down") }
+    else if ks.code == terminal.KEY_HOME { out.push("Home") }
+    else if ks.code == terminal.KEY_END { out.push("End") }
+    else if ks.code == terminal.KEY_PAGE_UP { out.push("PgUp") }
+    else if ks.code == terminal.KEY_PAGE_DOWN { out.push("PgDn") }
+    else if ks.code >= terminal.KEY_F1 && ks.code <= terminal.KEY_F1 + 11u32 {
+        out.push("F${(ks.code - terminal.KEY_F1 + 1u32).to_u64()}")
+    } else if ks.code >= 33u32 && ks.code <= 126u32 {
+        out.push(std.text.from_scalar(ks.code))
+    } else {
+        out.push("?")
+    }
+    out
+}
+
+/// Checks whether a decoded key event matches `want`.
+pub fn stroke_matches(want: KeyStroke, code: u32, key: u32, mods: u8) -> bool {
+    let want_m = mod_bits(want.mods)
+    let got_m = mod_bits(mods)
+    if want.code == 32u32 && (want_m == terminal.MOD_CTRL || want_m == (terminal.MOD_CTRL | terminal.MOD_SHIFT)) {
+        return is_ctrl_space(code, key, mods)
+    }
+    if (want_m & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0u8 {
+        if want.code >= 'a' && want.code <= 'z' {
+            return got_m == want_m && key_matches_letter(code, key, want.code)
+        }
+        if want.code >= 33u32 && want.code <= 126u32 {
+            let base_m = want_m & ~terminal.MOD_SHIFT
+            let got_base = got_m & ~terminal.MOD_SHIFT
+            return got_base == base_m && (code == want.code || (key != 0u32 && key == want.code))
+        }
+    }
+    if want_m == 0u8 && want.code >= 'A' && want.code <= 'Z' {
+        return (got_m == 0u8 && code == want.code)
+            || (got_m == terminal.MOD_SHIFT && key_matches_letter(code, key, want.code))
+    }
+    got_m == want_m && code == want.code
+}
+
+/// Looks up a single-chord custom binding (last matching entry wins).
+pub fn lookup_single_binding(bindings: Vec<CustomBinding>, code: u32, key: u32, mods: u8) -> BindingMatch {
+    let res = BindingMatch.NotFound
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        if b.seq.second is .None && stroke_matches(b.seq.first, code, key, mods) {
+            res = match b.cmd {
+                .Some(cmd) => .Bound { cmd },
+                .None => .Unbound,
+            }
+        }
+    }
+    res
+}
+
+/// Looks up a two-chord custom binding under `prefix` (last matching entry wins).
+pub fn lookup_two_chord_binding(bindings: Vec<CustomBinding>, prefix: KeyStroke, code: u32, key: u32, mods: u8) -> BindingMatch {
+    let res = BindingMatch.NotFound
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        if b.seq.second is .Some(sec) && b.seq.first == prefix && stroke_matches(sec, code, key, mods) {
+            res = match b.cmd {
+                .Some(cmd) => .Bound { cmd },
+                .None => .Unbound,
+            }
+        }
+    }
+    res
+}
+
+/// Returns the matching custom prefix stroke if any active two-chord binding starts with this key.
+pub fn has_custom_prefix(bindings: Vec<CustomBinding>, code: u32, key: u32, mods: u8) -> Option<KeyStroke> {
+    for i in 0..bindings.len() {
+        let b = bindings[i]
+        if b.seq.second is .Some(_) && b.cmd is .Some(_) && stroke_matches(b.seq.first, code, key, mods) {
+            return .Some(b.seq.first)
+        }
+    }
+    .None
+}
+
+/// JSON schema for `~/.emax.json`.
+@derive(std.Json)
+pub struct EmaxConfig {
+    @std.Json(omit_empty) pub theme: Option<str> = .None,
+    @std.Json(omit_empty) pub line_numbers: Option<bool> = .None,
+    @std.Json(omit_empty) pub fill_column: Option<u64> = .None,
+    @std.Json(omit_empty) pub colors: Option<Map<str, str>> = .None,
+    @std.Json(omit_empty) pub keybindings: Option<Map<str, Option<str>>> = .None,
+}
+
+/// Resolves `$HOME/.emax.json`, if `HOME` is set and non-empty.
+pub fn home_config_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    if home.trim().len() == 0u64 { return .None }
+    .Some(std.path.join(home, ".emax.json"))
+}
+
+priv fn note_warn(mut first_warn: Option<str>, move msg: str) {
+    if first_warn is .None {
+        first_warn = .Some(move msg)
+    }
+}
+
+/// Parses and applies JSON config text onto `s`, returning the first error or warning if any.
+/// Malformed JSON leaves existing editor settings untouched.
+pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
+    let cfg = try {
+        std.json.decode<EmaxConfig>(json_text)?
+    } catch {
+        std.json.Bad { .. } => {
+            return .Some("Config JSON error: invalid syntax or schema")
+        },
+    }
+    s.theme_mode = .Dark
+    s.theme_overrides = ThemeOverrides.empty()
+    s.show_line_numbers = true
+    s.fill_column = 70u64
+    s.custom_bindings.clear()
+
+    let first_warn: Option<str> = .None
+    if cfg.theme is .Some(tname) {
+        if !apply_theme_preset(tname, mut s.theme_mode, mut s.theme_overrides) {
+            note_warn(mut first_warn, "Unknown theme: ${tname}")
+        }
+    }
+    if cfg.line_numbers is .Some(ln) {
+        s.show_line_numbers = ln
+    }
+    if cfg.fill_column is .Some(fc) {
+        if fc >= 20u64 && fc <= 400u64 {
+            s.fill_column = fc
+        } else {
+            note_warn(mut first_warn, "fill_column must be 20..400 (got ${fc})")
+        }
+    }
+    if cfg.colors is .Some(cmap) {
+        let keys = cmap.keys_view()
+        for k in keys {
+            if cmap.get_view(k) is .Some(val) {
+                match parse_color_spec(val) {
+                    .Some(spec) => {
+                        if !apply_color_override(mut s.theme_overrides, k, spec) {
+                            note_warn(mut first_warn, "Unknown color key: ${k}")
+                        }
+                    },
+                    .None => note_warn(mut first_warn, "Invalid color '${val}' for '${k}'"),
+                }
+            }
+        }
+    }
+    if cfg.keybindings is .Some(kmap) {
+        let keys = kmap.keys_view()
+        for k in keys {
+            let trimmed_k = k.trim()
+            match parse_key_seq(trimmed_k) {
+                .None => note_warn(mut first_warn, "Invalid key sequence: ${k}"),
+                .Some(seq) => {
+                    match kmap.get_cloned(k) {
+                        .Some(.None) => {
+                            s.custom_bindings.push(CustomBinding { label: trimmed_k.clone(), seq, cmd: .None })
+                        },
+                        .Some(.Some(cmd_raw)) => {
+                            let cmd_clean = lower_str_ascii(cmd_raw.trim())
+                            if cmd_clean.len() == 0u64 || cmd_clean == "unbound" || cmd_clean == "none" {
+                                s.custom_bindings.push(CustomBinding { label: trimmed_k.clone(), seq, cmd: .None })
+                            } else {
+                                match command_from_name(cmd_raw) {
+                                    .Some(cmd) => {
+                                        s.custom_bindings.push(CustomBinding { label: trimmed_k.clone(), seq, cmd: .Some(cmd) })
+                                    },
+                                    .None => note_warn(mut first_warn, "Unknown command: ${cmd_raw}"),
+                                }
+                            }
+                        },
+                        .None => (),
+                    }
+                },
+            }
+        }
+    }
+    s.sync_palette_shortcuts()
+    move first_warn
+}
+
+/// Configures the file path used by `load_config`, `reload-config`, and `open-config`.
+pub fn EditorState.set_config_path(mut s: EditorState, path: Option<str>) {
+    s.config_path = match path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+}
+
+/// Loads `s.config_path` if configured and present on disk (silent when absent).
+pub fn EditorState.load_config(mut s: EditorState) -> Option<str> needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.config_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let .Some(p) = move p_opt else { return .None }
+    let exists = try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return .None }
+    let read_err = ""
+    let content = ""
+    let ok = try {
+        content = std.sys.Fs.read_text(p)?
+        true
+    } catch {
+        std.Malformed { .. } => {
+            read_err = "Cannot read ${p}: invalid UTF-8"
+            false
+        },
+        std.sys.IoError { kind, .. } => {
+            read_err = "Cannot read ${p}: ${io_error_label(kind)}"
+            false
+        },
+    }
+    if !ok {
+        return .Some(move read_err)
+    }
+    apply_config_json(mut s, content)
+}

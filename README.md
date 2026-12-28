@@ -52,12 +52,40 @@ blood test
 
 `ESC` works as a prefix for Meta (`M-`) bindings.
 
+## Configuration (`~/.emax.json`)
+
+Emax loads `~/.emax.json` automatically on startup if it exists. All fields are optional:
+
+```json
+{
+  "theme": "catppuccin-mocha",
+  "line_numbers": true,
+  "fill_column": 70,
+  "colors": {
+    "base": "#1e1e2e",
+    "accent": "ansi:214",
+    "keyword": "#cba6f7"
+  },
+  "keybindings": {
+    "C-z": "undo",
+    "C-c 2": "split-window-below",
+    "C-x 2": null
+  }
+}
+```
+
+- Built-in themes: `dark`, `light`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `solarized-dark`, `solarized-light`, `tokyo-night`
+- Colors accept `#RRGGBB`, `#RGB`, `ansi:0..255`, or `default` (automatically adapted for 256-color and C16/Mono terminals)
+- Keybindings accept single chords (`C-z`, `M-p`, `F5`, `C-M-f`) or two-chord sequences (`C-x r`, `C-c 2`); `null` or `""` unbinds
+- Use `M-x reload-config` to reload without restarting, or `M-x open-config` to edit `~/.emax.json`
+
 ## Files
 
 - `main.blood` — Entry point and TUI runtime setup
 - `state.blood` — Editor state, key/mouse/paste dispatch, file and buffer management
 - `buffer.blood` — Document-backed text buffer, cursor motion, editing, undo/redo, and search
 - `modes.blood` — Major mode detection and `M-q` paragraph filling for Markdown/Text buffers
+- `config.blood` — `~/.emax.json` config loading, theme presets, color overrides, and keybindings
 - `view.blood` — TUI rendering (tab bar, gutter, syntax highlighting, modeline, palettes, minibuffer)
 - `commands.blood` — Command palette registry (`M-x`)
 - `editor_tests.blood` — Unit and headless TUI tests

@@ -18,6 +18,7 @@ pub enum Prefix {
     CtrlX,
     MetaG,
     Esc,
+    Custom { first: KeyStroke },
 }
 
 /// Active modal palette, bottom minibuffer prompt, or confirmation state.
@@ -99,6 +100,9 @@ pub struct EditorState {
     pub is_split: bool = false,
     pub active_pane: ActivePane = .Top,
     pub other_pane: PaneView = PaneView {},
+    pub config_path: Option<str> = .None,
+    pub theme_overrides: ThemeOverrides = ThemeOverrides.empty(),
+    pub custom_bindings: Vec<CustomBinding> = [],
 }
 
 priv const KEY_MOD_MASK: u8 = terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META
@@ -1132,10 +1136,77 @@ priv fn request_kill_buffer(mut s: EditorState) {
     }
 }
 
-/// Executes a command from the `M-x` palette.
+/// Refreshes command-palette shortcut labels to reflect active custom keybindings.
+pub fn EditorState.sync_palette_shortcuts(mut s: EditorState) {
+    s.palette_cmds = build_command_specs()
+    let bn = s.custom_bindings.len()
+    if bn == 0u64 { return }
+    for i in 0..s.palette_cmds.len() {
+        let cmd_opt = command_from_id(s.palette_cmds[i].id)
+        if s.palette_cmds[i].shortcut.len() > 0u64 {
+            if parse_key_seq(s.palette_cmds[i].shortcut) is .Some(def_seq) {
+                for j in 0..bn {
+                    if s.custom_bindings[j].seq == def_seq {
+                        s.palette_cmds[i].shortcut = ""
+                    }
+                }
+            }
+        }
+        if cmd_opt is .Some(want_cmd) {
+            for j in 0..bn {
+                if s.custom_bindings[j].cmd is .Some(bound_cmd) {
+                    if bound_cmd == want_cmd {
+                        s.palette_cmds[i].shortcut = s.custom_bindings[j].label.clone()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Reloads `~/.emax.json` interactively (resetting to defaults if the file was deleted).
+pub fn EditorState.reload_config_interactive(mut s: EditorState) needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.config_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let .Some(p) = move p_opt else {
+        s.set_status("No config path configured", true)
+        return
+    }
+    let exists = try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        let _ = apply_config_json(mut s, "{}")
+        s.set_status("No ${p} found (using defaults)", false)
+        return
+    }
+    match s.load_config() {
+        .Some(msg) => s.set_status(move msg, true),
+        .None => s.set_status("Reloaded ${p}", false),
+    }
+}
+
+/// Opens `~/.emax.json` in a buffer.
+pub fn EditorState.open_config_file(mut s: EditorState) needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.config_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    match move p_opt {
+        .Some(p) => s.open_path(p),
+        .None => s.set_status("No config path configured", true),
+    }
+}
+
+/// Executes a command from the `M-x` palette or a custom keybinding.
 pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Action needs { std.sys.Fs } {
     close_overlay(mut s)
-    let (_ew, eh) = s.editor_dims()
+    let (ew, eh) = s.editor_dims()
+    let wm = s.width_method
     match cmd {
         .FindFile => { s.open_find_file(); .Redraw },
         .SaveBuffer => { let _ = s.save_active(); .Redraw },
@@ -1150,8 +1221,8 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .GotoLine => { s.open_goto_line_prompt(); .Redraw },
         .ISearchForward => { s.open_isearch(true); .Redraw },
         .ISearchBackward => { s.open_isearch(false); .Redraw },
-        .BeginningOfBuffer => { s.buffers[s.active].move_buffer_start(); .Redraw },
-        .EndOfBuffer => { s.buffers[s.active].move_buffer_end(); .Redraw },
+        .BeginningOfBuffer => { s.buffers[s.active].move_buffer_start(); s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
+        .EndOfBuffer => { s.buffers[s.active].move_buffer_end(); s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
         .Recenter => {
             s.buffers[s.active].recenter(eh)
             s.status_msg = ""
@@ -1162,25 +1233,30 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .Undo => {
             if s.buffers[s.active].undo() {
                 sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
                 s.set_status("Undo", false)
             } else {
                 s.set_status("No further undo", false)
             }
+            s.last_was_kill = false
             .Redraw
         },
         .Redo => {
             if s.buffers[s.active].redo() {
                 sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
                 s.set_status("Redo", false)
             } else {
                 s.set_status("No further redo", false)
             }
+            s.last_was_kill = false
             .Redraw
         },
         .KillLine => {
             if s.buffers[s.active].kill_line() is .Some(k) {
                 record_kill(mut s, move k)
                 sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
             }
             .Redraw
         },
@@ -1188,6 +1264,7 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             if s.kill_ring.len() > 0u64 {
                 let _ = s.buffers[s.active].insert_text(s.kill_ring)
                 sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
                 s.last_was_kill = false
             }
             .Redraw
@@ -1198,6 +1275,7 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             .Redraw
         },
         .ToggleTheme => {
+            s.theme_overrides = ThemeOverrides.empty()
             s.theme_mode = match s.theme_mode {
                 .Dark => .Light,
                 .Light => .Dark,
@@ -1214,6 +1292,80 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .MarkdownMode => { s.set_active_major_mode(.Markdown); .Redraw },
         .TextMode => { s.set_active_major_mode(.Text); .Redraw },
         .FundamentalMode => { s.set_active_major_mode(.Fundamental); .Redraw },
+        .ReloadConfig => { s.reload_config_interactive(); .Redraw },
+        .OpenConfig => { s.open_config_file(); .Redraw },
+        .ExecuteExtendedCommand => { s.open_command_palette(); .Redraw },
+        .KeyboardQuit => { cancel_all(mut s); .Redraw },
+        .ForwardChar => { s.buffers[s.active].move_forward_char(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
+        .BackwardChar => { s.buffers[s.active].move_backward_char(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
+        .NextLine => { s.buffers[s.active].move_next_line(wm); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
+        .PrevLine => { s.buffers[s.active].move_prev_line(wm); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
+        .MoveLineStart => { s.buffers[s.active].move_line_start(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
+        .MoveLineEnd => { s.buffers[s.active].move_line_end(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
+        .ForwardWord => { s.buffers[s.active].move_forward_word(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
+        .BackwardWord => { s.buffers[s.active].move_backward_word(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
+        .PageDown => { s.buffers[s.active].move_page_down(eh, wm); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
+        .PageUp => { s.buffers[s.active].move_page_up(eh, wm); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
+        .SetMark => { s.buffers[s.active].set_mark(); s.last_was_kill = false; s.set_status("Mark set", false); .Redraw },
+        .KillRegion => {
+            if s.buffers[s.active].kill_region() is .Some(k) {
+                s.kill_ring = move k
+                s.last_was_kill = true
+                sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            } else {
+                s.last_was_kill = false
+                s.set_status("No region active", false)
+            }
+            .Redraw
+        },
+        .CopyRegion => {
+            if s.buffers[s.active].copy_region() is .Some(k) {
+                s.kill_ring = move k
+                s.set_status("Region copied", false)
+            } else {
+                s.set_status("No region active", false)
+            }
+            s.last_was_kill = false
+            .Redraw
+        },
+        .KillWord => {
+            if s.buffers[s.active].kill_word_forward() is .Some(k) {
+                record_kill(mut s, move k)
+                sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            }
+            .Redraw
+        },
+        .BackwardKillWord => {
+            if s.buffers[s.active].kill_word_backward() is .Some(k) {
+                record_kill(mut s, move k)
+                sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            }
+            .Redraw
+        },
+        .OpenLine => {
+            let _ = s.buffers[s.active].insert_open_line()
+            sync_other_pane_after_edit(mut s)
+            s.last_was_kill = false
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            .Redraw
+        },
+        .DeleteForwardChar => {
+            let _ = s.buffers[s.active].delete_forward_char()
+            sync_other_pane_after_edit(mut s)
+            s.last_was_kill = false
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            .Redraw
+        },
+        .DeleteBackwardChar => {
+            let _ = s.buffers[s.active].delete_backward_char()
+            sync_other_pane_after_edit(mut s)
+            s.last_was_kill = false
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            .Redraw
+        },
     }
 }
 
@@ -1685,6 +1837,39 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     .Redraw
 }
 
+priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    s.prefix = .None
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        s.set_status("Quit", false)
+        return .Redraw
+    }
+    match lookup_two_chord_binding(s.custom_bindings, prefix, code, key, mods) {
+        .Bound { cmd } => s.execute_command(cmd),
+        .Unbound => { s.set_status("Key unbound", false); .Redraw },
+        .NotFound => {
+            s.set_status("Unknown ${format_key_stroke(prefix)} binding", true)
+            .Redraw
+        },
+    }
+}
+
+priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    match lookup_single_binding(s.custom_bindings, code, key, mods) {
+        .Bound { cmd } => return s.execute_command(cmd),
+        .Unbound => { s.set_status("Key unbound", false); return .Redraw },
+        .NotFound => (),
+    }
+    if has_custom_prefix(s.custom_bindings, code, key, mods) is .Some(first) {
+        if !is_ctrl(code, key, mods, 'x') && !is_alt(code, key, mods, 'g') {
+            s.prefix = .Custom { first }
+            s.status_msg = "${format_key_stroke(first)}-"
+            s.status_is_err = false
+            return .Redraw
+        }
+    }
+    handle_normal_key(mut s, code, key, mods)
+}
+
 /// Dispatches a single key press event (ignoring releases).
 pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs } {
     if kind == terminal.KEY_RELEASE { return .None }
@@ -1692,18 +1877,41 @@ pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mod
         return handle_overlay_key(mut s, code, key, mods)
     }
     match s.prefix {
-        .CtrlX => handle_ctrl_x_key(mut s, code, key, mods),
-        .MetaG => handle_meta_g_key(mut s, code, key, mods),
+        .CtrlX => {
+            if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+                s.prefix = .None
+                s.set_status("Quit", false)
+                return .Redraw
+            }
+            match lookup_two_chord_binding(s.custom_bindings, KeyStroke { code: 'x', mods: terminal.MOD_CTRL }, code, key, mods) {
+                .Bound { cmd } => { s.prefix = .None; s.execute_command(cmd) },
+                .Unbound => { s.prefix = .None; s.set_status("Key unbound", false); .Redraw },
+                .NotFound => handle_ctrl_x_key(mut s, code, key, mods),
+            }
+        },
+        .MetaG => {
+            if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+                s.prefix = .None
+                s.set_status("Quit", false)
+                return .Redraw
+            }
+            match lookup_two_chord_binding(s.custom_bindings, KeyStroke { code: 'g', mods: terminal.MOD_ALT }, code, key, mods) {
+                .Bound { cmd } => { s.prefix = .None; s.execute_command(cmd) },
+                .Unbound => { s.prefix = .None; s.set_status("Key unbound", false); .Redraw },
+                .NotFound => handle_meta_g_key(mut s, code, key, mods),
+            }
+        },
+        .Custom { first } => handle_custom_prefix_key(mut s, first, code, key, mods),
         .Esc => {
             s.prefix = .None
             if code == terminal.KEY_ESCAPE || is_ctrl(code, key, mods, 'g') {
                 s.set_status("Quit", false)
                 .Redraw
             } else {
-                handle_normal_key(mut s, code, key, mods | terminal.MOD_ALT)
+                handle_normal_dispatch(mut s, code, key, mods | terminal.MOD_ALT)
             }
         },
-        .None => handle_normal_key(mut s, code, key, mods),
+        .None => handle_normal_dispatch(mut s, code, key, mods),
     }
 }
 

@@ -36,11 +36,33 @@ pub enum CommandId {
     MarkdownMode,
     TextMode,
     FundamentalMode,
+    ReloadConfig,
+    OpenConfig,
+    ExecuteExtendedCommand,
+    KeyboardQuit,
+    ForwardChar,
+    BackwardChar,
+    NextLine,
+    PrevLine,
+    MoveLineStart,
+    MoveLineEnd,
+    ForwardWord,
+    BackwardWord,
+    PageDown,
+    PageUp,
+    SetMark,
+    KillRegion,
+    CopyRegion,
+    KillWord,
+    BackwardKillWord,
+    OpenLine,
+    DeleteForwardChar,
+    DeleteBackwardChar,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(32u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(34u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -73,6 +95,8 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 29u32, title: "markdown-mode", hint: "Switch buffer to Markdown major mode", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 30u32, title: "text-mode", hint: "Switch buffer to Text major mode", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 31u32, title: "fundamental-mode", hint: "Switch buffer to Fundamental major mode", shortcut: "", group: "Mode" })
+    cmds.push(tui.CommandSpec { id: 32u32, title: "reload-config", hint: "Reload ~/.emax.json", shortcut: "", group: "Config" })
+    cmds.push(tui.CommandSpec { id: 33u32, title: "open-config", hint: "Open ~/.emax.json", shortcut: "", group: "Config" })
     cmds
 }
 
@@ -111,6 +135,70 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         29u32 => .Some(.MarkdownMode),
         30u32 => .Some(.TextMode),
         31u32 => .Some(.FundamentalMode),
+        32u32 => .Some(.ReloadConfig),
+        33u32 => .Some(.OpenConfig),
+        _ => .None,
+    }
+}
+
+/// Resolves an Emacs command name (case-insensitive) to a `CommandId` for `~/.emax.json`.
+pub fn command_from_name(raw: str) -> Option<CommandId> {
+    let name = lower_str_ascii(raw.trim())
+    match name {
+        "find-file" => .Some(.FindFile),
+        "save-buffer" => .Some(.SaveBuffer),
+        "write-file" => .Some(.WriteFile),
+        "save-some-buffers" => .Some(.SaveSomeBuffers),
+        "revert-buffer" => .Some(.RevertBuffer),
+        "switch-to-buffer" => .Some(.SwitchBuffer),
+        "kill-buffer" => .Some(.KillBuffer),
+        "new-buffer" => .Some(.NewBuffer),
+        "next-buffer" => .Some(.NextBuffer),
+        "previous-buffer" => .Some(.PrevBuffer),
+        "goto-line" => .Some(.GotoLine),
+        "isearch-forward" => .Some(.ISearchForward),
+        "isearch-backward" => .Some(.ISearchBackward),
+        "beginning-of-buffer" => .Some(.BeginningOfBuffer),
+        "end-of-buffer" => .Some(.EndOfBuffer),
+        "recenter-top-bottom" | "recenter" => .Some(.Recenter),
+        "mark-whole-buffer" => .Some(.MarkWholeBuffer),
+        "undo" => .Some(.Undo),
+        "redo" => .Some(.Redo),
+        "kill-line" => .Some(.KillLine),
+        "yank" => .Some(.Yank),
+        "toggle-line-numbers" => .Some(.ToggleLineNumbers),
+        "toggle-theme" => .Some(.ToggleTheme),
+        "save-buffers-kill-terminal" | "quit" => .Some(.Quit),
+        "split-window-below" => .Some(.SplitWindowBelow),
+        "delete-other-windows" => .Some(.DeleteOtherWindows),
+        "other-window" => .Some(.OtherWindow),
+        "delete-window" => .Some(.DeleteWindow),
+        "fill-paragraph" => .Some(.FillParagraph),
+        "markdown-mode" => .Some(.MarkdownMode),
+        "text-mode" => .Some(.TextMode),
+        "fundamental-mode" => .Some(.FundamentalMode),
+        "reload-config" => .Some(.ReloadConfig),
+        "open-config" => .Some(.OpenConfig),
+        "execute-extended-command" | "command-palette" => .Some(.ExecuteExtendedCommand),
+        "keyboard-quit" => .Some(.KeyboardQuit),
+        "forward-char" => .Some(.ForwardChar),
+        "backward-char" => .Some(.BackwardChar),
+        "next-line" => .Some(.NextLine),
+        "previous-line" => .Some(.PrevLine),
+        "move-beginning-of-line" | "beginning-of-line" => .Some(.MoveLineStart),
+        "move-end-of-line" | "end-of-line" => .Some(.MoveLineEnd),
+        "forward-word" => .Some(.ForwardWord),
+        "backward-word" => .Some(.BackwardWord),
+        "scroll-up-command" | "page-down" => .Some(.PageDown),
+        "scroll-down-command" | "page-up" => .Some(.PageUp),
+        "set-mark-command" | "set-mark" => .Some(.SetMark),
+        "kill-region" => .Some(.KillRegion),
+        "kill-ring-save" | "copy-region" => .Some(.CopyRegion),
+        "kill-word" => .Some(.KillWord),
+        "backward-kill-word" => .Some(.BackwardKillWord),
+        "open-line" => .Some(.OpenLine),
+        "delete-char" => .Some(.DeleteForwardChar),
+        "backward-delete-char" => .Some(.DeleteBackwardChar),
         _ => .None,
     }
 }

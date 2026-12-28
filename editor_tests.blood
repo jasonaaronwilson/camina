@@ -1054,3 +1054,217 @@ test "M-q fill-paragraph reflows text and markdown buffers and refuses source bu
         assert s.other_pane.scroll_y < s.buffers[s.active].line_count()
     }
 }
+
+test "config ~/.emax.json loads theme presets custom colors options reloads and reports errors" {
+    provide { std.sys.MemFs } {
+        // Color parsing
+        assert parse_color_spec("#1e1e2e") is .Some(.Rgb { r: 0x1eu8, g: 0x1eu8, b: 0x2eu8 })
+        assert parse_color_spec("#f0a") is .Some(.Rgb { r: 0xffu8, g: 0x00u8, b: 0xaau8 })
+        assert parse_color_spec("ansi:214") is .Some(.Palette { idx: 214u8 })
+        assert parse_color_spec("default") is .Some(.Default)
+        assert parse_color_spec("ansi:256") is .None
+        assert parse_color_spec("#12345") is .None
+        assert parse_color_spec("not-a-color") is .None
+
+        // Color resolution degrades cleanly across depths
+        let fb = ui.tokens.PackedColor.from_raw(123u32)
+        let c_rgb = ColorSpec.Rgb { r: 0x89u8, g: 0xb4u8, b: 0xfau8 }
+        let tc = resolve_color_spec(c_rgb, .Truecolor, fb)
+        let c256 = resolve_color_spec(c_rgb, .C256, fb)
+        let c16 = resolve_color_spec(c_rgb, .C16, fb)
+        let mono = resolve_color_spec(c_rgb, .Mono, fb)
+        assert tc != fb
+        assert c256 != fb
+        assert c16 == fb
+        assert mono == fb
+
+        // Missing file is silent
+        let s = EditorState.new()
+        s.set_config_path(.Some("home/.emax.json"))
+        assert s.load_config() is .None
+
+        // Every built-in theme preset renders cleanly with audit_frame & audit_focus
+        std.sys.Fs.make_dir_all("home")?
+        std.sys.write_text("demo.blood", "namespace demo\npub fn main() -> u8 {\n    // comment\n    0u8\n}\n")?
+        s.open_path("demo.blood")
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        let presets: Vec<str> = [
+            "catppuccin-mocha",
+            "gruvbox-dark",
+            "nord",
+            "solarized-dark",
+            "solarized-light",
+            "tokyo-night",
+        ]
+        for i in 0..presets.len() {
+            let p = presets[i]
+            std.sys.write_text("home/.emax.json", "{\"theme\":\"${p}\"}")?
+            assert s.load_config() is .None
+            draw_and_audit(mut app, mut s, "theme-${p}")
+        }
+
+        // Custom color overrides, line_numbers, fill_column
+        std.sys.write_text(
+            "home/.emax.json",
+            "{\"theme\":\"nord\",\"line_numbers\":false,\"fill_column\":55,\"colors\":{\"base\":\"#112233\",\"accent\":\"ansi:214\",\"keyword\":\"#ff5577\"}}",
+        )?
+        assert s.load_config() is .None
+        assert !s.show_line_numbers
+        assert s.fill_column == 55u64
+        let ov_clone = s.theme_overrides.clone()
+        let th_tc = resolve_theme(s.theme_mode, ov_clone.clone(), .Truecolor)
+        assert th_tc.base == ui.tokens.PackedColor.from_raw(terminal.pack_color(terminal.rgb(0x11u8, 0x22u8, 0x33u8)))
+        assert th_tc.accent.foreground == ui.tokens.PackedColor.from_raw(terminal.pack_color(terminal.palette(214u8)))
+        assert resolve_syntax_override(.Keyword, ov_clone.clone(), .Truecolor) is .Some(_)
+        assert resolve_syntax_override(.Keyword, ov_clone, .Mono) is .None
+        draw_and_audit(mut app, mut s, "custom-colors-80x24")
+
+        // Malformed JSON preserves existing settings and reports an error
+        std.sys.write_text("home/.emax.json", "{broken")?
+        assert s.load_config() is .Some(_)
+        assert !s.show_line_numbers
+        assert s.fill_column == 55u64
+
+        // Unknown theme / color warns while still applying valid options
+        std.sys.write_text(
+            "home/.emax.json",
+            "{\"theme\":\"no-such-theme\",\"fill_column\":80,\"colors\":{\"bad_key\":\"#ffffff\"}}",
+        )?
+        let warn = s.load_config()
+        assert warn is .Some(_)
+        assert s.fill_column == 80u64
+
+        // M-x reload-config resets cleared overrides when removed from file
+        std.sys.write_text("home/.emax.json", "{\"theme\":\"light\"}")?
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "reload-config")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.show_line_numbers
+        assert s.fill_column == 70u64
+        assert s.theme_mode is .Light
+        assert s.theme_overrides.base is .None
+        assert std.text.contains(s.status_msg, "Reloaded")
+
+        // M-x open-config opens ~/.emax.json
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "open-config")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].name == ".emax.json"
+    }
+    // Real TempDir file load check
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("emax-cfg-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cp = td.join(".emax.json")?
+        std.sys.write_text(cp, "{\"theme\":\"gruvbox-dark\",\"fill_column\":64}")?
+        let s2 = EditorState.new()
+        s2.set_config_path(.Some(cp))
+        assert s2.load_config() is .None
+        assert s2.fill_column == 64u64
+        assert s2.theme_overrides.base is .Some(_)
+    }
+}
+
+test "config keybindings rebind chords prefixes custom prefixes unbind and update palette" {
+    provide { std.sys.MemFs } {
+        // Key sequence parsing
+        assert parse_key_seq("M-p") == .Some(KeySeq { first: KeyStroke { code: 'p', mods: terminal.MOD_ALT }, second: .None })
+        assert parse_key_seq("C-SPC") == .Some(KeySeq { first: KeyStroke { code: 32u32, mods: terminal.MOD_CTRL }, second: .None })
+        assert parse_key_seq("M-<") == .Some(KeySeq { first: KeyStroke { code: '<', mods: terminal.MOD_ALT }, second: .None })
+        assert parse_key_seq("F5") == .Some(KeySeq { first: KeyStroke { code: terminal.KEY_F1 + 4u32, mods: 0u8 }, second: .None })
+        assert parse_key_seq("C-M-f") == .Some(KeySeq { first: KeyStroke { code: 'f', mods: terminal.MOD_CTRL | terminal.MOD_ALT }, second: .None })
+        assert parse_key_seq("C-x r") == .Some(KeySeq { first: KeyStroke { code: 'x', mods: terminal.MOD_CTRL }, second: .Some(KeyStroke { code: 'r', mods: 0u8 }) })
+        assert parse_key_seq("C-x r z") is .None
+
+        std.sys.Fs.make_dir_all("home")?
+        std.sys.write_text("home/work.txt", "line1\nline2\n")?
+        std.sys.write_text(
+            "home/.emax.json",
+            "{\"keybindings\":{\"M-p\":\"execute-extended-command\",\"C-z\":\"undo\",\"M-s\":\"save-buffer\",\"F5\":\"toggle-line-numbers\",\"C-j\":\"next-line\",\"C-x b\":\"find-file\",\"C-x r\":\"reload-config\",\"C-c 2\":\"split-window-below\",\"C-x 2\":null,\"C-v\":\"\"}}",
+        )?
+
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        s.set_config_path(.Some("home/.emax.json"))
+        assert s.load_config() is .None
+        s.open_path("home/work.txt")
+
+        // Single-chord rebinds: M-p (and ESC p), C-j, C-z, M-s, F5
+        let _ = press_key(mut s, 'p', terminal.MOD_ALT)
+        assert s.overlay is .CommandPalette
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        let _ = press_key(mut s, 'p', 0u8)
+        assert s.overlay is .CommandPalette
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+
+        let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
+        assert s.buffers[s.active].caret_line_col(s.width_method) == (1u64, 0u64)
+
+        type_ascii(mut s, "!")
+        assert s.buffers[s.active].is_dirty()
+        let _ = press_key(mut s, 'z', terminal.MOD_CTRL)
+        assert !s.buffers[s.active].is_dirty()
+
+        type_ascii(mut s, "ok")
+        let _ = press_key(mut s, 's', terminal.MOD_ALT)
+        assert !s.buffers[s.active].is_dirty()
+
+        assert s.show_line_numbers
+        let _ = press_key(mut s, terminal.KEY_F1 + 4u32, 0u8)
+        assert !s.show_line_numbers
+
+        // Override C-x b -> find-file, add C-x r -> reload-config
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'b', 0u8)
+        assert s.overlay is .FindFile
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        assert std.text.contains(s.status_msg, "Reloaded")
+
+        // Custom prefix C-c 2 -> split-window-below, C-c renders C-c- in modeline, C-g cancels
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        assert s.prefix is .Custom { .. }
+        draw_and_audit(mut app, mut s, "custom-prefix-modeline")
+        assert app.contains("C-c-")
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        assert s.prefix is .None
+
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        assert s.is_split
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '1', 0u8)
+        assert !s.is_split
+
+        // Unbinding C-x 2 (null) and C-v ("") disables defaults
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        assert !s.is_split
+        assert s.status_msg == "Key unbound"
+
+        let _ = press_key(mut s, 'v', terminal.MOD_CTRL)
+        assert s.status_msg == "Key unbound"
+
+        // M-x palette shortcut labels updated dynamically
+        let saw_undo_cz = false
+        let saw_toggle_f5 = false
+        let saw_split_cc2 = false
+        let saw_buf_cleared = false
+        for i in 0..s.palette_cmds.len() {
+            let sp = s.palette_cmds[i]
+            if sp.title == "undo" && sp.shortcut == "C-z" { saw_undo_cz = true }
+            if sp.title == "toggle-line-numbers" && sp.shortcut == "F5" { saw_toggle_f5 = true }
+            if sp.title == "split-window-below" && sp.shortcut == "C-c 2" { saw_split_cc2 = true }
+            if sp.title == "switch-to-buffer" && sp.shortcut == "" { saw_buf_cleared = true }
+        }
+        assert saw_undo_cz
+        assert saw_toggle_f5
+        assert saw_split_cc2
+        assert saw_buf_cleared
+    }
+}

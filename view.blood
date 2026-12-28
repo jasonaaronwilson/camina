@@ -77,6 +77,7 @@ priv fn draw_gutter(
     top_line: u64,
     total_lines: u64,
     caret_line: u64,
+    is_active: bool,
 ) {
     if gutter_w == 0u64 { return }
     let pad = tui.Insets { right: 1u8 }
@@ -85,8 +86,12 @@ priv fn draw_gutter(
             let ln = top_line + r
             if ln < total_lines {
                 let is_cur = ln == caret_line
-                let fg = if is_cur { th.accent.foreground } else { th.faint.foreground }
-                v.text("${ln + 1u64}", width: .Fill, align: .End, foreground: fg, bold: is_cur)
+                let fg = if is_cur {
+                    if is_active { th.accent.foreground } else { th.quiet.foreground }
+                } else {
+                    th.faint.foreground
+                }
+                v.text("${ln + 1u64}", width: .Fill, align: .End, foreground: fg, bold: is_cur && is_active)
             } else {
                 v.text("~", width: .Fill, align: .End, foreground: th.faint.foreground)
             }
@@ -94,9 +99,51 @@ priv fn draw_gutter(
     }
 }
 
-priv fn draw_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, editor_h: u64) {
+/// Slices a single line horizontally to `(lead_spaces, byte_start, byte_end)` fitting within `max_cols`.
+priv fn slice_line_horizontal(line: str, scroll_x: u64, max_cols: u64, wm: ui.tokens.WidthMethod) -> (u64, u64, u64) {
+    let n = line.len()
+    if max_cols == 0u64 || n == 0u64 { return (0u64, 0u64, 0u64) }
+    let pos = 0u64
+    let col = 0u64
+    let lead_spaces = 0u64
+    while pos < n && col < scroll_x {
+        let next = std.text.next_grapheme(line, pos)
+        if next <= pos { break }
+        let w = ui.tokens.cluster_width_with(line, pos, next, wm)
+        if col + w > scroll_x {
+            lead_spaces = col + w - scroll_x
+            pos = next
+            break
+        }
+        col += w
+        pos = next
+    }
+    if lead_spaces >= max_cols {
+        return (max_cols, n, n)
+    }
+    let byte_start = pos
+    let vis_col = lead_spaces
+    while pos < n && vis_col < max_cols {
+        let next = std.text.next_grapheme(line, pos)
+        if next <= pos { break }
+        let w = ui.tokens.cluster_width_with(line, pos, next, wm)
+        if vis_col + w > max_cols { break }
+        vis_col += w
+        pos = next
+    }
+    (lead_spaces, byte_start, pos)
+}
+
+priv fn draw_active_editor_pane(
+    mut s: EditorState,
+    mut v: tui.View<Msg>,
+    th: tui.Theme,
+    editor_h: u64,
+    fixed_height: bool,
+    pane_key: str,
+) {
     let idx = s.active
-    let gutter_w = s.gutter_width()
+    let gutter_w = s.gutter_width_for(idx)
     let wm = s.width_method
     let (top_line, end_line, win_start, win_end) = s.buffers[idx].visible_window_bounds(editor_h)
     let total_lines = s.buffers[idx].line_count()
@@ -107,136 +154,264 @@ priv fn draw_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme
     let lang_hint = s.buffers[idx].lang_hint.clone()
 
     let cur_row = caret_line.saturating_sub(top_line)
+    let row_h: tui.Sizing = if fixed_height { .fixed(editor_h.to_u16()) } else { .Fill }
 
-    v.row(width: .Fill, height: .Fill, background: th.base) { mut v =>
-        draw_gutter(mut v, th, gutter_w, editor_h, top_line, total_lines, caret_line)
+    v.row(width: .Fill, height: row_h, background: th.base) { mut v =>
+        draw_gutter(mut v, th, gutter_w, editor_h, top_line, total_lines, caret_line, true)
 
-        let text = s.buffers[idx].text_view()
-        let win_text = text[win_start..win_end]
-        let opts = tui.InputOptions {
-            foreground: th.text.foreground,
-            background: th.base,
-            cursor_col: caret_col.to_u32(),
-            cursor_row: cur_row.to_u32(),
-            scroll_x: scroll_x.to_u32(),
-            scroll_y: 0u32,
-            width: .Fill,
-            height: .Fill,
-            multiline: true,
-        }
-        v.input_box("editor_buf", win_text, opts)
-
-        // Clamp active ISearch match to viewport so syntax spans never clobber its contrast.
-        let search_vis: Option<(u64, u64)> = match search_opt {
-            .Some((mlo, mhi)) => {
-                let lo = std.num.max<u64>(mlo, win_start)
-                let hi = std.num.min<u64>(mhi, win_end)
-                if hi > lo { .Some((lo, hi)) } else { .None }
-            },
-            .None => .None,
-        }
-
-        // Syntax highlighting across visible lines only.
-        if lang_hint != "plain" && win_end > win_start {
-            let lexer = syntax.start(lang_hint)
-            let start_lex = if end_line <= 4000u64 {
-                0u64
-            } else if top_line > 200u64 {
-                top_line - 200u64
-            } else {
-                0u64
+        v.keyed(pane_key) { mut v =>
+            let text = s.buffers[idx].text_view()
+            let win_text = text[win_start..win_end]
+            let opts = tui.InputOptions {
+                foreground: th.text.foreground,
+                background: th.base,
+                cursor_col: caret_col.to_u32(),
+                cursor_row: cur_row.to_u32(),
+                scroll_x: scroll_x.to_u32(),
+                scroll_y: 0u32,
+                width: .Fill,
+                height: .Fill,
+                multiline: true,
             }
-            let spans = Vec.with_capacity<syntax.Span>(64u64)
-            let ln = start_lex
-            while ln < end_line {
-                let (ls, le) = s.buffers[idx].line_bounds(ln)
-                let line_slice = s.buffers[idx].text_view()[ls..le]
-                if ln < top_line {
-                    let pos = 0u64
-                    let line_n = line_slice.len()
-                    while pos < line_n {
-                        let run = syntax.next(mut lexer, line_slice, pos)
-                        if run.end <= pos { break }
-                        pos = run.end
-                    }
-                    if line_n == 0u64 {
-                        let _ = syntax.next(mut lexer, line_slice, 0u64)
-                    }
+            v.input_box("editor_buf", win_text, opts)
+
+            // Clamp active ISearch match to viewport so syntax spans never clobber its contrast.
+            let search_vis: Option<(u64, u64)> = match search_opt {
+                .Some((mlo, mhi)) => {
+                    let lo = std.num.max<u64>(mlo, win_start)
+                    let hi = std.num.min<u64>(mhi, win_end)
+                    if hi > lo { .Some((lo, hi)) } else { .None }
+                },
+                .None => .None,
+            }
+
+            // Syntax highlighting across visible lines only.
+            if lang_hint != "plain" && win_end > win_start {
+                let lexer = syntax.start(lang_hint)
+                let start_lex = if end_line <= 4000u64 {
+                    0u64
+                } else if top_line > 200u64 {
+                    top_line - 200u64
                 } else {
-                    spans.clear()
-                    syntax.lex_line(mut lexer, line_slice, mut spans)
-                    for k in 0..spans.len() {
-                        let sp = spans[k]
-                        if sp.end > sp.start && !(sp.tone is .Plain | .Space) {
-                            let st = tone_style(sp.tone, th)
-                            let abs_lo = ls + sp.start
-                            let abs_hi = ls + sp.end
-                            if abs_lo >= win_start && abs_hi <= win_end {
-                                emit_clipped_span(mut v, win_start, abs_lo, abs_hi, st, search_vis)
+                    0u64
+                }
+                let spans = Vec.with_capacity<syntax.Span>(64u64)
+                let ln = start_lex
+                while ln < end_line {
+                    let (ls, le) = s.buffers[idx].line_bounds(ln)
+                    let line_slice = s.buffers[idx].text_view()[ls..le]
+                    if ln < top_line {
+                        let pos = 0u64
+                        let line_n = line_slice.len()
+                        while pos < line_n {
+                            let run = syntax.next(mut lexer, line_slice, pos)
+                            if run.end <= pos { break }
+                            pos = run.end
+                        }
+                        if line_n == 0u64 {
+                            let _ = syntax.next(mut lexer, line_slice, 0u64)
+                        }
+                    } else {
+                        spans.clear()
+                        syntax.lex_line(mut lexer, line_slice, mut spans)
+                        for k in 0..spans.len() {
+                            let sp = spans[k]
+                            if sp.end > sp.start && !(sp.tone is .Plain | .Space) {
+                                let st = tone_style(sp.tone, th)
+                                let abs_lo = ls + sp.start
+                                let abs_hi = ls + sp.end
+                                if abs_lo >= win_start && abs_hi <= win_end {
+                                    emit_clipped_span(mut v, win_start, abs_lo, abs_hi, st, search_vis)
+                                }
                             }
                         }
                     }
+                    ln += 1u64
                 }
-                ln += 1u64
             }
-        }
 
-        // Active Emacs mark region highlight (background tint).
-        if sel_opt is .Some((slo, shi)) {
-            let lo = std.num.max<u64>(slo, win_start)
-            let hi = std.num.min<u64>(shi, win_end)
-            if hi > lo {
-                emit_clipped_span(mut v, win_start, lo, hi, tui.Style { background: th.selected }, search_vis)
+            // Active Emacs mark region highlight (background tint).
+            if sel_opt is .Some((slo, shi)) {
+                let lo = std.num.max<u64>(slo, win_start)
+                let hi = std.num.min<u64>(shi, win_end)
+                if hi > lo {
+                    emit_clipped_span(mut v, win_start, lo, hi, tui.Style { background: th.selected }, search_vis)
+                }
             }
-        }
 
-        // Active incremental search match highlight.
-        if search_vis is .Some((lo, hi)) {
-            let hi_st = tui.Style { foreground: th.base, background: th.warn.foreground, bold: true }
-            v.input_span((lo - win_start).to_u32(), (hi - lo).to_u32(), hi_st)
+            // Active incremental search match highlight.
+            if search_vis is .Some((lo, hi)) {
+                let hi_st = tui.Style { foreground: th.base, background: th.warn.foreground, bold: true }
+                v.input_span((lo - win_start).to_u32(), (hi - lo).to_u32(), hi_st)
+            }
         }
     }
 }
 
-priv fn draw_modeline(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
-    let idx = s.active
+priv fn draw_inactive_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, pane_h: u64) {
+    let idx = s.other_buffer_index()
+    let gutter_w = s.gutter_width_for(idx)
+    let vw = s.viewport_cols.to_u64()
+    let pane_w = if vw > gutter_w { vw - gutter_w } else { 1u64 }
+    let wm = s.width_method
+    let (top_line, end_line, win_start, win_end) = s.buffers[idx].visible_window_bounds_at(s.other_pane.scroll_y, pane_h)
+    let total_lines = s.buffers[idx].line_count()
+    let (caret_line, _caret_col) = s.buffers[idx].line_col_at(s.other_pane.caret, wm)
+    let scroll_x = s.other_pane.scroll_x
+    let lang_hint = s.buffers[idx].lang_hint.clone()
+    let use_syntax = lang_hint != "plain" && win_end > win_start
+
+    let lexer = syntax.start(lang_hint)
+    let spans = Vec.with_capacity<syntax.Span>(64u64)
+    if use_syntax {
+        let start_lex = if end_line <= 4000u64 {
+            0u64
+        } else if top_line > 200u64 {
+            top_line - 200u64
+        } else {
+            0u64
+        }
+        let ln = start_lex
+        while ln < top_line {
+            let (ls, le) = s.buffers[idx].line_bounds(ln)
+            let line_slice = s.buffers[idx].text_view()[ls..le]
+            let pos = 0u64
+            let line_n = line_slice.len()
+            while pos < line_n {
+                let run = syntax.next(mut lexer, line_slice, pos)
+                if run.end <= pos { break }
+                pos = run.end
+            }
+            if line_n == 0u64 {
+                let _ = syntax.next(mut lexer, line_slice, 0u64)
+            }
+            ln += 1u64
+        }
+    }
+
+    let plain_st = tui.Style.plain()
+    v.row(width: .Fill, height: .fixed(pane_h.to_u16()), background: th.base) { mut v =>
+        draw_gutter(mut v, th, gutter_w, pane_h, top_line, total_lines, caret_line, false)
+        v.col(width: .Fill, height: .Fill, background: th.base, clip: true) { mut v =>
+            for r in 0..pane_h {
+                let ln = top_line + r
+                if ln >= total_lines {
+                    v.spacer(.Fill, .fixed(1u16))
+                } else {
+                    let (ls, le) = s.buffers[idx].line_bounds(ln)
+                    let line_slice = s.buffers[idx].text_view()[ls..le]
+                    if use_syntax {
+                        spans.clear()
+                        syntax.lex_line(mut lexer, line_slice, mut spans)
+                    }
+                    let (lead_spaces, byte_start, byte_end) = slice_line_horizontal(line_slice, scroll_x, pane_w, wm)
+                    if byte_start >= byte_end {
+                        v.spacer(.Fill, .fixed(1u16))
+                    } else {
+                        let vis = line_slice[byte_start..byte_end]
+                        if terminal.has_term_hazard(vis) {
+                            if lead_spaces == 0u64 {
+                                v.text_untrusted(vis, width: .Fill, height: .fixed(1u16), foreground: th.text.foreground)
+                            } else {
+                                v.row(width: .Fill, height: .fixed(1u16)) { mut v =>
+                                    v.spacer(.fixed(lead_spaces.to_u16()), .fixed(1u16))
+                                    v.text_untrusted(vis, width: .Fill, height: .fixed(1u16), foreground: th.text.foreground)
+                                }
+                            }
+                        } else if !use_syntax || spans.len() == 0u64 {
+                            if lead_spaces == 0u64 {
+                                v.text(vis, width: .Fill, height: .fixed(1u16), foreground: th.text.foreground)
+                            } else {
+                                v.row(width: .Fill, height: .fixed(1u16)) { mut v =>
+                                    v.spacer(.fixed(lead_spaces.to_u16()), .fixed(1u16))
+                                    v.text(vis, width: .Fill, height: .fixed(1u16), foreground: th.text.foreground)
+                                }
+                            }
+                        } else {
+                            v.rich(width: .Fill, height: .fixed(1u16), foreground: th.text.foreground) { mut v =>
+                                for _sp in 0..lead_spaces {
+                                    v.span(" ", plain_st)
+                                }
+                                let cur = byte_start
+                                for k in 0..spans.len() {
+                                    let sp = spans[k]
+                                    let slo = std.num.max<u64>(sp.start, byte_start)
+                                    let shi = std.num.min<u64>(sp.end, byte_end)
+                                    if shi > slo {
+                                        if slo > cur {
+                                            v.span(line_slice[cur..slo], plain_st)
+                                        }
+                                        let st = if sp.tone is .Plain | .Space { plain_st } else { tone_style(sp.tone, th) }
+                                        v.span(line_slice[slo..shi], st)
+                                        cur = shi
+                                    }
+                                }
+                                if cur < byte_end {
+                                    v.span(line_slice[cur..byte_end], plain_st)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_modeline(
+    mut s: EditorState,
+    mut v: tui.View<Msg>,
+    th: tui.Theme,
+    idx: u64,
+    caret_off: u64,
+    is_active: bool,
+    key: str,
+) {
     let dirty = s.buffers[idx].is_dirty()
-    let (line, col) = s.buffers[idx].caret_line_col(s.width_method)
+    let (line, col) = s.buffers[idx].line_col_at(caret_off, s.width_method)
     let total = s.buffers[idx].line_count()
     let pct = if total <= 1u64 { 100u64 } else { ((line + 1u64) * 100u64) / total }
     let has_mark = s.buffers[idx].mark is .Some(_)
     let lang = lang_display_name(s.buffers[idx].lang_hint)
     let eol = if s.buffers[idx].eol_crlf { "CRLF" } else { "LF" }
-    let pfx = match s.prefix {
-        .CtrlX => "C-x-",
-        .MetaG => "M-g-",
-        .Esc => "ESC-",
-        .None => "",
+    let pfx = if is_active {
+        match s.prefix {
+            .CtrlX => "C-x-",
+            .MetaG => "M-g-",
+            .Esc => "ESC-",
+            .None => "",
+        }
+    } else {
+        ""
     }
     let path_str = match s.buffers[idx].path {
         .Some(p) => p,
         .None => "",
     }
+    let bg = if is_active { th.raised } else { th.sunken }
+    let name_fg = if is_active { th.title.foreground } else { th.quiet.foreground }
+    let name_attrs = if is_active { th.title.attributes } else { 0u16 }
+    let pos_fg = if is_active { th.text.foreground } else { th.faint.foreground }
 
-    v.row_keyed("modeline", width: .Fill, height: .fixed(1u16), background: th.raised, padding: .x(1u8), gap: 1u8) { mut v =>
+    v.row_keyed(key, width: .Fill, height: .fixed(1u16), background: bg, padding: .x(1u8), gap: 1u8) { mut v =>
         if dirty {
-            v.text("*", foreground: th.warn.foreground, bold: true)
+            v.text("*", foreground: th.warn.foreground, bold: is_active)
         } else {
-            v.text("-", foreground: th.ok.foreground, bold: true)
+            v.text("-", foreground: if is_active { th.ok.foreground } else { th.faint.foreground }, bold: is_active)
         }
-        v.text(s.buffers[idx].name, foreground: th.title.foreground, attributes: th.title.attributes, bold: true)
+        v.text(s.buffers[idx].name, foreground: name_fg, attributes: name_attrs, bold: is_active)
         if path_str.len() > 0u64 {
-            v.text_untrusted(path_str, foreground: th.quiet.foreground)
+            v.text_untrusted(path_str, foreground: if is_active { th.quiet.foreground } else { th.faint.foreground })
         }
-        if has_mark {
+        if is_active && has_mark {
             v.text("[Mark]", foreground: th.accent.foreground, bold: true)
         }
         v.spacer(.Fill, .fixed(1u16))
         if pfx.len() > 0u64 {
             v.text(pfx, foreground: th.accent.foreground, bold: true)
         }
-        v.text("Ln ${line + 1u64}, Col ${col + 1u64} (${pct}%)", foreground: th.text.foreground)
-        v.text(lang, foreground: th.quiet.foreground)
+        v.text("Ln ${line + 1u64}, Col ${col + 1u64} (${pct}%)", foreground: pos_fg)
+        v.text(lang, foreground: if is_active { th.quiet.foreground } else { th.faint.foreground })
         v.text(eol, foreground: th.faint.foreground)
         v.text("UTF-8", foreground: th.faint.foreground)
     }
@@ -414,13 +589,35 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
 
     let (ew, eh) = s.editor_dims()
     s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+    let lay = s.split_layout()
 
     let th = tui.Theme.from(s.theme_mode, v.color_depth())
     v.with_theme(th) { mut v =>
         v.col(width: .Fill, height: .Fill, background: th.base) { mut v =>
             draw_tab_bar(s, mut v, th)
-            draw_editor_pane(mut s, mut v, th, eh)
-            draw_modeline(mut s, mut v, th)
+            if !lay.split {
+                let aidx = s.active
+                let acaret = s.buffers[aidx].caret
+                draw_active_editor_pane(mut s, mut v, th, lay.top_h, false, "pane_top")
+                draw_modeline(mut s, mut v, th, aidx, acaret, true, "modeline_top")
+            } else {
+                let top_active = s.active_pane is .Top
+                let aidx = s.active
+                let acaret = s.buffers[aidx].caret
+                let oidx = s.other_buffer_index()
+                let ocaret = s.other_pane.caret
+                if top_active {
+                    draw_active_editor_pane(mut s, mut v, th, lay.top_h, true, "pane_top")
+                    draw_modeline(mut s, mut v, th, aidx, acaret, true, "modeline_top")
+                    draw_inactive_editor_pane(mut s, mut v, th, lay.bot_h)
+                    draw_modeline(mut s, mut v, th, oidx, ocaret, false, "modeline_bot")
+                } else {
+                    draw_inactive_editor_pane(mut s, mut v, th, lay.top_h)
+                    draw_modeline(mut s, mut v, th, oidx, ocaret, false, "modeline_top")
+                    draw_active_editor_pane(mut s, mut v, th, lay.bot_h, true, "pane_bot")
+                    draw_modeline(mut s, mut v, th, aidx, acaret, true, "modeline_bot")
+                }
+            }
             draw_echo_area(s, mut v, th)
         }
         match s.overlay {

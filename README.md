@@ -35,6 +35,8 @@ blood test
 | `C-x s` | Save all modified file buffers |
 | `C-x b` / `C-x k` | Switch buffer / Kill buffer |
 | `C-x Left` / `C-x Right` | Previous / next buffer |
+| `C-x 2` / `C-x 1` | Split top/bottom (max 2 panes) / Keep active pane |
+| `C-x o` / `C-x 0` | Switch pane / Close active pane |
 | `M-x` | Command palette (includes theme & line-number toggles) |
 | `C-s` / `C-r` | Incremental search forward / backward |
 | `M-g g` | Go to line |

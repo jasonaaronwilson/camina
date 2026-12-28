@@ -543,3 +543,243 @@ test "TestApp renders and passes audit_frame and audit_focus across modes and si
         assert app.contains("main.blood")
     }
 }
+
+test "C-x 2 C-x 1 C-x o C-x 0 split window max-2 views edit remapping buffer kill and mouse" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.txt", "line1\nline2\nline3\n")?
+        std.sys.write_text("b.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\n")?
+
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 5u16
+        // Too small to split (< 6 rows)
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        assert !s.is_split
+        assert s.status_is_err
+
+        s.viewport_rows = 24u16
+        // Split untouched *scratch* then open a.txt: *scratch* stays in other pane
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        assert s.is_split
+        assert s.active_pane is .Top
+        // Second C-x 2 stays 2-pane max
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        assert s.is_split
+        assert s.active_pane is .Top
+        assert s.status_msg == "Already split (top and bottom)"
+
+        s.open_path("a.txt")
+        assert s.buffers.len() == 2u64
+        assert s.buffers[s.active].name == "a.txt"
+        assert s.buffers[s.other_buffer_index()].name == "*scratch*"
+
+        // C-x o switches to bottom (*scratch*); C-x b creates "notes" without disturbing top
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'o', 0u8)
+        assert s.active_pane is .Bottom
+        assert s.buffers[s.active].name == "*scratch*"
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'b', 0u8)
+        type_ascii(mut s, "notes")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].name == "notes"
+        type_ascii(mut s, "bottom edit")
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'o', 0u8)
+        assert s.active_pane is .Top
+        assert s.buffers[s.active].name == "a.txt"
+        assert buffer_text_str(mut s.buffers[s.active]) == "line1\nline2\nline3\n"
+
+        // C-x 1 keeps active top pane
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '1', 0u8)
+        assert !s.is_split
+        assert s.active_pane is .Top
+        assert s.buffers[s.active].name == "a.txt"
+
+        // Same-buffer split edit remapping via EditDelta
+        s.buffers[s.active].caret = 6u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        assert s.other_pane.caret == 6u64
+        let _ = press_key(mut s, '<', terminal.MOD_ALT)
+        type_ascii(mut s, "XX")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.other_pane.caret == 9u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'o', 0u8)
+        assert s.buffers[s.active].caret == 9u64
+
+        // C-x k killing dirty buffer displayed in both panes keeps other_pane valid
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', 0u8)
+        assert s.overlay is .ConfirmKillBuffer
+        let _ = press_key(mut s, 'y', 0u8)
+        assert s.is_split
+        assert s.other_pane.buffer_id == s.buffers[s.active].id
+
+        // C-x 0 deletes active pane and keeps the other pane's buffer and caret
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '1', 0u8)
+        s.open_path("a.txt")
+        let a_id = s.buffers[s.active].id
+        s.buffers[s.active].caret = 2u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        s.open_path("b.txt")
+        // Top is b.txt, bottom is a.txt at caret 2
+        assert s.active_pane is .Top
+        assert s.buffers[s.active].name == "b.txt"
+        assert s.other_pane.buffer_id == a_id
+        assert s.other_pane.caret == 2u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '0', 0u8)
+        assert !s.is_split
+        assert s.active_pane is .Top
+        assert s.buffers[s.active].name == "a.txt"
+        assert s.buffers[s.active].caret == 2u64
+
+        // Mouse wheel scroll over inactive pane, click inactive pane & modelines
+        s.open_path("b.txt")
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        let empty_rx: [u8] = b""
+        let wheel_bot = terminal.Event.Mouse {
+            kind: terminal.MOUSE_SCROLL_DOWN,
+            button: 0u8,
+            col: 10u32,
+            row: 12u32,
+            mods: 0u8,
+        }
+        let _ = s.handle_event(wheel_bot, empty_rx)
+        assert s.other_pane.scroll_y == 3u64
+        assert s.buffers[s.active].scroll_y == 0u64
+
+        // Click bottom pane row 13 (rel_row = 1 -> line index 4 = "l5"), col 6 (gutter 4 -> col 2)
+        let click_bot = terminal.Event.Mouse {
+            kind: terminal.MOUSE_PRESS,
+            button: 0u8,
+            col: 6u32,
+            row: 13u32,
+            mods: 0u8,
+        }
+        let _ = s.handle_event(click_bot, empty_rx)
+        assert s.active_pane is .Bottom
+        assert s.buffers[s.active].caret_line_col(s.width_method) == (4u64, 2u64)
+
+        // Click top modeline (row 11) and bottom modeline (row 22)
+        let click_top_ml = terminal.Event.Mouse {
+            kind: terminal.MOUSE_PRESS,
+            button: 0u8,
+            col: 2u32,
+            row: 11u32,
+            mods: 0u8,
+        }
+        let _ = s.handle_event(click_top_ml, empty_rx)
+        assert s.active_pane is .Top
+        let click_bot_ml = terminal.Event.Mouse {
+            kind: terminal.MOUSE_PRESS,
+            button: 0u8,
+            col: 2u32,
+            row: 22u32,
+            mods: 0u8,
+        }
+        let _ = s.handle_event(click_bot_ml, empty_rx)
+        assert s.active_pane is .Bottom
+
+        // M-x palette commands
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "delete-other-windows")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert !s.is_split
+
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "split-window-below")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.is_split
+
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "other-window")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.active_pane is .Bottom
+
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "delete-window")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert !s.is_split
+    }
+}
+
+test "TestApp renders split panes moves cursor on C-x o keeps Tab focus and passes audits" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("top.blood", "namespace top\npub fn one() -> u8 {\n    1u8\n}\n")?
+        std.sys.write_text("bot.rs", "fn two() -> u8 {\n    2u8\n}\n")?
+
+        let s = EditorState.new()
+        s.open_path("top.blood")
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'o', 0u8)
+        s.open_path("bot.rs")
+        let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+
+        // Active bottom pane
+        draw_and_audit(mut app, mut s, "split-bot-80x24")
+        assert app.contains("top.blood")
+        assert app.contains("bot.rs")
+        assert app.contains("namespace top")
+        assert app.contains("fn two()")
+        assert app.rt.grid.cursor_visible
+        assert app.rt.grid.cursor_row == 13u64
+        assert app.rt.grid.cursor_col == 6u64
+
+        // Tab stays in bottom pane and inserts 4 spaces
+        let tab_msg = app.press(terminal.KEY_TAB, 0u8)
+        assert tab_msg is .None
+        let _ = s.handle_key_event(terminal.KEY_TAB, 0u32, 0u8, terminal.KEY_PRESS)
+        assert s.active_pane is .Bottom
+        draw_and_audit(mut app, mut s, "split-after-tab")
+        assert app.rt.grid.cursor_row == 13u64
+        assert app.rt.grid.cursor_col == 10u64
+
+        // Switch back to top pane
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'o', 0u8)
+        draw_and_audit(mut app, mut s, "split-top-80x24")
+        assert app.rt.grid.cursor_visible
+        assert app.rt.grid.cursor_row >= 1u64 && app.rt.grid.cursor_row <= 10u64
+
+        // M-x overlay while split at 80x24 and 40x12
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "split")
+        draw_and_audit(mut app, mut s, "split-palette-80x24")
+        assert app.contains("split-window-below")
+        app.resize(40u16, 12u16)
+        draw_and_audit(mut app, mut s, "split-palette-40x12")
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+
+        // Light theme while split at 80x24
+        s.theme_mode = .Light
+        app.resize(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "split-light-80x24")
+
+        // Shrink below 6 rows while split: graceful single-pane fallback
+        app.resize(40u16, 5u16)
+        draw_and_audit(mut app, mut s, "split-tiny-40x5")
+
+        // Resize back and close split with C-x 1
+        app.resize(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "split-restored-80x24")
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '1', 0u8)
+        draw_and_audit(mut app, mut s, "split-closed-80x24")
+        assert !s.is_split
+    }
+}

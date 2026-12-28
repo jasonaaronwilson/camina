@@ -40,6 +40,37 @@ pub struct FileCandidate {
     pub is_dir: bool,
 }
 
+/// Which pane holds keyboard focus when the editor is split top/bottom.
+@derive(Copy, std.Eq, std.Show)
+pub enum ActivePane {
+    Top,
+    Bottom,
+}
+
+/// Saved view state for the inactive pane when split top/bottom.
+@derive(Copy, std.Eq, std.Show)
+pub struct PaneView {
+    pub buffer_id: u64 = 0u64,
+    pub caret: u64 = 0u64,
+    pub goal_col: Option<u64> = .None,
+    pub scroll_y: u64 = 0u64,
+    pub scroll_x: u64 = 0u64,
+    pub recenter_phase: u8 = 0u8,
+    pub rev: u64 = 0u64,
+}
+
+/// Row layout computed for single-pane or top/bottom split rendering and mouse hit-testing.
+@derive(Copy, std.Eq, std.Show)
+pub struct SplitLayout {
+    pub split: bool,
+    pub top_y: u64,
+    pub top_h: u64,
+    pub top_modeline_y: u64,
+    pub bot_y: u64,
+    pub bot_h: u64,
+    pub bot_modeline_y: u64,
+}
+
 /// Complete mutable state of the editor.
 pub struct EditorState {
     pub buffers: Vec<Buffer>,
@@ -64,6 +95,9 @@ pub struct EditorState {
     pub viewport_cols: u16 = 80u16,
     pub viewport_rows: u16 = 24u16,
     pub width_method: ui.tokens.WidthMethod = .Unicode,
+    pub is_split: bool = false,
+    pub active_pane: ActivePane = .Top,
+    pub other_pane: PaneView = PaneView {},
 }
 
 priv const KEY_MOD_MASK: u8 = terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META
@@ -229,20 +263,177 @@ pub fn EditorState.set_status(mut s: EditorState, move msg: str, is_err: bool) {
     s.status_is_err = is_err
 }
 
-/// Returns the active gutter column width (0 when line numbers are hidden).
-pub fn EditorState.gutter_width(mut s: EditorState) -> u64 {
-    if !s.show_line_numbers { return 0u64 }
-    let lines = s.buffers[s.active].line_count()
+/// Computes row bounds for the editor panes and modeline(s) inside the current viewport.
+pub fn EditorState.split_layout(s: EditorState) -> SplitLayout {
+    let vh = s.viewport_rows.to_u64()
+    if s.is_split && s.viewport_rows >= 6u16 {
+        let avail = vh - 4u64
+        let top_h = (avail + 1u64) / 2u64
+        let bot_h = avail - top_h
+        let top_y = 1u64
+        let top_modeline_y = top_y + top_h
+        let bot_y = top_modeline_y + 1u64
+        let bot_modeline_y = bot_y + bot_h
+        SplitLayout { split: true, top_y, top_h, top_modeline_y, bot_y, bot_h, bot_modeline_y }
+    } else {
+        let top_h = if vh > 3u64 { vh - 3u64 } else { 1u64 }
+        let top_y = 1u64
+        let top_modeline_y = top_y + top_h
+        SplitLayout { split: false, top_y, top_h, top_modeline_y, bot_y: 0u64, bot_h: 0u64, bot_modeline_y: 0u64 }
+    }
+}
+
+/// Returns the gutter column width for buffer index `idx` (0 when line numbers are hidden).
+pub fn EditorState.gutter_width_for(mut s: EditorState, idx: u64) -> u64 {
+    if !s.show_line_numbers || idx >= s.buffers.len() { return 0u64 }
+    let lines = s.buffers[idx].line_count()
     std.num.max<u64>(4u64, digit_count(lines) + 2u64)
 }
 
-/// Returns usable `(editor_w, editor_h)` cell dimensions inside the current viewport.
+/// Returns the active gutter column width (0 when line numbers are hidden).
+pub fn EditorState.gutter_width(mut s: EditorState) -> u64 {
+    let idx = s.active
+    s.gutter_width_for(idx)
+}
+
+/// Returns usable `(editor_w, editor_h)` cell dimensions for the active pane.
 pub fn EditorState.editor_dims(mut s: EditorState) -> (u64, u64) {
-    let h = if s.viewport_rows > 3u16 { (s.viewport_rows - 3u16).to_u64() } else { 1u64 }
-    let gw = s.gutter_width()
+    let lay = s.split_layout()
+    let h = if !lay.split || (s.active_pane is .Top) { lay.top_h } else { lay.bot_h }
+    let gw = s.gutter_width_for(s.active)
     let vw = s.viewport_cols.to_u64()
     let w = if vw > gw { vw - gw } else { 1u64 }
     (w, h)
+}
+
+/// Resolves the buffer index displayed in the inactive pane (falling back to `s.active`).
+pub fn EditorState.other_buffer_index(s: EditorState) -> u64 {
+    match find_buffer_by_id(s.buffers, s.other_pane.buffer_id) {
+        .Some(i) => i,
+        .None => s.active,
+    }
+}
+
+priv fn snapshot_buffer_pane(b: Buffer) -> PaneView {
+    PaneView {
+        buffer_id: b.id,
+        caret: b.caret,
+        goal_col: b.goal_col,
+        scroll_y: b.scroll_y,
+        scroll_x: b.scroll_x,
+        recenter_phase: b.recenter_phase,
+        rev: b.doc_rev(),
+    }
+}
+
+priv fn sync_other_pane_after_edit(mut s: EditorState) {
+    if !s.is_split { return }
+    let active_id = s.buffers[s.active].id
+    if s.other_pane.buffer_id != active_id { return }
+    let cur_rev = s.buffers[s.active].doc_rev()
+    if cur_rev != s.other_pane.rev {
+        let delta_opt = s.buffers[s.active].last_edit_delta()
+        if delta_opt is .Some(delta) && delta.rev == s.other_pane.rev + 1u64 {
+            let sel = ui.doc.Selection { anchor: s.other_pane.caret, caret: s.other_pane.caret }
+            let remapped = ui.doc.remap_selection(sel, delta)
+            s.other_pane.caret = s.buffers[s.active].snap_offset(remapped.caret)
+        } else {
+            s.other_pane.caret = s.buffers[s.active].clamp_offset(s.other_pane.caret)
+        }
+        s.other_pane.rev = cur_rev
+    }
+    let max_sy = s.buffers[s.active].line_count().saturating_sub(1u64)
+    if s.other_pane.scroll_y > max_sy {
+        s.other_pane.scroll_y = max_sy
+    }
+}
+
+/// Splits the editor into top and bottom panes (at most two panes; `C-x 2`).
+pub fn EditorState.split_window_below(mut s: EditorState) {
+    if s.is_split {
+        s.set_status("Already split (top and bottom)", false)
+        return
+    }
+    if s.viewport_rows < 6u16 {
+        s.set_status("Window too small to split", true)
+        return
+    }
+    s.is_split = true
+    s.active_pane = .Top
+    let (ew, eh) = s.editor_dims()
+    s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+    s.other_pane = snapshot_buffer_pane(s.buffers[s.active])
+    let lay = s.split_layout()
+    let (line, _col) = s.buffers[s.active].caret_line_col(s.width_method)
+    if line >= s.other_pane.scroll_y + lay.bot_h {
+        s.other_pane.scroll_y = line + 1u64 - lay.bot_h
+    }
+    s.set_status("Split window (top/bottom)", false)
+}
+
+/// Closes the inactive pane and restores the active pane full-screen (`C-x 1`).
+pub fn EditorState.delete_other_windows(mut s: EditorState) {
+    if !s.is_split {
+        s.set_status("Only one window", false)
+        return
+    }
+    s.is_split = false
+    s.active_pane = .Top
+    let (ew, eh) = s.editor_dims()
+    s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+    s.set_status("Deleted other window", false)
+}
+
+priv fn switch_other_window_inner(mut s: EditorState, reveal_caret: bool) {
+    if !s.is_split {
+        s.set_status("Only one window", false)
+        return
+    }
+    let old_idx = s.active
+    s.buffers[old_idx].sync()
+    let outgoing = snapshot_buffer_pane(s.buffers[old_idx])
+    let target_idx = s.other_buffer_index()
+    let incoming = s.other_pane
+    s.buffers[target_idx].sync()
+    s.buffers[target_idx].caret = s.buffers[target_idx].clamp_offset(incoming.caret)
+    s.buffers[target_idx].goal_col = incoming.goal_col
+    s.buffers[target_idx].scroll_y = incoming.scroll_y
+    s.buffers[target_idx].scroll_x = incoming.scroll_x
+    s.buffers[target_idx].recenter_phase = incoming.recenter_phase
+    s.other_pane = outgoing
+    s.active_pane = match s.active_pane {
+        .Top => .Bottom,
+        .Bottom => .Top,
+    }
+    if target_idx != old_idx {
+        s.prev_buffer_id = outgoing.buffer_id
+        s.active = target_idx
+    }
+    s.search_match = .None
+    s.last_was_kill = false
+    if reveal_caret {
+        let (ew, eh) = s.editor_dims()
+        s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+    }
+}
+
+/// Switches focus between the top and bottom panes (`C-x o`).
+pub fn EditorState.switch_other_window(mut s: EditorState) {
+    switch_other_window_inner(mut s, true)
+}
+
+/// Closes the active pane and promotes the other pane full-screen (`C-x 0`).
+pub fn EditorState.delete_active_window(mut s: EditorState) {
+    if !s.is_split {
+        s.set_status("Cannot delete sole window", true)
+        return
+    }
+    s.switch_other_window()
+    s.is_split = false
+    s.active_pane = .Top
+    let (ew, eh) = s.editor_dims()
+    s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+    s.set_status("Deleted window", false)
 }
 
 /// Whether any open buffer currently has unsaved changes.
@@ -352,7 +543,7 @@ pub fn EditorState.open_path(mut s: EditorState, raw_path: str) needs { std.sys.
     let base = basename_of(norm)
     let name = unique_buffer_name(s.buffers, base, .None)
     let buf = Buffer.new(id, move name, .Some(norm.clone()), move content)
-    if is_initial_untouched_scratch(mut s.buffers) {
+    if !s.is_split && is_initial_untouched_scratch(mut s.buffers) {
         s.buffers[0u64] = move buf
         s.active = 0u64
         s.prev_buffer_id = id
@@ -499,6 +690,9 @@ priv fn revert_active_buffer(mut s: EditorState) needs { std.sys.Fs } {
         return
     }
     s.buffers[s.active].replace_all_from_disk(move content)
+    if s.is_split && s.other_pane.buffer_id == s.buffers[s.active].id {
+        s.other_pane = snapshot_buffer_pane(s.buffers[s.active])
+    }
     s.set_status("Reverted ${p}", false)
 }
 
@@ -519,6 +713,7 @@ pub fn EditorState.create_named_buffer(mut s: EditorState, raw_name: str) {
 /// Force-kills the active buffer, recreating `*scratch*` if it was the last open buffer.
 pub fn EditorState.kill_active_buffer_force(mut s: EditorState) {
     let idx = s.active
+    let killed_id = s.buffers[idx].id
     let killed_name = s.buffers[idx].name.clone()
     let prev_id = s.prev_buffer_id
     if s.buffers.len() <= 1u64 {
@@ -534,6 +729,9 @@ pub fn EditorState.kill_active_buffer_force(mut s: EditorState) {
         }
         s.active = target
         s.prev_buffer_id = s.buffers[target].id
+    }
+    if s.is_split && s.other_pane.buffer_id == killed_id {
+        s.other_pane = snapshot_buffer_pane(s.buffers[s.active])
     }
     s.search_match = .None
     s.last_was_kill = false
@@ -928,20 +1126,34 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .Recenter => { s.buffers[s.active].recenter(eh); .Redraw },
         .MarkWholeBuffer => { s.buffers[s.active].mark_whole_buffer(); s.set_status("Mark set", false); .Redraw },
         .Undo => {
-            if s.buffers[s.active].undo() { s.set_status("Undo", false) } else { s.set_status("No further undo", false) }
+            if s.buffers[s.active].undo() {
+                sync_other_pane_after_edit(mut s)
+                s.set_status("Undo", false)
+            } else {
+                s.set_status("No further undo", false)
+            }
             .Redraw
         },
         .Redo => {
-            if s.buffers[s.active].redo() { s.set_status("Redo", false) } else { s.set_status("No further redo", false) }
+            if s.buffers[s.active].redo() {
+                sync_other_pane_after_edit(mut s)
+                s.set_status("Redo", false)
+            } else {
+                s.set_status("No further redo", false)
+            }
             .Redraw
         },
         .KillLine => {
-            if s.buffers[s.active].kill_line() is .Some(k) { record_kill(mut s, move k) }
+            if s.buffers[s.active].kill_line() is .Some(k) {
+                record_kill(mut s, move k)
+                sync_other_pane_after_edit(mut s)
+            }
             .Redraw
         },
         .Yank => {
             if s.kill_ring.len() > 0u64 {
                 let _ = s.buffers[s.active].insert_text(s.kill_ring)
+                sync_other_pane_after_edit(mut s)
                 s.last_was_kill = false
             }
             .Redraw
@@ -960,6 +1172,10 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             .Redraw
         },
         .Quit => request_quit(mut s),
+        .SplitWindowBelow => { s.split_window_below(); .Redraw },
+        .DeleteOtherWindows => { s.delete_other_windows(); .Redraw },
+        .OtherWindow => { s.switch_other_window(); .Redraw },
+        .DeleteWindow => { s.delete_active_window(); .Redraw },
     }
 }
 
@@ -1235,6 +1451,22 @@ priv fn handle_ctrl_x_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         cycle_buffer(mut s, false)
         return .Redraw
     }
+    if m == 0u8 && code == '2' {
+        s.split_window_below()
+        return .Redraw
+    }
+    if m == 0u8 && code == '1' {
+        s.delete_other_windows()
+        return .Redraw
+    }
+    if m == 0u8 && code == '0' {
+        s.delete_active_window()
+        return .Redraw
+    }
+    if m == 0u8 && code == 'o' {
+        s.switch_other_window()
+        return .Redraw
+    }
     s.set_status("Unknown C-x binding", true)
     .Redraw
 }
@@ -1385,6 +1617,9 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     }
 
     if !is_kill { s.last_was_kill = false }
+    if handled {
+        sync_other_pane_after_edit(mut s)
+    }
     if handled && s.overlay is .None {
         s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
     }
@@ -1439,6 +1674,7 @@ priv fn handle_paste(mut s: EditorState, raw: str) -> tui.Action {
     match s.overlay {
         .None => {
             let _ = s.buffers[s.active].insert_text(clean)
+            sync_other_pane_after_edit(mut s)
             let (ew, eh) = s.editor_dims()
             s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
             s.last_was_kill = false
@@ -1460,6 +1696,20 @@ priv fn handle_paste(mut s: EditorState, raw: str) -> tui.Action {
     .Redraw
 }
 
+priv fn position_active_caret_at_click(mut s: EditorState, rel_row: u64, c64: u64) -> bool {
+    let gw = s.gutter_width_for(s.active)
+    if c64 < gw { return false }
+    let target_line = s.buffers[s.active].scroll_y + rel_row
+    let target_col = s.buffers[s.active].scroll_x + (c64 - gw)
+    let max_line = s.buffers[s.active].line_count().saturating_sub(1u64)
+    let clamped_line = std.num.min<u64>(target_line, max_line)
+    s.buffers[s.active].caret = s.buffers[s.active].offset_at_line_col(clamped_line, target_col, s.width_method)
+    s.buffers[s.active].clear_mark()
+    s.buffers[s.active].goal_col = .None
+    s.last_was_kill = false
+    true
+}
+
 /// Handles an unrouted `terminal.Event` from `tui.run`.
 pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
     match ev {
@@ -1476,26 +1726,68 @@ pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]
         },
         .Mouse { kind, button, col, row, .. } => {
             if !(s.overlay is .None) { return .None }
-            let (_ew, eh) = s.editor_dims()
-            if kind == terminal.MOUSE_SCROLL_UP {
-                s.buffers[s.active].scroll_lines(-3i64, eh)
-                .Redraw
-            } else if kind == terminal.MOUSE_SCROLL_DOWN {
-                s.buffers[s.active].scroll_lines(3i64, eh)
+            let lay = s.split_layout()
+            let r64 = row.to_u64()
+            let c64 = col.to_u64()
+            if kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN {
+                let delta = if kind == terminal.MOUSE_SCROLL_UP { -3i64 } else { 3i64 }
+                if lay.split {
+                    let over_top = r64 >= lay.top_y && r64 < lay.top_y + lay.top_h
+                    let over_bot = r64 >= lay.bot_y && r64 < lay.bot_y + lay.bot_h
+                    let over_inactive = (over_top && (s.active_pane is .Bottom)) || (over_bot && (s.active_pane is .Top))
+                    if over_inactive {
+                        let other_h = if over_top { lay.top_h } else { lay.bot_h }
+                        let other_idx = s.other_buffer_index()
+                        let cur_sy = s.other_pane.scroll_y
+                        s.other_pane.scroll_y = s.buffers[other_idx].scroll_y_step(cur_sy, delta, other_h)
+                        return .Redraw
+                    }
+                }
+                let (_ew, eh) = s.editor_dims()
+                s.buffers[s.active].scroll_lines(delta, eh)
                 .Redraw
             } else if kind == terminal.MOUSE_PRESS && button == 0u8 {
-                let gw = s.gutter_width()
-                let r64 = row.to_u64()
-                let c64 = col.to_u64()
-                if r64 >= 1u64 && r64 < 1u64 + eh && c64 >= gw {
-                    let target_line = s.buffers[s.active].scroll_y + (r64 - 1u64)
-                    let target_col = s.buffers[s.active].scroll_x + (c64 - gw)
-                    let max_line = s.buffers[s.active].line_count().saturating_sub(1u64)
-                    let clamped_line = std.num.min<u64>(target_line, max_line)
-                    s.buffers[s.active].caret = s.buffers[s.active].offset_at_line_col(clamped_line, target_col, s.width_method)
-                    s.buffers[s.active].clear_mark()
-                    s.buffers[s.active].goal_col = .None
-                    s.last_was_kill = false
+                if !lay.split {
+                    if r64 >= lay.top_y && r64 < lay.top_y + lay.top_h {
+                        if position_active_caret_at_click(mut s, r64 - lay.top_y, c64) {
+                            .Redraw
+                        } else {
+                            .None
+                        }
+                    } else {
+                        .None
+                    }
+                } else if r64 >= lay.top_y && r64 < lay.top_y + lay.top_h {
+                    let switched = s.active_pane is .Bottom
+                    if switched {
+                        switch_other_window_inner(mut s, false)
+                    }
+                    let moved = position_active_caret_at_click(mut s, r64 - lay.top_y, c64)
+                    if switched && !moved {
+                        let (ew, eh) = s.editor_dims()
+                        s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+                    }
+                    .Redraw
+                } else if r64 == lay.top_modeline_y {
+                    if s.active_pane is .Bottom {
+                        s.switch_other_window()
+                    }
+                    .Redraw
+                } else if r64 >= lay.bot_y && r64 < lay.bot_y + lay.bot_h {
+                    let switched = s.active_pane is .Top
+                    if switched {
+                        switch_other_window_inner(mut s, false)
+                    }
+                    let moved = position_active_caret_at_click(mut s, r64 - lay.bot_y, c64)
+                    if switched && !moved {
+                        let (ew, eh) = s.editor_dims()
+                        s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+                    }
+                    .Redraw
+                } else if r64 == lay.bot_modeline_y {
+                    if s.active_pane is .Top {
+                        s.switch_other_window()
+                    }
                     .Redraw
                 } else {
                     .None

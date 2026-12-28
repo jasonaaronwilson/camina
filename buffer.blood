@@ -26,6 +26,7 @@ pub struct Buffer {
     priv dirty: bool,
     priv saved_undo_len: Option<u64>,
     priv recenter_phase: u8,
+    priv last_delta: Option<ui.doc.EditDelta>,
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -221,6 +222,7 @@ pub fn Buffer.new(id: u64, move name: str, path: Option<str>, move raw_text: str
         dirty: false,
         saved_undo_len: .Some(0u64),
         recenter_phase: 0u8,
+        last_delta: .None,
     }
     b.sync()
     move b
@@ -292,8 +294,31 @@ pub fn Buffer.replace_all_from_disk(mut b: Buffer, move raw_text: str) {
     b.dirty = false
     b.saved_undo_len = .Some(0u64)
     b.recenter_phase = 0u8
+    b.last_delta = .None
     b.cache_valid = false
     b.sync()
+}
+
+/// Current revision of the underlying `ui.doc.Document`.
+pub fn Buffer.doc_rev(b: Buffer) -> u64 {
+    b.doc.rev()
+}
+
+/// Latest committed edit delta produced by `apply_replace` or `undo`/`redo`.
+pub fn Buffer.last_edit_delta(b: Buffer) -> Option<ui.doc.EditDelta> {
+    b.last_delta
+}
+
+/// Clamps byte offset `off` to a valid UTF-8 character boundary within the buffer.
+pub fn Buffer.clamp_offset(mut b: Buffer, off: u64) -> u64 {
+    b.sync()
+    clamp_char_offset(b.cache, off)
+}
+
+/// Clamps `off` and rounds it to an extended grapheme boundary after the edit.
+pub fn Buffer.snap_offset(mut b: Buffer, off: u64) -> u64 {
+    b.sync()
+    ui.doc.boundary(b.cache, clamp_char_offset(b.cache, off), ui.doc.Edge.After)
 }
 
 /// Current byte length of the normalized buffer text.
@@ -352,13 +377,20 @@ pub fn Buffer.line_of_offset(mut b: Buffer, off: u64) -> u64 {
     lo
 }
 
+/// Returns 0-based `(line, visual_cell_col)` for byte offset `off` under `wm`.
+pub fn Buffer.line_col_at(mut b: Buffer, off: u64, wm: ui.tokens.WidthMethod) -> (u64, u64) {
+    b.sync()
+    let clamped = clamp_char_offset(b.cache, off)
+    let line = b.line_of_offset(clamped)
+    let start = b.line_starts[line]
+    let col = ui.tokens.str_width_range_with(b.cache, start, clamped, wm, 0u64)
+    (line, col)
+}
+
 /// Returns 0-based `(line, visual_cell_col)` for the current caret under `wm`.
 pub fn Buffer.caret_line_col(mut b: Buffer, wm: ui.tokens.WidthMethod) -> (u64, u64) {
-    b.sync()
-    let line = b.line_of_offset(b.caret)
-    let start = b.line_starts[line]
-    let col = ui.tokens.str_width_range_with(b.cache, start, b.caret, wm, 0u64)
-    (line, col)
+    let c = b.caret
+    b.line_col_at(c, wm)
 }
 
 /// Maps 0-based `(line, target_col)` to a grapheme-aligned byte offset on that line.
@@ -386,12 +418,13 @@ pub fn Buffer.selection_range(mut b: Buffer) -> Option<(u64, u64)> {
     if m < b.caret { .Some((m, b.caret)) } else { .Some((b.caret, m)) }
 }
 
-/// Returns `(top_line, end_line, win_start_byte, win_end_byte)` for a viewport of `max_rows`.
-pub fn Buffer.visible_window_bounds(mut b: Buffer, max_rows: u64) -> (u64, u64, u64, u64) {
+/// Returns `(top_line, end_line, win_start_byte, win_end_byte)` for a viewport of `max_rows`
+/// starting at `scroll_y`.
+pub fn Buffer.visible_window_bounds_at(mut b: Buffer, scroll_y: u64, max_rows: u64) -> (u64, u64, u64, u64) {
     b.sync()
     let total = b.line_starts.len()
     if total == 0u64 { return (0u64, 1u64, 0u64, 0u64) }
-    let top_line = if b.scroll_y >= total { total - 1u64 } else { b.scroll_y }
+    let top_line = if scroll_y >= total { total - 1u64 } else { scroll_y }
     let rows = if max_rows == 0u64 { 1u64 } else { max_rows }
     let end_line = std.num.min<u64>(total, top_line + rows)
     let win_start = b.line_starts[top_line]
@@ -401,6 +434,12 @@ pub fn Buffer.visible_window_bounds(mut b: Buffer, max_rows: u64) -> (u64, u64, 
         b.cache.len()
     }
     (top_line, end_line, win_start, win_end)
+}
+
+/// Returns `(top_line, end_line, win_start_byte, win_end_byte)` for a viewport of `max_rows`.
+pub fn Buffer.visible_window_bounds(mut b: Buffer, max_rows: u64) -> (u64, u64, u64, u64) {
+    let sy = b.scroll_y
+    b.visible_window_bounds_at(sy, max_rows)
 }
 
 /// Moves caret forward by one grapheme cluster (`C-f` / Right).
@@ -605,19 +644,28 @@ pub fn Buffer.ensure_cursor_visible(mut b: Buffer, view_w: u64, view_h: u64, wm:
     }
 }
 
-/// Scrolls the viewport vertically by signed `delta` lines (for mouse wheel).
-pub fn Buffer.scroll_lines(mut b: Buffer, delta: i64, view_h: u64) {
+/// Computes a clamped `scroll_y` shifted from `cur_scroll_y` by signed `delta` lines.
+pub fn Buffer.scroll_y_step(mut b: Buffer, cur_scroll_y: u64, delta: i64, view_h: u64) -> u64 {
     b.sync()
     let total = b.line_starts.len()
     let h = if view_h == 0u64 { 1u64 } else { view_h }
     let max_sy = if total > h { total - h } else { 0u64 }
-    if delta < 0i64 {
+    let next = if delta < 0i64 {
         let step = if delta == std.i64.MIN { max_sy } else { (0i64 - delta).to_u64() }
-        b.scroll_y = b.scroll_y.saturating_sub(step)
+        cur_scroll_y.saturating_sub(step)
     } else if delta > 0i64 {
         let step = delta.to_u64()
-        b.scroll_y = std.num.min<u64>(std.u64.saturating_add(b.scroll_y, step), max_sy)
+        std.num.min<u64>(std.u64.saturating_add(cur_scroll_y, step), max_sy)
+    } else {
+        cur_scroll_y
     }
+    std.num.min<u64>(next, max_sy)
+}
+
+/// Scrolls the viewport vertically by signed `delta` lines (for mouse wheel).
+pub fn Buffer.scroll_lines(mut b: Buffer, delta: i64, view_h: u64) {
+    let sy = b.scroll_y
+    b.scroll_y = b.scroll_y_step(sy, delta, view_h)
 }
 
 priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bool {
@@ -632,6 +680,7 @@ priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bo
     let .Some(delta) = b.doc.apply(rev, ui.doc.Edit.Replace { selection: sel, text: move text }) else {
         return false
     }
+    b.last_delta = .Some(delta)
     if b.saved_undo_len is .Some(_) && b.doc.undo_len() != prev_undo + 1u64 {
         b.saved_undo_len = .None
     }
@@ -760,6 +809,7 @@ priv fn step_history(mut b: Buffer, redo: bool) -> bool {
     let rev = b.doc.rev()
     let edit: ui.doc.Edit = if redo { .Redo } else { .Undo }
     let .Some(delta) = b.doc.apply(rev, edit) else { return false }
+    b.last_delta = .Some(delta)
     b.cache_valid = false
     b.sync()
     b.caret = ui.doc.boundary(b.cache, delta.at + delta.inserted_len, ui.doc.Edge.After)

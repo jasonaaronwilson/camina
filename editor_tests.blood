@@ -1268,3 +1268,168 @@ test "config keybindings rebind chords prefixes custom prefixes unbind and updat
         assert saw_buf_cleared
     }
 }
+
+test "GNU long CLI options parse --help --version --theme --config -q --fill-column -- +LINE:COL and errors" {
+    // --help / -h and --version / -V
+    assert parse_cli_args(["--help"]) is .ShowHelp
+    assert parse_cli_args(["-h"]) is .ShowHelp
+    assert parse_cli_args(["--version"]) is .ShowVersion
+    assert parse_cli_args(["-V"]) is .ShowVersion
+    assert std.text.contains(cli_help_text(), "Usage: emax")
+    assert std.text.contains(cli_help_text(), "--version")
+    assert std.text.contains(cli_help_text(), "--no-init-file")
+    assert std.text.contains(cli_version_text(), EMAX_VERSION)
+
+    // Value forms (--flag=VALUE and --flag VALUE), toggles, --, and +LINE[:COL]
+    let r1 = parse_cli_args([
+        "--theme=nord",
+        "--no-init-file",
+        "--config=alt.json",
+        "--no-line-numbers",
+        "--fill-column=88",
+        "--no-mouse",
+        "--no-kitty",
+        "+3:4",
+        "first.txt",
+        "+notes.txt",
+        "--",
+        "--help",
+        "-weird.txt",
+        "+10",
+    ])
+    match r1 {
+        .Run { opts } => {
+            assert opts.no_init_file
+            assert opts.theme == .Some("nord")
+            assert opts.config_path == .Some("alt.json")
+            assert opts.line_numbers == .Some(false)
+            assert opts.fill_column == .Some(88u64)
+            assert !opts.mouse
+            assert !opts.kitty
+            assert opts.files.len() == 5u64
+            assert opts.files[0u64].path == "first.txt"
+            assert opts.files[0u64].line == .Some(3u64)
+            assert opts.files[0u64].col == .Some(4u64)
+            assert opts.files[1u64].path == "+notes.txt"
+            assert opts.files[1u64].line is .None
+            assert opts.files[2u64].path == "--help"
+            assert opts.files[3u64].path == "-weird.txt"
+            assert opts.files[4u64].path == "+10"
+        },
+        _ => assert false,
+    }
+
+    let r2 = parse_cli_args([
+        "-q",
+        "--init-file", "other.json",
+        "--theme", "gruvbox-dark",
+        "--line-numbers",
+        "--fill-column", "72",
+        "+2", "second.txt",
+    ])
+    match r2 {
+        .Run { opts } => {
+            assert opts.no_init_file
+            assert opts.config_path == .Some("other.json")
+            assert opts.theme == .Some("gruvbox-dark")
+            assert opts.line_numbers == .Some(true)
+            assert opts.fill_column == .Some(72u64)
+            assert opts.mouse
+            assert opts.kitty
+            assert opts.files.len() == 1u64
+            assert opts.files[0u64].path == "second.txt"
+            assert opts.files[0u64].line == .Some(2u64)
+            assert opts.files[0u64].col is .None
+        },
+        _ => assert false,
+    }
+
+    // Error cases
+    assert parse_cli_args(["--bogus"]) is .Error { .. }
+    assert parse_cli_args(["-z"]) is .Error { .. }
+    assert parse_cli_args(["--help=1"]) is .Error { .. }
+    assert parse_cli_args(["--version=1"]) is .Error { .. }
+    assert parse_cli_args(["--no-init-file=1"]) is .Error { .. }
+    assert parse_cli_args(["-h=1"]) is .Error { .. }
+    assert parse_cli_args(["-q=1"]) is .Error { .. }
+    assert parse_cli_args(["--config"]) is .Error { .. }
+    assert parse_cli_args(["--config="]) is .Error { .. }
+    assert parse_cli_args(["--theme"]) is .Error { .. }
+    assert parse_cli_args(["--theme=nope"]) is .Error { .. }
+    assert parse_cli_args(["--fill-column"]) is .Error { .. }
+    assert parse_cli_args(["--fill-column=10"]) is .Error { .. }
+    assert parse_cli_args(["--fill-column=401"]) is .Error { .. }
+    assert parse_cli_args(["--fill-column=abc"]) is .Error { .. }
+
+    // apply_cli_options with MemFs
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("home")?
+        std.sys.write_text("home/.emax.json", "{\"theme\":\"light\",\"line_numbers\":true,\"fill_column\":60}")?
+        std.sys.write_text("alt.json", "{\"theme\":\"gruvbox-dark\",\"fill_column\":92}")?
+        std.sys.write_text("a.txt", "alpha\nbeta\ngamma delta\n")?
+        std.sys.write_text("b.txt", "one\ntwo\nthree four\n")?
+
+        // CLI overrides config values and applies +LINE[:COL] while focusing first file
+        let s1 = EditorState.new()
+        let o1 = match parse_cli_args([
+            "--theme=nord",
+            "--no-line-numbers",
+            "--fill-column=80",
+            "+3:7", "a.txt",
+            "+2:3", "b.txt",
+        ]) {
+            .Run { opts } => opts,
+            _ => {
+                assert false
+                CliOptions {}
+            },
+        }
+        assert apply_cli_options(mut s1, o1, .Some("home/.emax.json")) is .None
+        assert !s1.show_line_numbers
+        assert s1.fill_column == 80u64
+        assert s1.theme_mode is .Dark
+        assert s1.theme_overrides.base == .Some(.Rgb { r: 0x2eu8, g: 0x34u8, b: 0x40u8 })
+        assert s1.active == 0u64
+        assert s1.buffers.len() == 2u64
+        assert s1.buffers[0u64].caret_line_col(s1.width_method) == (2u64, 6u64)
+        assert s1.buffers[1u64].caret_line_col(s1.width_method) == (1u64, 2u64)
+
+        // -q skips default config
+        let s2 = EditorState.new()
+        let o2 = match parse_cli_args(["-q"]) {
+            .Run { opts } => opts,
+            _ => {
+                assert false
+                CliOptions {}
+            },
+        }
+        assert apply_cli_options(mut s2, o2, .Some("home/.emax.json")) is .None
+        assert s2.theme_mode is .Dark
+        assert s2.fill_column == 70u64
+
+        // Explicit --config loads alternate file
+        let s3 = EditorState.new()
+        let o3 = match parse_cli_args(["--config=alt.json"]) {
+            .Run { opts } => opts,
+            _ => {
+                assert false
+                CliOptions {}
+            },
+        }
+        assert apply_cli_options(mut s3, o3, .Some("home/.emax.json")) is .None
+        assert s3.fill_column == 92u64
+        assert s3.theme_overrides.base == .Some(.Rgb { r: 0x28u8, g: 0x28u8, b: 0x28u8 })
+
+        // Missing explicit --config returns a warning
+        let s4 = EditorState.new()
+        let o4 = match parse_cli_args(["--config=missing.json"]) {
+            .Run { opts } => opts,
+            _ => {
+                assert false
+                CliOptions {}
+            },
+        }
+        let warn4 = apply_cli_options(mut s4, o4, .Some("home/.emax.json"))
+        assert warn4 is .Some(_)
+    }
+}

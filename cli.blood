@@ -1,0 +1,343 @@
+/// GNU-style long and short command-line option parsing and startup option application.
+namespace emax
+
+/// Program version printed by `--version` / `-V`.
+pub const EMAX_VERSION: str = "0.1.0"
+
+/// One file operand with optional 1-based Emacs `+LINE[:COL]` starting position.
+pub struct FileArg {
+    pub path: str,
+    pub line: Option<u64> = .None,
+    pub col: Option<u64> = .None,
+}
+
+/// Parsed runtime options for starting Emax.
+pub struct CliOptions {
+    pub no_init_file: bool = false,
+    pub config_path: Option<str> = .None,
+    pub theme: Option<str> = .None,
+    pub line_numbers: Option<bool> = .None,
+    pub fill_column: Option<u64> = .None,
+    pub mouse: bool = true,
+    pub kitty: bool = true,
+    pub files: Vec<FileArg> = [],
+}
+
+/// Outcome of parsing command-line arguments.
+pub enum CliAction {
+    Run { opts: CliOptions },
+    ShowHelp,
+    ShowVersion,
+    Error { message: str },
+}
+
+/// Text printed for `--version` / `-V`.
+pub fn cli_version_text() -> str {
+    "emax ${EMAX_VERSION}\nLightweight terminal text editor written in Blood.\nLicense: MIT\n"
+}
+
+/// Text printed for `--help` / `-h`.
+pub fn cli_help_text() -> str {
+    let out = std.text.with_capacity(1024u64)
+    out.push("Usage: emax [OPTION]... [+LINE[:COL]] [FILE]...\n")
+    out.push("Lightweight terminal text editor with Emacs keybindings and fuzzy palettes.\n\n")
+    out.push("Options:\n")
+    out.push("  -h, --help                 display this help and exit\n")
+    out.push("  -V, --version              output version information and exit\n")
+    out.push("  -q, --no-init-file         do not load ~/.emax.json on startup\n")
+    out.push("      --config=FILE          load configuration from FILE\n")
+    out.push("      --init-file=FILE       alias for --config=FILE\n")
+    out.push("      --theme=NAME           override theme preset (e.g. dark, light, nord,\n")
+    out.push("                               catppuccin-mocha, gruvbox-dark,\n")
+    out.push("                               solarized-dark, solarized-light, tokyo-night)\n")
+    out.push("      --line-numbers         show line number gutter\n")
+    out.push("      --no-line-numbers      hide line number gutter\n")
+    out.push("      --fill-column=N        set M-q paragraph fill column (20..400)\n")
+    out.push("      --no-mouse             disable terminal mouse reporting\n")
+    out.push("      --no-kitty             disable Kitty keyboard protocol\n")
+    out.push("      --                     treat remaining arguments as file names\n\n")
+    out.push("Positional arguments:\n")
+    out.push("  +LINE[:COL]                open the next FILE at 1-based LINE (and COL)\n")
+    out.push("  FILE                       file to open (created on save if missing)\n\n")
+    out.push("Examples:\n")
+    out.push("  emax README.md\n")
+    out.push("  emax +42:5 src/main.blood\n")
+    out.push("  emax --theme=nord --no-line-numbers notes.md\n")
+    out.push("  emax -q -- -leading-dash.txt\n")
+    out
+}
+
+priv fn find_ascii_byte(s: str, target: u8) -> Option<u64> {
+    let bs: [u8] = s
+    for i in 0..bs.len() {
+        if bs[i] == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn parse_ascii_u64(s: str) -> Option<u64> {
+    let bs: [u8] = s
+    if bs.len() == 0u64 { return .None }
+    for i in 0..bs.len() {
+        if bs[i] < '0' || bs[i] > '9' {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn parse_plus_pos(arg: str) -> Option<(u64, Option<u64>)> {
+    if !arg.starts_with("+") || arg.len() <= 1u64 || !arg.is_char_boundary(1u64) {
+        return .None
+    }
+    let rest = arg[1u64..arg.len()]
+    match find_ascii_byte(rest, ':') {
+        .None => {
+            let .Some(line) = parse_ascii_u64(rest) else { return .None }
+            if line == 0u64 { return .None }
+            .Some((line, .None))
+        },
+        .Some(colon) => {
+            if !rest.is_char_boundary(colon) || !rest.is_char_boundary(colon + 1u64) {
+                return .None
+            }
+            let left = rest[0u64..colon]
+            let right = rest[colon + 1u64..rest.len()]
+            let .Some(line) = parse_ascii_u64(left) else { return .None }
+            let .Some(col) = parse_ascii_u64(right) else { return .None }
+            if line == 0u64 || col == 0u64 { return .None }
+            .Some((line, .Some(col)))
+        },
+    }
+}
+
+priv fn cli_err(move message: str) -> CliAction {
+    .Error { message }
+}
+
+priv fn take_opt_value(args: Vec<str>, mut idx: u64, opt_name: str, has_eq: bool, eq_val: str) -> (Option<str>, Option<str>) {
+    if has_eq {
+        if eq_val.len() == 0u64 {
+            return (.None, .Some("option '${opt_name}' requires a non-empty argument"))
+        }
+        return (.Some(eq_val.clone()), .None)
+    }
+    if idx + 1u64 >= args.len() {
+        return (.None, .Some("option '${opt_name}' requires an argument"))
+    }
+    idx += 1u64
+    let next_val = args[idx]
+    if next_val.len() == 0u64 {
+        return (.None, .Some("option '${opt_name}' requires a non-empty argument"))
+    }
+    (.Some(next_val.clone()), .None)
+}
+
+/// Parses GNU long/short options, `--`, and Emacs `+LINE[:COL]` positional arguments.
+pub fn parse_cli_args(args: Vec<str>) -> CliAction {
+    let opts = CliOptions {}
+    let after_dashdash = false
+    let pending_line: Option<u64> = .None
+    let pending_col: Option<u64> = .None
+    let n = args.len()
+    let i = 0u64
+    while i < n {
+        let arg = args[i]
+        if after_dashdash {
+            opts.files.push(FileArg { path: arg.clone(), line: pending_line, col: pending_col })
+            pending_line = .None
+            pending_col = .None
+            i += 1u64
+            continue
+        }
+        if arg == "--" {
+            after_dashdash = true
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("+") {
+            if parse_plus_pos(arg) is .Some((ln, col)) {
+                pending_line = .Some(ln)
+                pending_col = col
+                i += 1u64
+                continue
+            }
+            opts.files.push(FileArg { path: arg.clone(), line: pending_line, col: pending_col })
+            pending_line = .None
+            pending_col = .None
+            i += 1u64
+            continue
+        }
+        if arg.starts_with("-") && arg.len() > 1u64 {
+            let has_eq = false
+            let opt_name = arg
+            let eq_val = ""
+            if find_ascii_byte(arg, '=') is .Some(eq_pos) {
+                if arg.is_char_boundary(eq_pos) && arg.is_char_boundary(eq_pos + 1u64) {
+                    has_eq = true
+                    opt_name = arg[0u64..eq_pos]
+                    eq_val = arg[eq_pos + 1u64..arg.len()].clone()
+                }
+            }
+            match opt_name {
+                "--help" | "-h" => {
+                    if has_eq {
+                        return cli_err("option '${opt_name}' doesn't allow an argument")
+                    }
+                    return .ShowHelp
+                },
+                "--version" | "-V" => {
+                    if has_eq {
+                        return cli_err("option '${opt_name}' doesn't allow an argument")
+                    }
+                    return .ShowVersion
+                },
+                "--no-init-file" | "-q" => {
+                    if has_eq {
+                        return cli_err("option '${opt_name}' doesn't allow an argument")
+                    }
+                    opts.no_init_file = true
+                },
+                "--line-numbers" => {
+                    if has_eq {
+                        return cli_err("option '${opt_name}' doesn't allow an argument")
+                    }
+                    opts.line_numbers = .Some(true)
+                },
+                "--no-line-numbers" => {
+                    if has_eq {
+                        return cli_err("option '${opt_name}' doesn't allow an argument")
+                    }
+                    opts.line_numbers = .Some(false)
+                },
+                "--no-mouse" => {
+                    if has_eq {
+                        return cli_err("option '${opt_name}' doesn't allow an argument")
+                    }
+                    opts.mouse = false
+                },
+                "--no-kitty" => {
+                    if has_eq {
+                        return cli_err("option '${opt_name}' doesn't allow an argument")
+                    }
+                    opts.kitty = false
+                },
+                "--config" | "--init-file" => {
+                    let (val_opt, err_opt) = take_opt_value(args, mut i, opt_name, has_eq, eq_val)
+                    if move err_opt is .Some(msg) {
+                        return cli_err(move msg)
+                    }
+                    if move val_opt is .Some(v) {
+                        opts.config_path = .Some(move v)
+                    }
+                },
+                "--theme" => {
+                    let (val_opt, err_opt) = take_opt_value(args, mut i, opt_name, has_eq, eq_val)
+                    if move err_opt is .Some(msg) {
+                        return cli_err(move msg)
+                    }
+                    if move val_opt is .Some(v) {
+                        if !is_valid_theme_preset(v) {
+                            return cli_err("unknown theme '${v}'")
+                        }
+                        opts.theme = .Some(move v)
+                    }
+                },
+                "--fill-column" => {
+                    let (val_opt, err_opt) = take_opt_value(args, mut i, opt_name, has_eq, eq_val)
+                    if move err_opt is .Some(msg) {
+                        return cli_err(move msg)
+                    }
+                    if move val_opt is .Some(v) {
+                        match parse_ascii_u64(v) {
+                            .Some(fc) => {
+                                if fc < 20u64 || fc > 400u64 {
+                                    return cli_err("invalid value '${v}' for '--fill-column' (expected 20..400)")
+                                }
+                                opts.fill_column = .Some(fc)
+                            },
+                            .None => {
+                                return cli_err("invalid value '${v}' for '--fill-column' (expected 20..400)")
+                            },
+                        }
+                    }
+                },
+                _ => {
+                    return cli_err("unrecognized option '${opt_name}'")
+                },
+            }
+            i += 1u64
+            continue
+        }
+        opts.files.push(FileArg { path: arg.clone(), line: pending_line, col: pending_col })
+        pending_line = .None
+        pending_col = .None
+        i += 1u64
+    }
+    .Run { opts: move opts }
+}
+
+/// Applies parsed CLI options onto `s`: loads config (unless `-q`), applies CLI overrides, opens
+/// files via `EditorState.load_args`, and positions buffers requested with `+LINE[:COL]`.
+pub fn apply_cli_options(mut s: EditorState, opts: CliOptions, default_cfg_path: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let cfg_warn: Option<str> = .None
+    if opts.no_init_file {
+        s.set_config_path(default_cfg_path)
+    } else if opts.config_path is .Some(explicit) {
+        s.set_config_path(.Some(explicit.clone()))
+        let exists = try {
+            std.sys.Fs.exists(explicit)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !exists {
+            cfg_warn = .Some("Cannot read ${explicit}: not found")
+        } else {
+            cfg_warn = s.load_config()
+        }
+    } else {
+        s.set_config_path(default_cfg_path)
+        cfg_warn = s.load_config()
+    }
+
+    if opts.theme is .Some(tname) {
+        let _ = apply_theme_preset(tname, mut s.theme_mode, mut s.theme_overrides)
+    }
+    if opts.line_numbers is .Some(ln) {
+        s.show_line_numbers = ln
+    }
+    if opts.fill_column is .Some(fc) {
+        s.fill_column = fc
+    }
+
+    let paths = Vec.with_capacity<str>(opts.files.len())
+    for i in 0..opts.files.len() {
+        paths.push(opts.files[i].path.clone())
+    }
+    s.load_args(paths)
+
+    let (ew, eh) = s.editor_dims()
+    for i in 0..opts.files.len() {
+        let fa = opts.files[i]
+        if fa.line is .Some(line_1) {
+            let norm = std.path.normalize(fa.path.trim())
+            if find_buffer_by_path(s.buffers, norm) is .Some(idx) {
+                s.buffers[idx].goto_line(line_1)
+                if fa.col is .Some(col_1) {
+                    let cur_line = s.buffers[idx].line_of_offset(s.buffers[idx].caret)
+                    let target_col = col_1.saturating_sub(1u64)
+                    let off = s.buffers[idx].offset_at_line_col(cur_line, target_col, s.width_method)
+                    s.buffers[idx].caret = off
+                }
+                s.buffers[idx].ensure_cursor_visible(ew, eh, s.width_method)
+            }
+        }
+    }
+    move cfg_warn
+}

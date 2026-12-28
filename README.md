@@ -25,8 +25,21 @@ Requires the [Blood](https://github.com/anomalyco/blood) toolchain:
 
 ```sh
 blood build emax.main -o emax
-./emax [file ...]
+./emax [option ...] [+LINE[:COL]] [file ...]
 ```
+
+### CLI Options
+
+- `-h`, `--help` — show usage and exit
+- `-V`, `--version` — show version information and exit
+- `-q`, `--no-init-file` — skip loading `~/.emax.json`
+- `--config=FILE` / `--init-file=FILE` — load config from `FILE`
+- `--theme=NAME` — override theme preset
+- `--line-numbers` / `--no-line-numbers` — show or hide line numbers
+- `--fill-column=N` — set `M-q` fill column (`20..400`)
+- `--no-mouse` / `--no-kitty` — disable mouse reporting or Kitty keyboard protocol
+- `+LINE[:COL]` — open the next file at 1-based `LINE` (and optional `COL`)
+- `--` — treat remaining arguments as file names
 
 ## Check & Test
 
@@ -95,6 +108,7 @@ Emax loads `~/.emax.json` automatically on startup if it exists. All fields are 
 ## Files
 
 - `main.blood` — Entry point and TUI runtime setup
+- `cli.blood` — GNU long/short CLI option parsing and startup option application
 - `state.blood` — Editor state, key/mouse/paste dispatch, file and
   buffer management
 - `buffer.blood` — Document-backed text buffer, cursor motion,

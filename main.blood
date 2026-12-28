@@ -1,31 +1,54 @@
 /// Entry point for the Emax terminal text editor.
 namespace emax
 
+priv fn write_cli_stdout(text: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(text)?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .BrokenPipe => 0u8,
+            _ => 1u8,
+        },
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
-        let state = EditorState.new()
-        state.set_config_path(home_config_path())
-        let cfg_warn = state.load_config()
-        state.load_args(std.os.args())
-        if cfg_warn is .Some(msg) {
-            state.set_status(move msg, true)
+        match parse_cli_args(std.os.args()) {
+            .ShowHelp => write_cli_stdout(cli_help_text()),
+            .ShowVersion => write_cli_stdout(cli_version_text()),
+            .Error { message } => {
+                std.sys.Stdio.eprintln("emax: ${message}")
+                std.sys.Stdio.eprintln("Try 'emax --help' for more information.")
+                2u8
+            },
+            .Run { opts } => {
+                let use_mouse = opts.mouse
+                let use_kitty = opts.kitty
+                let state = EditorState.new()
+                let cfg_warn = apply_cli_options(mut state, opts, home_config_path())
+                if cfg_warn is .Some(msg) {
+                    state.set_status(move msg, true)
+                }
+                let config = tui.RunConfig { title: "emax", mouse: use_mouse, kitty: use_kitty }
+                let rt = tui.Runtime.new<Msg>(80u16, 24u16, state.theme_mode, terminal.caps_from_env(), config)
+                let wake = terminal.WakeChannel.open()
+                defer terminal.WakeChannel.close(move wake)
+                let inbox = std.sync.Channel.new<Msg>(16u64)
+                defer std.sync.Channel.release(inbox)
+                let status = tui.run(
+                    mut rt,
+                    mut state,
+                    config,
+                    wake,
+                    inbox,
+                    { mut s, mut v => draw_editor(mut s, mut v) },
+                    { mut s, move msg => s.handle_msg(msg) },
+                    { mut s, ev, rx => s.handle_event(ev, rx) },
+                )
+                if status == 0i32 { 0u8 } else { 1u8 }
+            },
         }
-        let config = tui.RunConfig { title: "emax", mouse: true, kitty: true }
-        let rt = tui.Runtime.new<Msg>(80u16, 24u16, state.theme_mode, terminal.caps_from_env(), config)
-        let wake = terminal.WakeChannel.open()
-        defer terminal.WakeChannel.close(move wake)
-        let inbox = std.sync.Channel.new<Msg>(16u64)
-        defer std.sync.Channel.release(inbox)
-        let status = tui.run(
-            mut rt,
-            mut state,
-            config,
-            wake,
-            inbox,
-            { mut s, mut v => draw_editor(mut s, mut v) },
-            { mut s, move msg => s.handle_msg(msg) },
-            { mut s, ev, rx => s.handle_event(ev, rx) },
-        )
-        if status == 0i32 { 0u8 } else { 1u8 }
     }
 }

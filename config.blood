@@ -118,6 +118,26 @@ priv fn c_rgb(r: u8, g: u8, b: u8) -> Option<ColorSpec> {
     .Some(.Rgb { r, g, b })
 }
 
+/// Returns whether `raw_name` matches a built-in theme preset name (case-insensitive).
+pub fn is_valid_theme_preset(raw_name: str) -> bool {
+    let name = lower_str_ascii(raw_name.trim())
+    match name {
+        "dark"
+        | "light"
+        | "catppuccin-mocha"
+        | "catppuccin"
+        | "mocha"
+        | "gruvbox-dark"
+        | "gruvbox"
+        | "nord"
+        | "solarized-dark"
+        | "solarized-light"
+        | "tokyo-night"
+        | "tokyonight" => true,
+        _ => false,
+    }
+}
+
 /// Applies one of the built-in theme presets onto `(base_mode, ov)`.
 pub fn apply_theme_preset(raw_name: str, mut base_mode: ui.tokens.Theme, mut ov: ThemeOverrides) -> bool {
     let name = lower_str_ascii(raw_name.trim())

@@ -38,6 +38,8 @@ pub enum CommandId {
     FundamentalMode,
     ReloadConfig,
     OpenConfig,
+    GitDiff,
+    GitStatus,
     ExecuteExtendedCommand,
     KeyboardQuit,
     ForwardChar,
@@ -62,7 +64,7 @@ pub enum CommandId {
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(34u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(36u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -97,6 +99,8 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 31u32, title: "fundamental-mode", hint: "Switch buffer to Fundamental major mode", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 32u32, title: "reload-config", hint: "Reload ~/.emax.json", shortcut: "", group: "Config" })
     cmds.push(tui.CommandSpec { id: 33u32, title: "open-config", hint: "Open ~/.emax.json", shortcut: "", group: "Config" })
+    cmds.push(tui.CommandSpec { id: 34u32, title: "git-diff", hint: "Show git diff in *git-diff* buffer", shortcut: "", group: "Git" })
+    cmds.push(tui.CommandSpec { id: 35u32, title: "git-status", hint: "Show git status in *git-status* buffer", shortcut: "", group: "Git" })
     cmds
 }
 
@@ -137,6 +141,8 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         31u32 => .Some(.FundamentalMode),
         32u32 => .Some(.ReloadConfig),
         33u32 => .Some(.OpenConfig),
+        34u32 => .Some(.GitDiff),
+        35u32 => .Some(.GitStatus),
         _ => .None,
     }
 }
@@ -179,6 +185,8 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "fundamental-mode" => .Some(.FundamentalMode),
         "reload-config" => .Some(.ReloadConfig),
         "open-config" => .Some(.OpenConfig),
+        "git-diff" => .Some(.GitDiff),
+        "git-status" => .Some(.GitStatus),
         "execute-extended-command" | "command-palette" => .Some(.ExecuteExtendedCommand),
         "keyboard-quit" => .Some(.KeyboardQuit),
         "forward-char" => .Some(.ForwardChar),

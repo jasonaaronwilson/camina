@@ -103,6 +103,7 @@ pub struct EditorState {
     pub config_path: Option<str> = .None,
     pub theme_overrides: ThemeOverrides = ThemeOverrides.empty(),
     pub custom_bindings: Vec<CustomBinding> = [],
+    priv last_git_cwd: Option<str> = .None,
 }
 
 priv const KEY_MOD_MASK: u8 = terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META
@@ -288,11 +289,15 @@ pub fn EditorState.split_layout(s: EditorState) -> SplitLayout {
     }
 }
 
-/// Returns the gutter column width for buffer index `idx` (0 when line numbers are hidden).
+/// Returns the gutter column width for buffer index `idx` (0 when line numbers and git marks are hidden).
 pub fn EditorState.gutter_width_for(mut s: EditorState, idx: u64) -> u64 {
-    if !s.show_line_numbers || idx >= s.buffers.len() { return 0u64 }
-    let lines = s.buffers[idx].line_count()
-    std.num.max<u64>(4u64, digit_count(lines) + 2u64)
+    if idx >= s.buffers.len() { return 0u64 }
+    let has_git = s.buffers[idx].has_git_marks()
+    if !s.show_line_numbers {
+        return if has_git { 2u64 } else { 0u64 }
+    }
+    let num_w = std.num.max<u64>(4u64, digit_count(s.buffers[idx].line_count()) + 2u64)
+    if has_git { num_w + 1u64 } else { num_w }
 }
 
 /// Returns the active gutter column width (0 when line numbers are hidden).
@@ -305,7 +310,7 @@ pub fn EditorState.gutter_width(mut s: EditorState) -> u64 {
 pub fn EditorState.editor_dims(mut s: EditorState) -> (u64, u64) {
     let lay = s.split_layout()
     let h = if !lay.split || (s.active_pane is .Top) { lay.top_h } else { lay.bot_h }
-    let gw = s.gutter_width_for(s.active)
+    let gw = s.gutter_width()
     let vw = s.viewport_cols.to_u64()
     let w = if vw > gw { vw - gw } else { 1u64 }
     (w, h)
@@ -521,7 +526,7 @@ priv fn alloc_buffer_id(mut s: EditorState) -> u64 {
 
 /// Opens a file into a buffer (or switches to it if already open). Creates an empty buffer bound
 /// to `raw_path` when the file does not exist yet.
-pub fn EditorState.open_path(mut s: EditorState, raw_path: str) needs { std.sys.Fs } {
+pub fn EditorState.open_path(mut s: EditorState, raw_path: str) needs { std.sys.Fs, Git } {
     let trimmed = raw_path.trim()
     if trimmed.len() == 0u64 {
         s.set_status("Empty path", true)
@@ -585,13 +590,14 @@ pub fn EditorState.open_path(mut s: EditorState, raw_path: str) needs { std.sys.
         s.buffers.push(move buf)
         s.active = s.buffers.len() - 1u64
     }
+    refresh_buffer_git_marks(mut s, s.active)
     s.search_match = .None
     s.last_was_kill = false
     s.set_status(move status, is_err)
 }
 
 /// Loads all command-line file arguments in order, focusing the first opened file.
-pub fn EditorState.load_args(mut s: EditorState, args: Vec<str>) needs { std.sys.Fs } {
+pub fn EditorState.load_args(mut s: EditorState, args: Vec<str>) needs { std.sys.Fs, Git } {
     let n = args.len()
     if n == 0u64 { return }
     for i in 0..n {
@@ -602,7 +608,7 @@ pub fn EditorState.load_args(mut s: EditorState, args: Vec<str>) needs { std.sys
     }
 }
 
-priv fn write_buffer_to(mut s: EditorState, idx: u64, raw_path: str) -> bool needs { std.sys.Fs } {
+priv fn write_buffer_to(mut s: EditorState, idx: u64, raw_path: str) -> bool needs { std.sys.Fs, Git } {
     let norm = std.path.normalize(raw_path.trim())
     if norm.len() == 0u64 {
         s.set_status("Empty save path", true)
@@ -627,12 +633,13 @@ priv fn write_buffer_to(mut s: EditorState, idx: u64, raw_path: str) -> bool nee
     let base = basename_of(norm)
     let new_name = unique_buffer_name(s.buffers, base, .Some(idx))
     s.buffers[idx].mark_saved(norm, move new_name)
+    refresh_buffer_git_marks(mut s, idx)
     s.set_status("Wrote ${norm} (${lines} lines)", false)
     true
 }
 
 /// Saves the active buffer if it has a path, otherwise opens the `WriteFile` prompt.
-pub fn EditorState.save_active(mut s: EditorState) -> bool needs { std.sys.Fs } {
+pub fn EditorState.save_active(mut s: EditorState) -> bool needs { std.sys.Fs, Git } {
     let path_opt: Option<str> = match s.buffers[s.active].path {
         .Some(p) => .Some(p.clone()),
         .None => .None,
@@ -647,12 +654,12 @@ pub fn EditorState.save_active(mut s: EditorState) -> bool needs { std.sys.Fs } 
 }
 
 /// Saves the active buffer to `raw_path` and updates its path, name, and language hint.
-pub fn EditorState.save_active_as(mut s: EditorState, raw_path: str) -> bool needs { std.sys.Fs } {
+pub fn EditorState.save_active_as(mut s: EditorState, raw_path: str) -> bool needs { std.sys.Fs, Git } {
     write_buffer_to(mut s, s.active, raw_path)
 }
 
 /// Saves all modified buffers that already have file paths (`C-x s`).
-pub fn EditorState.save_all_modified(mut s: EditorState) needs { std.sys.Fs } {
+pub fn EditorState.save_all_modified(mut s: EditorState) needs { std.sys.Fs, Git } {
     let saved = 0u64
     let unnamed = 0u64
     let failed = 0u64
@@ -687,7 +694,117 @@ pub fn EditorState.save_all_modified(mut s: EditorState) needs { std.sys.Fs } {
     }
 }
 
-priv fn revert_active_buffer(mut s: EditorState) needs { std.sys.Fs } {
+priv fn refresh_buffer_git_marks(mut s: EditorState, idx: u64) needs { Git } {
+    if idx >= s.buffers.len() { return }
+    let p_opt: Option<str> = match s.buffers[idx].path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    match move p_opt {
+        .Some(p) => {
+            let lines = s.buffers[idx].line_count()
+            let marks = git_diff_marks_for_file(p, lines)
+            s.buffers[idx].set_git_marks(move marks)
+        },
+        .None => {
+            s.buffers[idx].clear_git_marks()
+        },
+    }
+}
+
+priv fn resolve_git_cwd(mut s: EditorState) -> str {
+    let active_path: Option<str> = match s.buffers[s.active].path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    if move active_path is .Some(p) {
+        let (cwd, _fname) = git_dir_and_file(p)
+        s.last_git_cwd = .Some(cwd.clone())
+        return cwd
+    }
+    if s.last_git_cwd is .Some(prev) {
+        return prev.clone()
+    }
+    if find_buffer_by_id(s.buffers, s.prev_buffer_id) is .Some(pidx) {
+        let prev_path: Option<str> = match s.buffers[pidx].path {
+            .Some(pp) => .Some(pp.clone()),
+            .None => .None,
+        }
+        if move prev_path is .Some(pp) {
+            let (cwd, _fname) = git_dir_and_file(pp)
+            s.last_git_cwd = .Some(cwd.clone())
+            return cwd
+        }
+    }
+    "."
+}
+
+priv fn find_special_buffer_by_name(buffers: Vec<Buffer>, name: str) -> Option<u64> {
+    for i in 0..buffers.len() {
+        if buffers[i].path is .None && buffers[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn show_special_buffer(mut s: EditorState, name: str, mode: MajorMode, move content: str) {
+    if find_special_buffer_by_name(s.buffers, name) is .Some(existing) {
+        s.buffers[existing].replace_all_from_disk(move content)
+        s.buffers[existing].set_major_mode(mode)
+        if s.is_split && s.other_pane.buffer_id == s.buffers[existing].id {
+            s.other_pane = snapshot_buffer_pane(s.buffers[existing])
+        }
+        s.switch_to_index(existing)
+    } else {
+        let id = alloc_buffer_id(mut s)
+        let buf = Buffer.new(id, name.clone(), .None, move content)
+        buf.set_major_mode(mode)
+        s.prev_buffer_id = s.buffers[s.active].id
+        s.buffers.push(move buf)
+        s.active = s.buffers.len() - 1u64
+        s.search_match = .None
+        s.last_was_kill = false
+    }
+}
+
+/// Refreshes git gutter marks for the active file buffer and opens `*git-diff*` (`M-x git-diff`).
+pub fn EditorState.show_git_diff(mut s: EditorState) needs { Git } {
+    if s.buffers[s.active].path is .Some(_) {
+        refresh_buffer_git_marks(mut s, s.active)
+    }
+    match git_repo_diff(resolve_git_cwd(mut s)) {
+        .Ok { text } => {
+            if text.trim().len() == 0u64 {
+                if find_special_buffer_by_name(s.buffers, "*git-diff*") is .Some(_) {
+                    show_special_buffer(mut s, "*git-diff*", .Diff, "(No differences from HEAD)\n")
+                }
+                s.set_status("Git diff: no changes", false)
+            } else {
+                show_special_buffer(mut s, "*git-diff*", .Diff, move text)
+                let lines = s.buffers[s.active].line_count()
+                s.set_status("Git diff (${lines} lines)", false)
+            }
+        },
+        .NotARepo => s.set_status("Not a git repository", true),
+        .Failed { message } => s.set_status("git diff failed: ${message}", true),
+    }
+}
+
+/// Runs `git status` and displays it in `*git-status*` (`M-x git-status`).
+pub fn EditorState.show_git_status(mut s: EditorState) needs { Git } {
+    match git_repo_status(resolve_git_cwd(mut s)) {
+        .Ok { text } => {
+            let body = if text.len() == 0u64 { "(Clean working tree)\n" } else { move text }
+            show_special_buffer(mut s, "*git-status*", .Fundamental, move body)
+            s.set_status("Git status", false)
+        },
+        .NotARepo => s.set_status("Not a git repository", true),
+        .Failed { message } => s.set_status("git status failed: ${message}", true),
+    }
+}
+
+priv fn revert_active_buffer(mut s: EditorState) needs { std.sys.Fs, Git } {
     let p_opt: Option<str> = match s.buffers[s.active].path {
         .Some(p) => .Some(p.clone()),
         .None => .None,
@@ -723,6 +840,7 @@ priv fn revert_active_buffer(mut s: EditorState) needs { std.sys.Fs } {
         return
     }
     s.buffers[s.active].replace_all_from_disk(move content)
+    refresh_buffer_git_marks(mut s, s.active)
     if s.is_split && s.other_pane.buffer_id == s.buffers[s.active].id {
         s.other_pane = snapshot_buffer_pane(s.buffers[s.active])
     }
@@ -1191,7 +1309,7 @@ pub fn EditorState.reload_config_interactive(mut s: EditorState) needs { std.sys
 }
 
 /// Opens `~/.emax.json` in a buffer.
-pub fn EditorState.open_config_file(mut s: EditorState) needs { std.sys.Fs } {
+pub fn EditorState.open_config_file(mut s: EditorState) needs { std.sys.Fs, Git } {
     let p_opt: Option<str> = match s.config_path {
         .Some(p) => .Some(p.clone()),
         .None => .None,
@@ -1203,7 +1321,7 @@ pub fn EditorState.open_config_file(mut s: EditorState) needs { std.sys.Fs } {
 }
 
 /// Executes a command from the `M-x` palette or a custom keybinding.
-pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Action needs { std.sys.Fs } {
+pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Action needs { std.sys.Fs, Git } {
     close_overlay(mut s)
     let (ew, eh) = s.editor_dims()
     let wm = s.width_method
@@ -1294,6 +1412,8 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .FundamentalMode => { s.set_active_major_mode(.Fundamental); .Redraw },
         .ReloadConfig => { s.reload_config_interactive(); .Redraw },
         .OpenConfig => { s.open_config_file(); .Redraw },
+        .GitDiff => { s.show_git_diff(); .Redraw },
+        .GitStatus => { s.show_git_status(); .Redraw },
         .ExecuteExtendedCommand => { s.open_command_palette(); .Redraw },
         .KeyboardQuit => { cancel_all(mut s); .Redraw },
         .ForwardChar => { s.buffers[s.active].move_forward_char(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
@@ -1369,7 +1489,7 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
     }
 }
 
-priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action needs { std.sys.Fs } {
+priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action needs { std.sys.Fs, Git } {
     match s.overlay {
         .CommandPalette => {
             if match_pos >= s.palette_matches.len() { close_overlay(mut s); return .Redraw }
@@ -1479,7 +1599,7 @@ priv fn handle_confirm_key(mut s: EditorState, code: u32, key: u32, mods: u8, ki
     .Redraw
 }
 
-priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git } {
     if is_ctrl(code, key, mods, 'c') {
         s.set_status("Use C-x C-c to exit", false)
         return .Redraw
@@ -1607,7 +1727,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
     }
 }
 
-priv fn handle_ctrl_x_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+priv fn handle_ctrl_x_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git } {
     s.prefix = .None
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         s.set_status("Quit", false)
@@ -1837,7 +1957,7 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     .Redraw
 }
 
-priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git } {
     s.prefix = .None
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         s.set_status("Quit", false)
@@ -1853,7 +1973,7 @@ priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u3
     }
 }
 
-priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git } {
     match lookup_single_binding(s.custom_bindings, code, key, mods) {
         .Bound { cmd } => return s.execute_command(cmd),
         .Unbound => { s.set_status("Key unbound", false); return .Redraw },
@@ -1871,7 +1991,7 @@ priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8
 }
 
 /// Dispatches a single key press event (ignoring releases).
-pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs } {
+pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, Git } {
     if kind == terminal.KEY_RELEASE { return .None }
     if !(s.overlay is .None) {
         return handle_overlay_key(mut s, code, key, mods)
@@ -1916,7 +2036,7 @@ pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mod
 }
 
 /// Handles a routed widget message from `view.blood`.
-pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.sys.Fs } {
+pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.sys.Fs, Git } {
     match msg {
         .SwitchTab { idx } => {
             if s.overlay is .None {
@@ -1964,7 +2084,7 @@ priv fn handle_paste(mut s: EditorState, raw: str) -> tui.Action {
 }
 
 priv fn position_active_caret_at_click(mut s: EditorState, rel_row: u64, c64: u64) -> bool {
-    let gw = s.gutter_width_for(s.active)
+    let gw = s.gutter_width()
     if c64 < gw { return false }
     let target_line = s.buffers[s.active].scroll_y + rel_row
     let target_col = s.buffers[s.active].scroll_x + (c64 - gw)
@@ -1978,7 +2098,7 @@ priv fn position_active_caret_at_click(mut s: EditorState, rel_row: u64, c64: u6
 }
 
 /// Handles an unrouted `terminal.Event` from `tui.run`.
-pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs } {
+pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, Git } {
     match ev {
         .Key { code, mods, kind, key, .. } => s.handle_key_event(code, key, mods, kind),
         .Paste { span } => {

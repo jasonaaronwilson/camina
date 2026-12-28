@@ -28,6 +28,8 @@ pub struct Buffer {
     priv saved_undo_len: Option<u64>,
     priv recenter_phase: u8,
     priv last_delta: Option<ui.doc.EditDelta>,
+    priv git_marks: Vec<GitLineMark>,
+    priv has_git_diff: bool,
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -213,6 +215,8 @@ pub fn Buffer.new(id: u64, move name: str, path: Option<str>, move raw_text: str
         saved_undo_len: .Some(0u64),
         recenter_phase: 0u8,
         last_delta: .None,
+        git_marks: Vec.new<GitLineMark>(),
+        has_git_diff: false,
     }
     b.sync()
     move b
@@ -291,8 +295,81 @@ pub fn Buffer.replace_all_from_disk(mut b: Buffer, move raw_text: str) {
     b.saved_undo_len = .Some(0u64)
     b.recenter_phase = 0u8
     b.last_delta = .None
+    b.git_marks.clear()
+    b.has_git_diff = false
     b.cache_valid = false
     b.sync()
+}
+
+/// Replaces cached per-line git diff marks (clearing storage when all marks are `None`).
+pub fn Buffer.set_git_marks(mut b: Buffer, move marks: Vec<GitLineMark>) {
+    let has_any = for i in 0..marks.len() {
+        if !(marks[i] is .None) {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_any {
+        b.git_marks = move marks
+        b.has_git_diff = true
+    } else {
+        b.git_marks.clear()
+        b.has_git_diff = false
+    }
+}
+
+/// Clears cached per-line git diff marks.
+pub fn Buffer.clear_git_marks(mut b: Buffer) {
+    b.git_marks.clear()
+    b.has_git_diff = false
+}
+
+/// Whether this buffer currently has any non-empty cached git diff gutter markers.
+pub fn Buffer.has_git_marks(b: Buffer) -> bool {
+    b.has_git_diff
+}
+
+/// Returns the cached git diff marker for 0-based `line`.
+pub fn Buffer.git_line_mark(b: Buffer, line: u64) -> GitLineMark {
+    if line < b.git_marks.len() { b.git_marks[line] } else { .None }
+}
+
+priv fn shift_git_marks(mut b: Buffer, old_lines: u64, new_lines: u64, edit_line: u64, at_line_start: bool) {
+    let old_len = b.git_marks.len()
+    if old_len == 0u64 || old_lines == new_lines { return }
+    let next = Vec.with_capacity<GitLineMark>(new_lines)
+    if new_lines > old_lines {
+        let added = new_lines - old_lines
+        let ins_at = if at_line_start { edit_line } else { edit_line + 1u64 }
+        let head = std.num.min<u64>(ins_at, old_len)
+        for i in 0..head {
+            if next.len() >= new_lines { break }
+            next.push(b.git_marks[i])
+        }
+        for _ in 0..added {
+            if next.len() >= new_lines { break }
+            next.push(.None)
+        }
+        for i in head..old_len {
+            if next.len() >= new_lines { break }
+            next.push(b.git_marks[i])
+        }
+    } else {
+        let removed = old_lines - new_lines
+        let del_at = if at_line_start { edit_line } else { edit_line + 1u64 }
+        let head = std.num.min<u64>(del_at, old_len)
+        let tail_start = std.num.min<u64>(del_at + removed, old_len)
+        for i in 0..head {
+            if next.len() >= new_lines { break }
+            next.push(b.git_marks[i])
+        }
+        for i in tail_start..old_len {
+            if next.len() >= new_lines { break }
+            next.push(b.git_marks[i])
+        }
+    }
+    b.set_git_marks(move next)
 }
 
 /// Current revision of the underlying `ui.doc.Document`.
@@ -665,6 +742,7 @@ pub fn Buffer.scroll_lines(mut b: Buffer, delta: i64, view_h: u64) {
 }
 
 priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bool {
+    b.sync()
     let prev_undo = b.doc.undo_len()
     if b.saved_undo_len is .Some(su) {
         if prev_undo < su || prev_undo >= BUFFER_MAX_UNDO_EDITS {
@@ -676,12 +754,16 @@ priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bo
     let .Some(delta) = b.doc.apply(rev, ui.doc.Edit.Replace { selection: sel, text: move text }) else {
         return false
     }
+    let old_lines = b.line_starts.len()
+    let edit_line = b.line_of_offset(delta.at)
+    let at_line_start = edit_line < old_lines && delta.at == b.line_starts[edit_line]
     b.last_delta = .Some(delta)
     if b.saved_undo_len is .Some(_) && b.doc.undo_len() != prev_undo + 1u64 {
         b.saved_undo_len = .None
     }
     b.cache_valid = false
     b.sync()
+    shift_git_marks(mut b, old_lines, b.line_starts.len(), edit_line, at_line_start)
     b.caret = ui.doc.boundary(b.cache, delta.at + delta.inserted_len, ui.doc.Edge.After)
     b.mark = .None
     b.goal_col = .None
@@ -802,12 +884,17 @@ pub fn Buffer.copy_region(mut b: Buffer) -> Option<str> {
 }
 
 priv fn step_history(mut b: Buffer, redo: bool) -> bool {
+    b.sync()
     let rev = b.doc.rev()
     let edit: ui.doc.Edit = if redo { .Redo } else { .Undo }
     let .Some(delta) = b.doc.apply(rev, edit) else { return false }
+    let old_lines = b.line_starts.len()
+    let edit_line = b.line_of_offset(delta.at)
+    let at_line_start = edit_line < old_lines && delta.at == b.line_starts[edit_line]
     b.last_delta = .Some(delta)
     b.cache_valid = false
     b.sync()
+    shift_git_marks(mut b, old_lines, b.line_starts.len(), edit_line, at_line_start)
     b.caret = ui.doc.boundary(b.cache, delta.at + delta.inserted_len, ui.doc.Edge.After)
     b.mark = .None
     b.goal_col = .None

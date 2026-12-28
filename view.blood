@@ -72,9 +72,36 @@ priv fn draw_tab_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
     }
 }
 
+priv fn gutter_git_color(mark: GitLineMark, th: tui.Theme, ov: ThemeOverrides) -> ui.tokens.PackedColor {
+    match mark {
+        .Added => match ov.addition {
+            .Some(sp) => resolve_color_spec(sp, th.depth, th.ok.foreground),
+            .None => th.ok.foreground,
+        },
+        .Modified => th.warn.foreground,
+        .Deleted => match ov.deletion {
+            .Some(sp) => resolve_color_spec(sp, th.depth, th.danger.foreground),
+            .None => th.danger.foreground,
+        },
+        .None => th.faint.foreground,
+    }
+}
+
+priv fn gutter_git_glyph(mark: GitLineMark) -> str {
+    match mark {
+        .Added => "+",
+        .Modified => "~",
+        .Deleted => "-",
+        .None => " ",
+    }
+}
+
 priv fn draw_gutter(
     mut v: tui.View<Msg>,
     th: tui.Theme,
+    ov: ThemeOverrides,
+    buf: Buffer,
+    show_line_numbers: bool,
     gutter_w: u64,
     editor_h: u64,
     top_line: u64,
@@ -83,20 +110,43 @@ priv fn draw_gutter(
     is_active: bool,
 ) {
     if gutter_w == 0u64 { return }
-    let pad = tui.Insets { right: 1u8 }
-    v.col(width: .fixed(gutter_w.to_u16()), height: .Fill, background: th.sunken, padding: pad, clip: true) { mut v =>
-        for r in 0..editor_h {
-            let ln = top_line + r
-            if ln < total_lines {
-                let is_cur = ln == caret_line
-                let fg = if is_cur {
-                    if is_active { th.accent.foreground } else { th.quiet.foreground }
+    let has_git = buf.has_git_marks()
+    if has_git {
+        let git_col_w: u16 = if show_line_numbers { 1u16 } else { 2u16 }
+        let git_pad = if show_line_numbers { tui.Insets {} } else { tui.Insets { right: 1u8 } }
+        v.col(width: .fixed(git_col_w), height: .Fill, background: th.sunken, padding: git_pad, clip: true) { mut v =>
+            for r in 0..editor_h {
+                let ln = top_line + r
+                if ln < total_lines {
+                    let m = buf.git_line_mark(ln)
+                    if !(m is .None) {
+                        v.text(gutter_git_glyph(m), width: .fixed(1u16), height: .fixed(1u16), foreground: gutter_git_color(m, th, ov), bold: is_active)
+                    } else {
+                        v.spacer(.fixed(1u16), .fixed(1u16))
+                    }
                 } else {
-                    th.faint.foreground
+                    v.spacer(.fixed(1u16), .fixed(1u16))
                 }
-                v.text("${ln + 1u64}", width: .Fill, align: .End, foreground: fg, bold: is_cur && is_active)
-            } else {
-                v.text("~", width: .Fill, align: .End, foreground: th.faint.foreground)
+            }
+        }
+    }
+    if show_line_numbers {
+        let num_w = if has_git { gutter_w.saturating_sub(1u64) } else { gutter_w }
+        let pad = tui.Insets { right: 1u8 }
+        v.col(width: .fixed(num_w.to_u16()), height: .Fill, background: th.sunken, padding: pad, clip: true) { mut v =>
+            for r in 0..editor_h {
+                let ln = top_line + r
+                if ln < total_lines {
+                    let is_cur = ln == caret_line
+                    let fg = if is_cur {
+                        if is_active { th.accent.foreground } else { th.quiet.foreground }
+                    } else {
+                        th.faint.foreground
+                    }
+                    v.text("${ln + 1u64}", width: .Fill, align: .End, foreground: fg, bold: is_cur && is_active)
+                } else {
+                    v.text("~", width: .Fill, align: .End, foreground: th.faint.foreground)
+                }
             }
         }
     }
@@ -159,8 +209,10 @@ priv fn draw_active_editor_pane(
     let cur_row = caret_line.saturating_sub(top_line)
     let row_h: tui.Sizing = if fixed_height { .fixed(editor_h.to_u16()) } else { .Fill }
 
+    let gutter_ov = s.theme_overrides.clone()
+    let show_ln = s.show_line_numbers
     v.row(width: .Fill, height: row_h, background: th.base) { mut v =>
-        draw_gutter(mut v, th, gutter_w, editor_h, top_line, total_lines, caret_line, true)
+        draw_gutter(mut v, th, gutter_ov, s.buffers[idx], show_ln, gutter_w, editor_h, top_line, total_lines, caret_line, true)
 
         v.keyed(pane_key) { mut v =>
             let text = s.buffers[idx].text_view()
@@ -295,8 +347,9 @@ priv fn draw_inactive_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: 
     }
 
     let plain_st = tui.Style.plain()
+    let show_ln = s.show_line_numbers
     v.row(width: .Fill, height: .fixed(pane_h.to_u16()), background: th.base) { mut v =>
-        draw_gutter(mut v, th, gutter_w, pane_h, top_line, total_lines, caret_line, false)
+        draw_gutter(mut v, th, ov, s.buffers[idx], show_ln, gutter_w, pane_h, top_line, total_lines, caret_line, false)
         v.col(width: .Fill, height: .Fill, background: th.base, clip: true) { mut v =>
             for r in 0..pane_h {
                 let ln = top_line + r

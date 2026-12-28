@@ -1,0 +1,290 @@
+/// Git integration: `Git` effect service with live `std.sys.Process` layer, `-U0` unified diff
+/// hunk parser for gutter indicators, and `git diff` / `git status` repo queries.
+namespace emax
+
+/// Per-line change status displayed in the editor gutter from cached `git diff`.
+@derive(Copy, std.Eq, std.Show)
+pub enum GitLineMark {
+    None,
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// Result of running a `git` subprocess.
+pub struct GitRunResult {
+    pub ok: bool,
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Classified result of `git diff` or `git status`.
+pub enum GitCmdOutput {
+    Ok { text: str },
+    NotARepo,
+    Failed { message: str },
+}
+
+/// Capability service for running `git` commands (swapped out in headless tests).
+pub service Git {
+    fn run(cwd: str, args: Vec<str>) -> GitRunResult from {};
+}
+
+/// Production `Git` layer backed by `std.sys.Process.run_status`.
+pub layer GitLive: Git needs { std.sys.Process } {
+    fn run(cwd: str, args: Vec<str>) -> GitRunResult {
+        let cmd = std.sys.command("git")
+        cmd.args = args.clone()
+        cmd.cwd = cwd.clone()
+        cmd.timeout_ns = 5_000_000_000u64
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            let std.sys.Output { status, stdout, stderr, timed_out, .. } = move out
+            let exit_code = match status {
+                .Code { code } => code.to_u64().to_i64(),
+                .Signal { number } => 0i64 - number.to_u64().to_i64(),
+                .Unknown => -1i64,
+            }
+            GitRunResult {
+                ok: !timed_out && exit_code == 0i64,
+                exit_code,
+                stdout,
+                stderr,
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => GitRunResult {
+                ok: false,
+                exit_code: -1i64,
+                stdout: "",
+                stderr: io_error_label(kind),
+            },
+        }
+    }
+}
+
+/// Splits `path` into `(cwd, filename)` suitable for passing to `git` in the file's directory.
+priv fn git_dir_and_file(path: str) -> (str, str) {
+    let norm = std.path.normalize(path.trim())
+    let dir = try {
+        std.path.parent(norm)?
+    } catch {
+        std.NotFound {} => ".",
+    }
+    let cwd = if dir.len() == 0u64 { "." } else { dir }
+    let base = basename_of(norm)
+    if base.len() == 0u64 || base == "." || base == ".." {
+        (".", "")
+    } else {
+        (cwd, base)
+    }
+}
+
+/// ASCII case-insensitive substring test safe on arbitrary UTF-8 strings.
+priv fn contains_ascii_ci(hay: str, needle_lower: str) -> bool {
+    let hb: [u8] = hay
+    let nb: [u8] = needle_lower
+    let nlen = nb.len()
+    if nlen == 0u64 { return true }
+    if nlen > hb.len() { return false }
+    let limit = hb.len() - nlen
+    for i in 0..=limit {
+        let matched = for j in 0..nlen {
+            if ascii_lower_byte(hb[i + j]) != nb[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched { return true }
+    }
+    false
+}
+
+priv fn is_unborn_head_err(stderr: str) -> bool {
+    contains_ascii_ci(stderr, "ambiguous argument 'head'")
+        || contains_ascii_ci(stderr, "unknown revision")
+        || contains_ascii_ci(stderr, "bad revision")
+}
+
+priv fn is_not_a_repo_err(stderr: str) -> bool {
+    contains_ascii_ci(stderr, "not a git repository")
+}
+
+priv fn first_nonempty_line(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let pos = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(bs, pos, n, '\n')
+        let end = if nl > pos && bs[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        if s.is_char_boundary(pos) && s.is_char_boundary(end) {
+            let line = s[pos..end].trim()
+            if line.len() > 0u64 {
+                return line.clone()
+            }
+        }
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    "unknown error"
+}
+
+priv fn parse_u64_at(bs: [u8], mut pos: u64) -> Option<u64> {
+    let n = bs.len()
+    let start = pos
+    let acc = 0u64
+    while pos < n {
+        let b = bs[pos]
+        if b < '0' || b > '9' { break }
+        let d = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        acc = acc * 10u64 + d
+        pos += 1u64
+    }
+    if pos == start { .None } else { .Some(acc) }
+}
+
+/// Parses a unified diff hunk header (`@@ -o[,oc] +n[,nc] @@...`).
+priv fn parse_hunk_header(line: str) -> Option<(u64, u64, u64, u64)> {
+    if !line.starts_with("@@ -") { return .None }
+    let bs: [u8] = line
+    let n = bs.len()
+    let pos = 4u64
+    let .Some(old_start) = parse_u64_at(bs, mut pos) else { return .None }
+    let old_count = 1u64
+    if pos < n && bs[pos] == ',' {
+        pos += 1u64
+        let .Some(oc) = parse_u64_at(bs, mut pos) else { return .None }
+        old_count = oc
+    }
+    if pos + 1u64 >= n || bs[pos] != ' ' || bs[pos + 1u64] != '+' {
+        return .None
+    }
+    pos += 2u64
+    let .Some(new_start) = parse_u64_at(bs, mut pos) else { return .None }
+    let new_count = 1u64
+    if pos < n && bs[pos] == ',' {
+        pos += 1u64
+        let .Some(nc) = parse_u64_at(bs, mut pos) else { return .None }
+        new_count = nc
+    }
+    if pos + 2u64 >= n || bs[pos] != ' ' || bs[pos + 1u64] != '@' || bs[pos + 2u64] != '@' {
+        return .None
+    }
+    .Some((old_start, old_count, new_start, new_count))
+}
+
+/// Parses `git diff -U0` output into per-line gutter marks (empty `Vec` when no marks exist).
+pub fn parse_git_diff_marks(diff_text: str, total_lines: u64) -> Vec<GitLineMark> {
+    if total_lines == 0u64 || diff_text.len() == 0u64 {
+        return Vec.new<GitLineMark>()
+    }
+    let marks = Vec.new<GitLineMark>()
+    let any_mark = false
+    let bs: [u8] = diff_text
+    let n = bs.len()
+    let pos = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(bs, pos, n, '\n')
+        let end = if nl > pos && bs[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        if end > pos && diff_text.is_char_boundary(pos) && diff_text.is_char_boundary(end) {
+            let line = diff_text[pos..end]
+            if parse_hunk_header(line) is .Some((_old_start, old_count, new_start, new_count)) {
+                if marks.len() == 0u64 {
+                    marks = Vec.filled<GitLineMark>(total_lines, .None)
+                }
+                if old_count == 0u64 && new_count > 0u64 {
+                    let start0 = new_start.saturating_sub(1u64)
+                    for k in 0..new_count {
+                        let ln = start0 + k
+                        if ln < total_lines {
+                            marks[ln] = .Added
+                            any_mark = true
+                        }
+                    }
+                } else if old_count > 0u64 && new_count == 0u64 {
+                    let ln = if new_start == 0u64 {
+                        0u64
+                    } else {
+                        std.num.min<u64>(new_start - 1u64, total_lines - 1u64)
+                    }
+                    if marks[ln] is .None {
+                        marks[ln] = .Deleted
+                        any_mark = true
+                    }
+                } else if old_count > 0u64 && new_count > 0u64 {
+                    let start0 = new_start.saturating_sub(1u64)
+                    let mod_cnt = std.num.min<u64>(old_count, new_count)
+                    for k in 0..mod_cnt {
+                        let ln = start0 + k
+                        if ln < total_lines {
+                            marks[ln] = .Modified
+                            any_mark = true
+                        }
+                    }
+                    if new_count > old_count {
+                        for k in old_count..new_count {
+                            let ln = start0 + k
+                            if ln < total_lines {
+                                marks[ln] = .Added
+                                any_mark = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    if !any_mark {
+        return Vec.new<GitLineMark>()
+    }
+    marks
+}
+
+/// Computes per-line `git diff -U0` gutter marks for `file_path` (empty when clean or non-repo).
+pub fn git_diff_marks_for_file(file_path: str, total_lines: u64) -> Vec<GitLineMark> needs { Git } {
+    let (cwd, fname) = git_dir_and_file(file_path)
+    if fname.len() == 0u64 {
+        return Vec.new<GitLineMark>()
+    }
+    let res = Git.run(cwd, ["-c", "color.ui=never", "diff", "--no-color", "--no-ext-diff", "-U0", "HEAD", "--", fname.clone()])
+    if !res.ok && res.exit_code == 128i64 && is_unborn_head_err(res.stderr) {
+        res = Git.run(cwd, ["-c", "color.ui=never", "diff", "--no-color", "--no-ext-diff", "-U0", "--", fname])
+    }
+    if !res.ok {
+        return Vec.new<GitLineMark>()
+    }
+    parse_git_diff_marks(res.stdout, total_lines)
+}
+
+/// Runs `git diff` in `cwd`, falling back when `HEAD` is unborn.
+pub fn git_repo_diff(cwd: str) -> GitCmdOutput needs { Git } {
+    let res = Git.run(cwd, ["-c", "color.ui=never", "diff", "--no-color", "--no-ext-diff", "HEAD"])
+    if !res.ok && res.exit_code == 128i64 && is_unborn_head_err(res.stderr) {
+        res = Git.run(cwd, ["-c", "color.ui=never", "diff", "--no-color", "--no-ext-diff"])
+    }
+    if res.ok {
+        .Ok { text: res.stdout }
+    } else if is_not_a_repo_err(res.stderr) {
+        .NotARepo
+    } else {
+        .Failed { message: first_nonempty_line(res.stderr) }
+    }
+}
+
+/// Runs `git status` in `cwd`.
+pub fn git_repo_status(cwd: str) -> GitCmdOutput needs { Git } {
+    let res = Git.run(cwd, ["-c", "color.ui=never", "status"])
+    if res.ok {
+        .Ok { text: res.stdout }
+    } else if is_not_a_repo_err(res.stderr) {
+        .NotARepo
+    } else {
+        .Failed { message: first_nonempty_line(res.stderr) }
+    }
+}

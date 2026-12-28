@@ -18,6 +18,8 @@ fuzzy pop-up palettes.
   JSON, SQL, YAML/TOML, Swift, Kotlin, and Diff
 - Incremental search (`C-s` / `C-r`), go-to-line (`M-g g`), CRLF
   preservation, bracketed paste, and mouse support
+- Basic Git integration: cached `git diff` gutter markers (`+`, `~`,
+  `-`), `M-x git-diff`, and `M-x git-status`
 
 ## Build & Run
 
@@ -117,6 +119,8 @@ Emax loads `~/.emax.json` automatically on startup if it exists. All fields are 
   Markdown/Text buffers
 - `config.blood` — `~/.emax.json` config loading, theme presets, color
   overrides, and keybindings
+- `git.blood` — `Git` service, unified diff gutter parser, and
+  `git diff` / `git status` commands
 - `view.blood` — TUI rendering (tab bar, gutter, syntax highlighting,
   modeline, palettes, minibuffer)
 - `commands.blood` — Command palette registry (`M-x`)

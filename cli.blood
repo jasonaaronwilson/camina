@@ -285,7 +285,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction {
 
 /// Applies parsed CLI options onto `s`: loads config (unless `-q`), applies CLI overrides, opens
 /// files via `EditorState.load_args`, and positions buffers requested with `+LINE[:COL]`.
-pub fn apply_cli_options(mut s: EditorState, opts: CliOptions, default_cfg_path: Option<str>) -> Option<str> needs { std.sys.Fs } {
+pub fn apply_cli_options(mut s: EditorState, opts: CliOptions, default_cfg_path: Option<str>) -> Option<str> needs { std.sys.Fs, Git } {
     let cfg_warn: Option<str> = .None
     if opts.no_init_file {
         s.set_config_path(default_cfg_path)

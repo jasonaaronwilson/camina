@@ -1,11 +1,22 @@
 /// Unit and headless `tui.TestApp` integration tests for Emax.
 namespace emax
 
-priv fn press_key(mut s: EditorState, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+priv layer GitDisabled: Git {
+    fn run(_cwd: str, _args: Vec<str>) -> GitRunResult {
+        GitRunResult {
+            ok: false,
+            exit_code: 128i64,
+            stdout: "",
+            stderr: "fatal: not a git repository",
+        }
+    }
+}
+
+priv fn press_key(mut s: EditorState, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git } {
     s.handle_key_event(code, 0u32, mods, terminal.KEY_PRESS)
 }
 
-priv fn type_ascii(mut s: EditorState, text: str) needs { std.sys.Fs } {
+priv fn type_ascii(mut s: EditorState, text: str) needs { std.sys.Fs, Git } {
     let bs: [u8] = text
     for i in 0..bs.len() {
         let _ = press_key(mut s, bs[i].to_u32(), 0u8)
@@ -31,7 +42,7 @@ priv fn draw_and_audit(mut app: tui.TestApp<Msg>, mut s: EditorState, label: str
 }
 
 test "cursor motion covers C-f C-b C-n C-p sticky goal_col C-a C-e M-f M-b C-v M-v M-< M-> C-l" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         let s = EditorState.new()
         let content = "hello world\nhi\nabcdefghijkl\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n"
         s.buffers[0u64] = Buffer.new(1u64, "*t*", .None, move content)
@@ -105,7 +116,7 @@ test "cursor motion covers C-f C-b C-n C-p sticky goal_col C-a C-e M-f M-b C-v M
 }
 
 test "utf-8 grapheme stepping moves cleanly over multibyte characters" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         let s = EditorState.new()
         let txt = "aé中z"
         s.buffers[0u64] = Buffer.new(1u64, "*u*", .None, move txt)
@@ -123,7 +134,7 @@ test "utf-8 grapheme stepping moves cleanly over multibyte characters" {
 }
 
 test "editing kill ring mark region undo redo dirty tracking and bracketed paste" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         let s = EditorState.new()
         type_ascii(mut s, "abc")
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
@@ -195,7 +206,7 @@ test "editing kill ring mark region undo redo dirty tracking and bracketed paste
 }
 
 test "ESC acts as Meta prefix and C-g cancels prefixes and overlays" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         let s = EditorState.new()
         type_ascii(mut s, "one two")
         let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
@@ -230,7 +241,7 @@ test "ESC acts as Meta prefix and C-g cancels prefixes and overlays" {
 }
 
 test "file load save save-as save-some CRLF preservation and error handling with MemFs" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         std.sys.Fs.make_dir_all("proj/sub")?
         std.sys.write_text("proj/hello.blood", "fn hi() {}\n")?
         std.sys.write_text("proj/sub/notes.txt", "line1\r\nline2\r\n")?
@@ -295,7 +306,7 @@ test "file load save save-as save-some CRLF preservation and error handling with
 }
 
 test "C-x C-f fuzzy find-file descends directories opens files and creates new files" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         std.sys.Fs.make_dir_all("ws/alpha")?
         std.sys.write_text("ws/alpha/code.blood", "pub fn ok() {}\n")?
         std.sys.write_text("ws/readme.md", "# hi\n")?
@@ -329,7 +340,7 @@ test "C-x C-f fuzzy find-file descends directories opens files and creates new f
 }
 
 test "real TempDir file round-trip save and reload" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, GitLive } {
         let td = std.r#test.TempDir.with_prefix("emax-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let fp = td.join("demo.blood")?
@@ -346,7 +357,7 @@ test "real TempDir file round-trip save and reload" {
 }
 
 test "buffers disambiguate duplicate names switch with C-x b cycle and confirm dirty kill" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         std.sys.Fs.make_dir_all("a")?
         std.sys.Fs.make_dir_all("b")?
         std.sys.write_text("a/file.txt", "AAA")?
@@ -408,7 +419,7 @@ test "buffers disambiguate duplicate names switch with C-x b cycle and confirm d
 }
 
 test "M-x command palette fuzzy filters and executes commands and C-s C-r isearch works" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         let s = EditorState.new()
         assert s.show_line_numbers
         assert s.theme_mode is .Dark
@@ -444,7 +455,7 @@ test "M-x command palette fuzzy filters and executes commands and C-s C-r isearc
 }
 
 test "natural exit protects dirty buffers and bare C-c does not force quit" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         let s = EditorState.new()
 
         // Bare C-c returns Redraw, never None
@@ -473,7 +484,7 @@ test "natural exit protects dirty buffers and bare C-c does not force quit" {
 }
 
 test "TestApp renders and passes audit_frame and audit_focus across modes and sizes" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         std.sys.write_text("main.blood", "namespace app\npub fn main() -> u8 {\n    0u8\n}\n")?
         let s = EditorState.new()
         s.open_path("main.blood")
@@ -545,7 +556,7 @@ test "TestApp renders and passes audit_frame and audit_focus across modes and si
 }
 
 test "C-x 2 C-x 1 C-x o C-x 0 split window max-2 views edit remapping buffer kill and mouse" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         std.sys.write_text("a.txt", "line1\nline2\nline3\n")?
         std.sys.write_text("b.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\n")?
 
@@ -714,7 +725,7 @@ test "C-x 2 C-x 1 C-x o C-x 0 split window max-2 views edit remapping buffer kil
 }
 
 test "TestApp renders split panes moves cursor on C-x o keeps Tab focus and passes audits" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         std.sys.write_text("top.blood", "namespace top\npub fn one() -> u8 {\n    1u8\n}\n")?
         std.sys.write_text("bot.rs", "fn two() -> u8 {\n    2u8\n}\n")?
 
@@ -785,7 +796,7 @@ test "TestApp renders split panes moves cursor on C-x o keeps Tab focus and pass
 }
 
 test "C-x b tab completion C-x C-b and C-l recenter near EOF and short files" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         std.sys.write_text("alpha.txt", "alpha body\n")?
         std.sys.write_text("beta.md", "beta body\n")?
         std.sys.write_text("gamma.blood", "namespace g\n")?
@@ -853,7 +864,7 @@ test "C-x b tab completion C-x C-b and C-l recenter near EOF and short files" {
 }
 
 test "major modes detect markdown text source and fundamental and support M-x switching" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         assert detect_major_mode("doc.md") is .Markdown
         assert detect_major_mode("notes.markdown") is .Markdown
         assert detect_major_mode("todo.txt") is .Text
@@ -947,7 +958,7 @@ priv fn goto_substring(mut b: Buffer, needle: str) {
 }
 
 test "M-q fill-paragraph reflows text and markdown buffers and refuses source buffers" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         // Source and Fundamental buffers refuse M-q without changing text or dirty flag
         let s = EditorState.new()
         let fund_txt = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen"
@@ -1056,7 +1067,7 @@ test "M-q fill-paragraph reflows text and markdown buffers and refuses source bu
 }
 
 test "config ~/.emax.json loads theme presets custom colors options reloads and reports errors" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         // Color parsing
         assert parse_color_spec("#1e1e2e") is .Some(.Rgb { r: 0x1eu8, g: 0x1eu8, b: 0x2eu8 })
         assert parse_color_spec("#f0a") is .Some(.Rgb { r: 0xffu8, g: 0x00u8, b: 0xaau8 })
@@ -1152,7 +1163,7 @@ test "config ~/.emax.json loads theme presets custom colors options reloads and 
         assert s.buffers[s.active].name == ".emax.json"
     }
     // Real TempDir file load check
-    provide { std.sys.Host } {
+    provide { std.sys.Host, GitLive } {
         let td = std.r#test.TempDir.with_prefix("emax-cfg-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let cp = td.join(".emax.json")?
@@ -1166,7 +1177,7 @@ test "config ~/.emax.json loads theme presets custom colors options reloads and 
 }
 
 test "config keybindings rebind chords prefixes custom prefixes unbind and update palette" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         // Key sequence parsing
         assert parse_key_seq("M-p") == .Some(KeySeq { first: KeyStroke { code: 'p', mods: terminal.MOD_ALT }, second: .None })
         assert parse_key_seq("C-SPC") == .Some(KeySeq { first: KeyStroke { code: 32u32, mods: terminal.MOD_CTRL }, second: .None })
@@ -1362,7 +1373,7 @@ test "GNU long CLI options parse --help --version --theme --config -q --fill-col
     assert parse_cli_args(["--fill-column=abc"]) is .Error { .. }
 
     // apply_cli_options with MemFs
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, GitDisabled } {
         std.sys.Fs.make_dir_all("home")?
         std.sys.write_text("home/.emax.json", "{\"theme\":\"light\",\"line_numbers\":true,\"fill_column\":60}")?
         std.sys.write_text("alt.json", "{\"theme\":\"gruvbox-dark\",\"fill_column\":92}")?
@@ -1431,5 +1442,224 @@ test "GNU long CLI options parse --help --version --theme --config -q --fill-col
         }
         let warn4 = apply_cli_options(mut s4, o4, .Some("home/.emax.json"))
         assert warn4 is .Some(_)
+    }
+}
+
+priv fn run_git_checked(cwd: str, args: Vec<str>) needs { std.sys.Process, std.test.Asserts } {
+    let cmd = std.sys.command("git")
+    cmd.cwd = cwd.clone()
+    cmd.args = args.clone()
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.test.fail_msg("failed to spawn git")
+            return
+        },
+    }
+    if !(out.status == .Code { code: 0u8 }) {
+        std.test.fail_msg("git failed: ${out.stderr}")
+    }
+}
+
+test "git diff parser gutter rendering line shifting and non-repo errors" {
+    // Additions, deletions (top/middle/EOF), replacements (equal/expanded/shrunk), multi-hunk, empty/binary
+    assert parse_git_diff_marks("", 5u64).len() == 0u64
+    assert parse_git_diff_marks("Binary files a/img.png and b/img.png differ\n", 5u64).len() == 0u64
+
+    let d_add = "@@ -2,0 +3,2 @@\n+new1\n+new2\n"
+    let m_add = parse_git_diff_marks(d_add, 6u64)
+    assert m_add.len() == 6u64
+    assert m_add[1u64] == .None
+    assert m_add[2u64] == .Added
+    assert m_add[3u64] == .Added
+    assert m_add[4u64] == .None
+
+    let d_del_top = "@@ -1 +0,0 @@\n-gone\n"
+    let m_del_top = parse_git_diff_marks(d_del_top, 4u64)
+    assert m_del_top[0u64] == .Deleted
+
+    let d_del_mid = "@@ -3,2 +2,0 @@\n-a\n-b\n"
+    let m_del_mid = parse_git_diff_marks(d_del_mid, 4u64)
+    assert m_del_mid[1u64] == .Deleted
+
+    let d_del_eof = "@@ -5 +10,0 @@\n-end\n"
+    let m_del_eof = parse_git_diff_marks(d_del_eof, 4u64)
+    assert m_del_eof[3u64] == .Deleted
+
+    let d_rep_eq = "@@ -2,2 +2,2 @@\n-a\n-b\n+c\n+d\n"
+    let m_rep_eq = parse_git_diff_marks(d_rep_eq, 5u64)
+    assert m_rep_eq[1u64] == .Modified
+    assert m_rep_eq[2u64] == .Modified
+    assert m_rep_eq[3u64] == .None
+
+    let d_rep_exp = "@@ -2 +2,3 @@\n-a\n+c\n+d\n+e\n"
+    let m_rep_exp = parse_git_diff_marks(d_rep_exp, 6u64)
+    assert m_rep_exp[1u64] == .Modified
+    assert m_rep_exp[2u64] == .Added
+    assert m_rep_exp[3u64] == .Added
+
+    let d_rep_shr = "@@ -2,3 +2 @@\n-a\n-b\n-c\n+x\n"
+    let m_rep_shr = parse_git_diff_marks(d_rep_shr, 5u64)
+    assert m_rep_shr[1u64] == .Modified
+    assert m_rep_shr[2u64] == .None
+
+    let d_multi = "@@ -1 +1 @@\n-a\n+b\n@@ -4,0 +4 @@\n+ins\n@@ -6 +5,0 @@\n-rm\n"
+    let m_multi = parse_git_diff_marks(d_multi, 6u64)
+    assert m_multi[0u64] == .Modified
+    assert m_multi[3u64] == .Added
+    assert m_multi[4u64] == .Deleted
+
+    // Line shifting on insert/delete newline + undo
+    provide { std.sys.MemFs, GitDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        s.buffers[0u64] = Buffer.new(1u64, "demo.txt", .None, "l1\nl2\nl3\nl4\n")
+        let marks = Vec.filled<GitLineMark>(5u64, .None)
+        marks[0u64] = .Added
+        marks[2u64] = .Modified
+        marks[3u64] = .Deleted
+        s.buffers[0u64].set_git_marks(move marks)
+        assert s.buffers[0u64].has_git_marks()
+        assert s.gutter_width() == 5u64
+
+        // Insert a newline at start of line 0 -> shifts marks down by 1
+        s.buffers[0u64].caret = 0u64
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[0u64].git_line_mark(0u64) == .None
+        assert s.buffers[0u64].git_line_mark(1u64) == .Added
+        assert s.buffers[0u64].git_line_mark(3u64) == .Modified
+        assert s.buffers[0u64].git_line_mark(4u64) == .Deleted
+
+        // Undo -> shifts marks back up
+        let _ = press_key(mut s, '/', terminal.MOD_CTRL)
+        assert s.buffers[0u64].git_line_mark(0u64) == .Added
+        assert s.buffers[0u64].git_line_mark(2u64) == .Modified
+        assert s.buffers[0u64].git_line_mark(3u64) == .Deleted
+
+        // Render with line numbers ON (gutter_w == 5)
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "git-gutter-ln-on")
+        assert app.contains("+")
+        assert app.contains("~")
+        assert app.contains("-")
+
+        // Render with line numbers OFF (gutter_w == 2)
+        s.show_line_numbers = false
+        assert s.gutter_width() == 2u64
+        draw_and_audit(mut app, mut s, "git-gutter-ln-off")
+        assert app.contains("+")
+        assert app.contains("~")
+        assert app.contains("-")
+
+        // Render in split view (C-x 2)
+        s.show_line_numbers = true
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        draw_and_audit(mut app, mut s, "git-gutter-split")
+
+        // M-x git-diff and M-x git-status under GitDisabled report Not a git repository
+        let bufs_before = s.buffers.len()
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "git-diff")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.status_is_err
+        assert s.status_msg == "Not a git repository"
+        assert s.buffers.len() == bufs_before
+
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "git-status")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.status_is_err
+        assert s.status_msg == "Not a git repository"
+        assert s.buffers.len() == bufs_before
+    }
+}
+
+test "git integration with real repo updates gutter on open save revert and runs git-diff and git-status" {
+    provide { std.sys.Host, GitLive } {
+        let td = std.r#test.TempDir.with_prefix("emax-git-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = td.path().clone()
+        let file = td.join("notes.txt")?
+        let orig = "line1\nline2\nline3\nline4\nline5\n"
+        std.sys.write_text(file, orig)?
+
+        run_git_checked(root, ["init"])
+        run_git_checked(root, ["config", "user.email", "test@example.com"])
+        run_git_checked(root, ["config", "user.name", "Test"])
+        run_git_checked(root, ["add", "notes.txt"])
+        run_git_checked(root, ["-c", "commit.gpgsign=false", "commit", "-m", "init"])
+
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        s.open_path(file)
+        assert !s.buffers[0u64].has_git_marks()
+        assert s.gutter_width() == 4u64
+
+        // Modify on disk (modify line 2, delete line 4, add new last line) and revert-buffer
+        std.sys.write_text(file, "line1\nLINE2\nline3\nline5\nadded6\n")?
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "revert-buffer")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[0u64].has_git_marks()
+        assert s.buffers[0u64].git_line_mark(1u64) == .Modified
+        assert s.buffers[0u64].git_line_mark(2u64) == .Deleted
+        assert s.buffers[0u64].git_line_mark(4u64) == .Added
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "git-real-revert-gutter")
+
+        // Edit in memory and save (C-x C-s) refreshes gutter marks
+        s.buffers[0u64].caret = 0u64
+        type_ascii(mut s, "TOP ")
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        assert s.buffers[0u64].git_line_mark(0u64) == .Modified
+
+        // M-x git-diff opens *git-diff* with Diff mode and reuses it on repeat
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "git-diff")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].name == "*git-diff*"
+        assert s.buffers[s.active].major_mode == .Diff
+        assert !s.buffers[s.active].is_dirty()
+        let diff_buf_txt = buffer_text_str(mut s.buffers[s.active])
+        assert std.text.contains(diff_buf_txt, "@@ ")
+        assert std.text.contains(diff_buf_txt, "LINE2")
+        draw_and_audit(mut app, mut s, "git-diff-buffer")
+        let count_after_diff = s.buffers.len()
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "git-diff")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers.len() == count_after_diff
+        assert std.text.contains(buffer_text_str(mut s.buffers[s.active]), "LINE2")
+
+        // M-x git-status opens *git-status* and reuses it on repeat
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "git-status")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].name == "*git-status*"
+        assert !s.buffers[s.active].is_dirty()
+        let status_buf_txt = buffer_text_str(mut s.buffers[s.active])
+        assert std.text.contains(status_buf_txt, "notes.txt")
+        draw_and_audit(mut app, mut s, "git-status-buffer")
+        let count_after_status = s.buffers.len()
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "git-status")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers.len() == count_after_status
+
+        // Restore original HEAD text in notes.txt and save -> marks clear and git-diff reports no changes
+        s.switch_to_index(0u64)
+        s.buffers[0u64].replace_all_from_disk(move orig)
+        let _ = s.save_active()
+        assert !s.buffers[0u64].has_git_marks()
+        assert s.gutter_width() == 4u64
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "git-diff")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.status_msg == "Git diff: no changes"
     }
 }

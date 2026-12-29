@@ -738,6 +738,14 @@ pub fn home_config_path() -> Option<str> needs { std.sys.Env } {
     .Some(std.path.join(home, ".emax.json"))
 }
 
+/// Resolves `$PWD` as a normalized absolute path, if set.
+pub fn cwd_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(pwd) = std.sys.Env.var("PWD") else { return .None }
+    let trimmed = pwd.trim()
+    if trimmed.len() == 0u64 || !trimmed.starts_with("/") { return .None }
+    .Some(std.path.normalize(trimmed))
+}
+
 /// Applies Emacs path shadowing (`//` resets to `/`, `/~` or `/~/` resets to `~`).
 pub fn shadow_user_path(raw: str) -> str {
     let bs: [u8] = raw

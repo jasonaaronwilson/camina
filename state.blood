@@ -9,6 +9,8 @@ pub enum Msg {
     SwitchTab { idx: u64 },
     RunPaletteRow { row: u64 },
     DismissOverlay,
+    OpenParentEntry { idx: u64 },
+    JumpBufferDir { idx: u64 },
 }
 
 /// Active Emacs key prefix state.
@@ -88,6 +90,10 @@ pub struct EditorState {
     pub file_dir: str,
     pub file_entries: Vec<FileCandidate>,
     pub file_dir_exists: bool = true,
+    pub file_parent_dir: Option<str> = .None,
+    pub file_parent_entries: Vec<FileCandidate>,
+    pub file_buffer_dirs: Vec<str>,
+    pub cwd_dir: Option<str> = .None,
     priv pending_mkdir_dir: str = "",
     priv pending_mkdir_save_path: Option<str> = .None,
     priv pending_mkdir_buf_idx: u64 = 0u64,
@@ -343,6 +349,8 @@ pub fn EditorState.new() -> EditorState {
         palette_selected: 0u64,
         file_dir: ".",
         file_entries: Vec.with_capacity<FileCandidate>(32u64),
+        file_parent_entries: Vec.with_capacity<FileCandidate>(32u64),
+        file_buffer_dirs: Vec.with_capacity<str>(16u64),
         kill_ring: "",
         last_was_kill: false,
         search_match: .None,
@@ -363,6 +371,17 @@ pub fn EditorState.set_home_dir(mut s: EditorState, home: Option<str>) {
         .Some(h) => {
             let t = h.trim()
             if t.len() == 0u64 { .None } else { .Some(std.path.normalize(t)) }
+        },
+        .None => .None,
+    }
+}
+
+/// Stores normalized working directory (`$PWD`) for resolving relative buffer paths.
+pub fn EditorState.set_cwd_dir(mut s: EditorState, cwd: Option<str>) {
+    s.cwd_dir = match cwd {
+        .Some(c) => {
+            let t = c.trim()
+            if t.len() == 0u64 || !t.starts_with("/") { .None } else { .Some(std.path.normalize(t)) }
         },
         .None => .None,
     }
@@ -1074,27 +1093,7 @@ priv fn candidate_comes_first(a: FileCandidate, b: FileCandidate) -> bool {
     str_cmp_ci(a.name, b.name) <= 0i32
 }
 
-priv fn load_file_dir(mut s: EditorState, dir: str) needs { std.sys.Fs } {
-    let norm_dir = if dir.len() == 0u64 { "." } else { std.path.normalize(expand_user_path(dir, s.home_dir)) }
-    s.file_dir = norm_dir.clone()
-    s.file_entries.clear()
-    let raw = Vec.new<std.sys.DirEntry>()
-    let listed_ok = try {
-        raw = std.sys.Fs.list(norm_dir)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false,
-    }
-    s.file_dir_exists = listed_ok
-    if !listed_ok {
-        return
-    }
-    let collected = Vec.with_capacity<FileCandidate>(raw.len())
-    for i in 0..raw.len() {
-        let is_dir = (raw[i].kind is .Dir) || ((raw[i].kind is .Symlink) && is_existing_dir(join_dir_name(norm_dir, raw[i].name)))
-        collected.push(FileCandidate { name: raw[i].name.clone(), is_dir })
-    }
-    // Sort dirs first, then files alphabetically.
+priv fn sort_file_candidates(mut out: Vec<FileCandidate>, collected: Vec<FileCandidate>) {
     let cn = collected.len()
     if cn > 1u64 {
         let order = Vec.with_capacity<u64>(cn)
@@ -1124,21 +1123,158 @@ priv fn load_file_dir(mut s: EditorState, dir: str) needs { std.sys.Fs } {
             for p in 0..cn { order[p] = tmp[p] }
             width *= 2u64
         }
-        if norm_dir != "/" {
-            s.file_entries.push(FileCandidate { name: "..", is_dir: true })
-        }
         for i in 0..cn {
             let idx = order[i]
-            s.file_entries.push(FileCandidate { name: collected[idx].name.clone(), is_dir: collected[idx].is_dir })
+            out.push(FileCandidate { name: collected[idx].name.clone(), is_dir: collected[idx].is_dir })
         }
     } else {
+        for i in 0..cn {
+            out.push(FileCandidate { name: collected[i].name.clone(), is_dir: collected[i].is_dir })
+        }
+    }
+}
+
+priv fn parent_dir_of(norm_dir: str) -> Option<str> {
+    if norm_dir == "/" { return .None }
+    if norm_dir == "." { return .Some("..") }
+    if norm_dir == ".." { return .Some("../..") }
+    try {
+        let p = std.path.parent(norm_dir)?
+        .Some(std.path.normalize(p))
+    } catch {
+        std.NotFound {} => .Some("."),
+    }
+}
+
+priv fn path_basename(p: str) -> str {
+    let bs: [u8] = p
+    match std.bytes.rfind_byte(bs, '/') {
+        .Some(i) => if i + 1u64 < bs.len() { p[i + 1u64..bs.len()].clone() } else { p.clone() },
+        .None => p.clone(),
+    }
+}
+
+/// Returns true if `candidate` is the same directory as `base` or strictly nested under it.
+priv fn is_same_or_under_dir(candidate: str, base: str) -> bool {
+    let c = std.path.normalize(candidate)
+    let b = std.path.normalize(base)
+    if c == b { return true }
+    if b == "/" { return true }
+    if b == "." {
+        return !c.starts_with("/") && !c.starts_with("..")
+    }
+    if c.starts_with(b) {
+        let cbs: [u8] = c
+        return cbs.len() > b.len() && cbs[b.len()] == '/'
+    }
+    false
+}
+
+priv fn resolve_dir_with_cwd(dir: str, cwd: Option<str>) -> str {
+    let norm = if dir.len() == 0u64 { "." } else { std.path.normalize(dir) }
+    if norm.starts_with("/") {
+        return norm
+    }
+    match cwd {
+        .Some(c) => std.path.normalize(std.path.join(c, norm)),
+        .None => norm,
+    }
+}
+
+priv fn refresh_file_buffer_dirs(mut s: EditorState) {
+    s.file_buffer_dirs.clear()
+    let base_dir = resolve_dir_with_cwd(s.file_dir, s.cwd_dir)
+    for i in 0..s.buffers.len() {
+        if s.buffers[i].path is .Some(p) {
+            let raw_bdir = try {
+                std.path.normalize(std.path.parent(p)?)
+            } catch {
+                std.NotFound {} => ".",
+            }
+            let bdir = resolve_dir_with_cwd(raw_bdir, s.cwd_dir)
+            if !is_same_or_under_dir(bdir, base_dir) {
+                let exists = for j in 0..s.file_buffer_dirs.len() {
+                    if s.file_buffer_dirs[j] == bdir { break true }
+                } else {
+                    false
+                }
+                if !exists {
+                    s.file_buffer_dirs.push(move bdir)
+                }
+            }
+        }
+    }
+}
+
+priv fn list_dir_candidates(dir: str, skip_name: Option<str>, mut out: Vec<FileCandidate>) -> bool needs { std.sys.Fs } {
+    out.clear()
+    let raw = Vec.new<std.sys.DirEntry>()
+    let listed_ok = try {
+        raw = std.sys.Fs.list(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !listed_ok {
+        return false
+    }
+    let collected = Vec.with_capacity<FileCandidate>(raw.len())
+    for i in 0..raw.len() {
+        let skip = match skip_name {
+            .Some(sn) => raw[i].name == sn,
+            .None => false,
+        }
+        if !skip {
+            let is_dir = (raw[i].kind is .Dir) || ((raw[i].kind is .Symlink) && is_existing_dir(join_dir_name(dir, raw[i].name)))
+            collected.push(FileCandidate { name: raw[i].name.clone(), is_dir })
+        }
+    }
+    sort_file_candidates(mut out, collected)
+    true
+}
+
+priv fn load_file_dir(mut s: EditorState, dir: str) needs { std.sys.Fs } {
+    let exp_dir = if dir.len() == 0u64 { "." } else { expand_user_path(dir, s.home_dir) }
+    let norm_dir = resolve_dir_with_cwd(exp_dir, s.cwd_dir)
+    s.file_dir = norm_dir.clone()
+    s.file_entries.clear()
+    let raw = Vec.new<std.sys.DirEntry>()
+    let listed_ok = try {
+        raw = std.sys.Fs.list(norm_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    s.file_dir_exists = listed_ok
+    if listed_ok {
+        let collected = Vec.with_capacity<FileCandidate>(raw.len())
+        for i in 0..raw.len() {
+            let is_dir = (raw[i].kind is .Dir) || ((raw[i].kind is .Symlink) && is_existing_dir(join_dir_name(norm_dir, raw[i].name)))
+            collected.push(FileCandidate { name: raw[i].name.clone(), is_dir })
+        }
         if norm_dir != "/" {
             s.file_entries.push(FileCandidate { name: "..", is_dir: true })
         }
-        for i in 0..cn {
-            s.file_entries.push(FileCandidate { name: collected[i].name.clone(), is_dir: collected[i].is_dir })
-        }
+        sort_file_candidates(mut s.file_entries, collected)
     }
+
+    s.file_parent_entries.clear()
+    match parent_dir_of(norm_dir) {
+        .Some(pdir) => {
+            s.file_parent_dir = .Some(pdir.clone())
+            let cur_base = path_basename(norm_dir)
+            let skip: Option<str> = if cur_base != "." && cur_base != ".." && cur_base != "/" {
+                .Some(move cur_base)
+            } else {
+                .None
+            }
+            let _ = list_dir_candidates(pdir, skip, mut s.file_parent_entries)
+        },
+        .None => {
+            s.file_parent_dir = .None
+        },
+    }
+    refresh_file_buffer_dirs(mut s)
 }
 
 priv fn split_dir_query(raw: str) -> (str, str, str) {
@@ -1187,8 +1323,9 @@ priv fn resolve_find_file_query(raw: str, home_dir: Option<str>) -> (str, str) {
 
 priv fn sync_find_file_dir(mut s: EditorState) needs { std.sys.Fs } {
     let (dp, _nq) = resolve_find_file_query(s.prompt_input.text(), s.home_dir)
-    if dp != s.file_dir {
-        load_file_dir(mut s, dp)
+    let resolved = resolve_dir_with_cwd(dp, s.cwd_dir)
+    if resolved != s.file_dir {
+        load_file_dir(mut s, resolved)
     }
 }
 
@@ -1290,7 +1427,7 @@ pub fn EditorState.open_find_file(mut s: EditorState) needs { std.sys.Fs } {
     }
     let dir_use = if start_dir.len() == 0u64 { "." } else { start_dir }
     load_file_dir(mut s, dir_use)
-    let seed = ensure_trailing_slash(shorten_home_path(dir_use, s.home_dir))
+    let seed = ensure_trailing_slash(shorten_home_path(s.file_dir, s.home_dir))
     s.prompt_input.set_text(move seed)
     s.palette_selected = 0u64
     s.refresh_matches()
@@ -2402,6 +2539,14 @@ pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mod
     }
 }
 
+priv fn navigate_find_file_dir(mut s: EditorState, target: str) needs { std.sys.Fs } {
+    load_file_dir(mut s, target)
+    let seed = ensure_trailing_slash(shorten_home_path(s.file_dir, s.home_dir))
+    s.prompt_input.set_text(move seed)
+    s.palette_selected = 0u64
+    s.refresh_matches()
+}
+
 /// Handles a routed widget message from `view.blood`.
 pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
     match msg {
@@ -2414,6 +2559,27 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
         .RunPaletteRow { row } => submit_palette_row(mut s, row),
         .DismissOverlay => {
             cancel_all(mut s)
+            .Redraw
+        },
+        .OpenParentEntry { idx } => {
+            if (s.overlay is .FindFile) && (s.file_parent_dir is .Some(pdir)) && idx < s.file_parent_entries.len() {
+                let is_dir = s.file_parent_entries[idx].is_dir
+                let name = s.file_parent_entries[idx].name.clone()
+                let target = join_dir_name(pdir, name)
+                if is_dir {
+                    navigate_find_file_dir(mut s, target)
+                } else {
+                    close_overlay(mut s)
+                    s.open_path(target)
+                }
+            }
+            .Redraw
+        },
+        .JumpBufferDir { idx } => {
+            if (s.overlay is .FindFile) && idx < s.file_buffer_dirs.len() {
+                let target = s.file_buffer_dirs[idx].clone()
+                navigate_find_file_dir(mut s, target)
+            }
             .Redraw
         },
     }

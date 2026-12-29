@@ -2503,3 +2503,139 @@ test "isearch exits on cursor movement commands, ESC, wraps backward, and extend
         assert s.buffers[0u64].caret == 22u64
     }
 }
+
+test "wide FindFile popup shows parent entries and non-nested buffer dirs with quick jump" {
+    // Unit checks for is_same_or_under_dir
+    assert is_same_or_under_dir("/home/alice/src/emax", "/home/alice/src/emax")
+    assert is_same_or_under_dir("/home/alice/src/emax/sub", "/home/alice/src/emax")
+    assert is_same_or_under_dir("/home/alice/src/emax/a/b", "/home/alice/src/emax")
+    assert !is_same_or_under_dir("/home/alice/src/emax2", "/home/alice/src/emax")
+    assert !is_same_or_under_dir("/home/alice/src", "/home/alice/src/emax")
+    assert !is_same_or_under_dir("/home/alice/.config/app", "/home/alice/src/emax")
+    assert is_same_or_under_dir("ws/alpha/deep", "ws/alpha")
+    assert !is_same_or_under_dir("ws/beta", "ws/alpha")
+
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+        std.sys.Fs.make_dir_all("/home/alice/src/emax/sub")?
+        std.sys.Fs.make_dir_all("/home/alice/src/sibling")?
+        std.sys.Fs.make_dir_all("/home/alice/.config/app")?
+        std.sys.write_text("/home/alice/src/emax/main.blood", "fn main() {}\n")?
+        std.sys.write_text("/home/alice/src/emax/sub/nested.blood", "fn nested() {}\n")?
+        std.sys.write_text("/home/alice/src/notes.md", "# notes\n")?
+        std.sys.write_text("/home/alice/src/sibling/lib.blood", "fn lib() {}\n")?
+        std.sys.write_text("/home/alice/.config/app/settings.json", "{}\n")?
+
+        let s = EditorState.new()
+        s.set_home_dir(.Some("/home/alice"))
+        s.open_path("/home/alice/src/emax/sub/nested.blood")
+        s.open_path("/home/alice/.config/app/settings.json")
+        s.open_path("/home/alice/src/emax/main.blood")
+
+        // Open FindFile from ~/src/emax/main.blood
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        assert s.overlay is .FindFile
+        assert s.file_dir == "/home/alice/src/emax"
+        assert s.file_parent_dir == .Some("/home/alice/src")
+
+        // Parent entries exclude current dir "emax", dirs first then files: sibling/, notes.md
+        assert s.file_parent_entries.len() == 2u64
+        assert s.file_parent_entries[0u64].name == "sibling"
+        assert s.file_parent_entries[0u64].is_dir
+        assert s.file_parent_entries[1u64].name == "notes.md"
+        assert !s.file_parent_entries[1u64].is_dir
+
+        // Buffer dirs exclude same dir (~/src/emax) and nested dir (~/src/emax/sub)
+        assert s.file_buffer_dirs.len() == 1u64
+        assert s.file_buffer_dirs[0u64] == "/home/alice/.config/app"
+
+        // Wide render shows sidebar with Parent above Buffer Dirs, sibling/, notes.md
+        let app = tui.TestApp.new(120u16, 32u16)
+        draw_and_audit(mut app, mut s, "findfile-wide-120x32")
+        assert app.contains("Parent: ~/src/")
+        assert app.contains("sibling/")
+        assert app.contains("notes.md")
+        assert app.contains("Buffer Dirs")
+        assert app.contains("~/.config/app/")
+        let parent_row: Option<u64> = for r in 0u64..32u64 {
+            if std.text.contains(app.row(r), "Parent: ~/src/") { break .Some(r) }
+        } else {
+            .None
+        }
+        let bufdir_row: Option<u64> = for r in 0u64..32u64 {
+            if std.text.contains(app.row(r), "Buffer Dirs") { break .Some(r) }
+        } else {
+            .None
+        }
+        assert parent_row is .Some(_)
+        assert bufdir_row is .Some(_)
+        if (parent_row is .Some(pr)) && (bufdir_row is .Some(br)) {
+            assert pr < br
+        }
+
+        // Narrow render hides sidebar cleanly
+        app.resize(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "findfile-narrow-80x24")
+        assert !app.contains("Buffer Dirs")
+
+        // Jump to buffer dir via message
+        let _ = s.handle_msg(.JumpBufferDir { idx: 0u64 })
+        assert s.overlay is .FindFile
+        assert s.file_dir == "/home/alice/.config/app"
+
+        // Navigate back to ~/src/emax via Buffer Dirs, then click sibling/ and notes.md
+        let emax_idx = for i in 0..s.file_buffer_dirs.len() {
+            if s.file_buffer_dirs[i] == "/home/alice/src/emax" { break i }
+        } else {
+            std.test.fail_msg("expected /home/alice/src/emax in file_buffer_dirs")
+            return
+        }
+        let _ = s.handle_msg(.JumpBufferDir { idx: emax_idx })
+        assert s.file_dir == "/home/alice/src/emax"
+
+        // OpenParentEntry on dir (sibling) navigates into it
+        let _ = s.handle_msg(.OpenParentEntry { idx: 0u64 })
+        assert s.overlay is .FindFile
+        assert s.file_dir == "/home/alice/src/sibling"
+
+        // Navigate back to ~/src/emax and open parent file (notes.md)
+        let emax_idx2 = for i in 0..s.file_buffer_dirs.len() {
+            if s.file_buffer_dirs[i] == "/home/alice/src/emax" { break i }
+        } else {
+            std.test.fail_msg("expected /home/alice/src/emax in file_buffer_dirs")
+            return
+        }
+        let _ = s.handle_msg(.JumpBufferDir { idx: emax_idx2 })
+        let _ = s.handle_msg(.OpenParentEntry { idx: 1u64 })
+        assert s.overlay is .None
+        assert s.buffers[s.active].name == "notes.md"
+
+        // Relative buffer in "." renders as "./" under Buffer Dirs (not blank) when cwd is unknown
+        std.sys.write_text("rel.txt", "hi\n")?
+        s.open_path("rel.txt")
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        let _ = s.handle_msg(.JumpBufferDir { idx: 0u64 })
+        app.resize(120u16, 32u16)
+        draw_and_audit(mut app, mut s, "findfile-rel-bufdir-120x32")
+        assert app.contains("Buffer Dirs")
+        assert app.contains("./")
+
+        // When cwd_dir is set, relative buffer paths resolve to cwd (no bogus "./" entry)
+        let s2 = EditorState.new()
+        s2.set_home_dir(.Some("/home/alice"))
+        s2.set_cwd_dir(.Some("/home/alice/src/emax"))
+        s2.open_path("main.blood")
+        let _ = press_key(mut s2, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s2, 'f', terminal.MOD_CTRL)
+        assert s2.file_dir == "/home/alice/src/emax"
+        assert s2.file_buffer_dirs.len() == 0u64
+        let _ = press_key(mut s2, 'g', terminal.MOD_CTRL)
+        s2.open_path("/home/alice/.config/app/settings.json")
+        let _ = press_key(mut s2, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s2, 'f', terminal.MOD_CTRL)
+        assert s2.file_dir == "/home/alice/.config/app"
+        assert s2.file_buffer_dirs.len() == 1u64
+        assert s2.file_buffer_dirs[0u64] == "/home/alice/src/emax"
+    }
+}

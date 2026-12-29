@@ -684,10 +684,164 @@ priv fn clamp_modal_width(vw: u16) -> u16 {
     std.num.min<u16>(floored, 72u16)
 }
 
+priv fn clamp_find_file_width(vw: u16) -> u16 {
+    let raw = if vw > 4u16 { vw - 4u16 } else { vw }
+    let floored = if raw < 24u16 { vw } else { raw }
+    std.num.min<u16>(floored, 128u16)
+}
+
+priv fn draw_find_file_sidebar(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, side_w: u16, max_rows: u64) {
+    let text_budget = (if side_w > 3u16 { side_w - 3u16 } else { 0u16 }).to_u64()
+    let has_buf_dirs = s.file_buffer_dirs.len() > 0u64
+    let has_parent = s.file_parent_dir is .Some(_)
+    let used_rows = 0u64
+
+    // Reserve space for Buffer Dirs (plus a blank separator row) below Parent so a large parent directory never starves it.
+    let buf_reserve = if has_buf_dirs && max_rows >= 2u64 {
+        if has_parent {
+            let max_buf = std.num.max<u64>(2u64, max_rows / 3u64)
+            2u64 + std.num.min<u64>(s.file_buffer_dirs.len(), max_buf)
+        } else {
+            max_rows
+        }
+    } else {
+        0u64
+    }
+
+    if s.file_parent_dir is .Some(pdir) {
+        let parent_budget = max_rows.saturating_sub(buf_reserve)
+        if parent_budget >= 1u64 {
+            let short_p = ensure_trailing_slash(shorten_home_path(pdir, s.home_dir))
+            let p_label = if short_p.len() == 0u64 { "../" } else { short_p }
+            let hdr_budget = text_budget.saturating_sub(8u64)
+            let p_disp = elide_path_front(p_label, std.num.max<u64>(4u64, hdr_budget), s.width_method)
+            v.text("Parent: ${p_disp}", foreground: th.title.foreground, bold: true)
+            used_rows += 1u64
+            let parent_cap = parent_budget.saturating_sub(1u64)
+            if parent_cap > 0u64 {
+                if s.file_parent_entries.len() == 0u64 {
+                    v.text("(empty)", foreground: th.faint.foreground, italic: true)
+                    used_rows += 1u64
+                } else {
+                    let count = std.num.min<u64>(s.file_parent_entries.len(), parent_cap)
+                    for i in 0..count {
+                        let entry = s.file_parent_entries[i]
+                        let suf = if entry.is_dir { "/" } else { "" }
+                        let fg = if entry.is_dir { th.link.foreground } else { th.text.foreground }
+                        v.indexed(i) { mut v =>
+                            v.row_keyed("pentry", width: .Fill, height: .fixed(1u16), background: th.overlay, hover_background: th.raised, gap: 0u8) { mut v =>
+                                v.on_click(Msg.OpenParentEntry { idx: i })
+                                v.text_with_suffix(entry.name, suf, foreground: fg, bold: entry.is_dir)
+                            }
+                        }
+                        used_rows += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    if has_buf_dirs {
+        let gap_rows = if used_rows > 0u64 { 1u64 } else { 0u64 }
+        let rem = max_rows.saturating_sub(used_rows)
+        if rem >= 2u64 + gap_rows {
+            if gap_rows > 0u64 {
+                v.spacer(.Fill, .fixed(1u16))
+            }
+            v.text("Buffer Dirs", foreground: th.title.foreground, bold: true)
+            let cap = std.num.min<u64>(s.file_buffer_dirs.len(), rem.saturating_sub(1u64 + gap_rows))
+            for i in 0..cap {
+                let short_d = ensure_trailing_slash(shorten_home_path(s.file_buffer_dirs[i], s.home_dir))
+                let raw_dir = if short_d.len() == 0u64 { "./" } else { short_d }
+                let disp = elide_path_front(raw_dir, text_budget, s.width_method)
+                v.indexed(i) { mut v =>
+                    v.row_keyed("bdir", width: .Fill, height: .fixed(1u16), background: th.overlay, hover_background: th.raised, gap: 0u8) { mut v =>
+                        v.on_click(Msg.JumpBufferDir { idx: i })
+                        v.text_untrusted(disp, foreground: th.link.foreground)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_palette_rows(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, total: u64, sel: u64, win_start: u64, win_end: u64) {
+    if total == 0u64 {
+        let empty_msg = if s.overlay is .FindFile {
+            if !s.file_dir_exists {
+                "Directory does not exist — press Enter to create"
+            } else {
+                "No matches — press Enter to create file"
+            }
+        } else if s.overlay is .SwitchBuffer {
+            "No matches — press Enter to create buffer"
+        } else {
+            "No matching commands"
+        }
+        v.text(empty_msg, foreground: th.faint.foreground, italic: true)
+        return
+    }
+    for idx in win_start..win_end {
+        let is_sel = idx == sel
+        let row_bg = if is_sel { th.selected } else { th.overlay }
+        let row_fg = if is_sel { th.accent.foreground } else { th.text.foreground }
+        let target_idx = s.palette_matches[idx]
+        v.indexed(idx) { mut v =>
+            v.row_keyed("row", width: .Fill, height: .fixed(1u16), background: row_bg, hover_background: th.raised, gap: 1u8) { mut v =>
+                v.on_click(Msg.RunPaletteRow { row: idx })
+                match s.overlay {
+                    .CommandPalette => {
+                        let spec = s.palette_cmds[target_idx]
+                        v.text(spec.title, foreground: row_fg, bold: is_sel)
+                        v.text(spec.hint, foreground: th.quiet.foreground)
+                        v.spacer(.Fill, .fixed(1u16))
+                        if spec.shortcut.len() > 0u64 {
+                            v.text(spec.shortcut, foreground: th.faint.foreground)
+                        }
+                    },
+                    .SwitchBuffer => {
+                        let suf = if s.buffers[target_idx].is_dirty() { "*" } else { "" }
+                        v.text_with_suffix(s.buffers[target_idx].name, suf, foreground: row_fg, bold: is_sel)
+                        if s.buffers[target_idx].path is .Some(p) {
+                            v.text_untrusted(p, foreground: th.quiet.foreground)
+                        }
+                        v.spacer(.Fill, .fixed(1u16))
+                        v.text(s.buffers[target_idx].major_mode.display_name(), foreground: th.faint.foreground)
+                    },
+                    .FindFile => {
+                        let entry = s.file_entries[target_idx]
+                        let suf = if entry.is_dir { "/" } else { "" }
+                        let fg = if entry.is_dir && !is_sel { th.link.foreground } else { row_fg }
+                        v.text_with_suffix(entry.name, suf, foreground: fg, bold: is_sel || entry.is_dir)
+                        v.spacer(.Fill, .fixed(1u16))
+                        v.text(if entry.is_dir { "dir" } else { "file" }, foreground: th.faint.foreground)
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+}
+
 priv fn draw_palette_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16) {
-    let modal_w = clamp_modal_width(vw)
-    let max_rows = if vh > 8u16 { std.num.min<u64>(10u64, (vh - 8u16).to_u64()) } else { 1u64 }
-    let off_y: i16 = if vh > 12u16 { 2i16 } else { 0i16 }
+    let is_find_file = s.overlay is .FindFile
+    let modal_w = if is_find_file { clamp_find_file_width(vw) } else { clamp_modal_width(vw) }
+    let max_rows = if is_find_file {
+        if vh > 8u16 { std.num.min<u64>(24u64, (vh - 8u16).to_u64()) } else { 1u64 }
+    } else {
+        if vh > 8u16 { std.num.min<u64>(10u64, (vh - 8u16).to_u64()) } else { 1u64 }
+    }
+    let show_side = is_find_file && modal_w >= 88u16 && max_rows >= 4u64
+    let side_w = if show_side {
+        std.num.min<u16>(48u16, std.num.max<u16>(30u16, (modal_w * 38u16) / 100u16))
+    } else {
+        0u16
+    }
+    let off_y: i16 = if is_find_file {
+        if vh > 10u16 { 1i16 } else { 0i16 }
+    } else {
+        if vh > 12u16 { 2i16 } else { 0i16 }
+    }
     let input_w = if modal_w > 6u16 { modal_w - 6u16 } else { 1u16 }
     s.prompt_input.sync_scroll(input_w, 1u16)
 
@@ -702,7 +856,14 @@ priv fn draw_palette_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tui.The
             }
             ("Switch Buffer (C-x b)", ph, "Enter switch  Tab complete  C-n/C-p move  C-g cancel")
         },
-        .FindFile => ("Find File (C-x C-f) — ${shorten_home_path(s.file_dir, s.home_dir)}", "Path or fuzzy filter...", "Enter open  Tab complete  C-g cancel"),
+        .FindFile => {
+            let ft = if show_side {
+                "Enter open  Tab complete  Click sidebar to jump  C-g cancel"
+            } else {
+                "Enter open  Tab complete  C-g cancel"
+            }
+            ("Find File (C-x C-f) — ${shorten_home_path(s.file_dir, s.home_dir)}", "Path or fuzzy filter...", ft)
+        },
         _ => ("", "", ""),
     }
 
@@ -731,60 +892,22 @@ priv fn draw_palette_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tui.The
             tui.text_input_themed(mut v, "palette_input", mut s.prompt_input, placeholder, .{ width: .Fill, background: th.overlay })
         }
         v.divider(foreground: th.border, border: .Single)
-        if total == 0u64 {
-            let empty_msg = if s.overlay is .FindFile {
-                if !s.file_dir_exists {
-                    "Directory does not exist — press Enter to create"
-                } else {
-                    "No matches — press Enter to create file"
+        if show_side {
+            v.row(width: .Fill, height: .fixed(max_rows.to_u16()), gap: 0u8) { mut v =>
+                v.col(width: .fixed(side_w), height: .Fill, background: th.overlay, padding: .x(1u8), clip: true) { mut v =>
+                    draw_find_file_sidebar(mut s, mut v, th, side_w, max_rows)
                 }
-            } else if s.overlay is .SwitchBuffer {
-                "No matches — press Enter to create buffer"
-            } else {
-                "No matching commands"
-            }
-            v.text(empty_msg, foreground: th.faint.foreground, italic: true)
-        } else {
-            for idx in win_start..win_end {
-                let is_sel = idx == sel
-                let row_bg = if is_sel { th.selected } else { th.overlay }
-                let row_fg = if is_sel { th.accent.foreground } else { th.text.foreground }
-                let target_idx = s.palette_matches[idx]
-                v.indexed(idx) { mut v =>
-                    v.row_keyed("row", width: .Fill, height: .fixed(1u16), background: row_bg, hover_background: th.raised, gap: 1u8) { mut v =>
-                        v.on_click(Msg.RunPaletteRow { row: idx })
-                        match s.overlay {
-                            .CommandPalette => {
-                                let spec = s.palette_cmds[target_idx]
-                                v.text(spec.title, foreground: row_fg, bold: is_sel)
-                                v.text(spec.hint, foreground: th.quiet.foreground)
-                                v.spacer(.Fill, .fixed(1u16))
-                                if spec.shortcut.len() > 0u64 {
-                                    v.text(spec.shortcut, foreground: th.faint.foreground)
-                                }
-                            },
-                            .SwitchBuffer => {
-                                let suf = if s.buffers[target_idx].is_dirty() { "*" } else { "" }
-                                v.text_with_suffix(s.buffers[target_idx].name, suf, foreground: row_fg, bold: is_sel)
-                                if s.buffers[target_idx].path is .Some(p) {
-                                    v.text_untrusted(p, foreground: th.quiet.foreground)
-                                }
-                                v.spacer(.Fill, .fixed(1u16))
-                                v.text(s.buffers[target_idx].major_mode.display_name(), foreground: th.faint.foreground)
-                            },
-                            .FindFile => {
-                                let entry = s.file_entries[target_idx]
-                                let suf = if entry.is_dir { "/" } else { "" }
-                                let fg = if entry.is_dir && !is_sel { th.link.foreground } else { row_fg }
-                                v.text_with_suffix(entry.name, suf, foreground: fg, bold: is_sel || entry.is_dir)
-                                v.spacer(.Fill, .fixed(1u16))
-                                v.text(if entry.is_dir { "dir" } else { "file" }, foreground: th.faint.foreground)
-                            },
-                            _ => (),
-                        }
+                v.col(width: .fixed(1u16), height: .Fill, background: th.overlay) { mut v =>
+                    for _ in 0u64..max_rows {
+                        v.text("│", foreground: th.border)
                     }
                 }
+                v.col(width: .Fill, height: .Fill, background: th.overlay, padding: .x(1u8), clip: true) { mut v =>
+                    draw_palette_rows(mut s, mut v, th, total, sel, win_start, win_end)
+                }
             }
+        } else {
+            draw_palette_rows(mut s, mut v, th, total, sel, win_start, win_end)
         }
         v.text(footer, foreground: th.faint.foreground)
     }

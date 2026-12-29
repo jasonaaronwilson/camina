@@ -70,6 +70,7 @@ blood test
 | `C-s` / `C-r` | Incremental search forward / backward |
 | `M-g g` | Go to line |
 | `C-f` `C-b` `C-n` `C-p` | Move cursor (arrows, `M-f`/`M-b` word, `C-a`/`C-e` line, `C-v`/`M-v` page, `M-<`/`M->` buffer) |
+| `C-M-f` / `C-M-b` / `C-M-a` | Forward/backward s-expression / Beginning of defun |
 | `C-l` | Recenter view (center / top / bottom) |
 | `C-SPC` / `C-x h` | Set mark / Mark whole buffer |
 | `C-k` / `C-w` / `M-w` / `C-y` | Kill line / Kill region / Copy region / Yank |
@@ -125,6 +126,8 @@ Emax loads `~/.emax.json` automatically on startup if it exists. All fields are 
   editing, undo/redo, and search
 - `modes.blood` — Major mode detection and `M-q` paragraph filling for
   Markdown/Text buffers
+- `sexp.blood` — Mode-aware balanced s-expression (`C-M-f` / `C-M-b`) and
+  beginning-of-defun (`C-M-a`) navigation
 - `config.blood` — `~/.emax.json` config loading, theme presets, color
   overrides, and keybindings
 - `git.blood` — `Git` service, unified diff gutter parser, and

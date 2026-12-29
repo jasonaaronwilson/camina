@@ -1979,3 +1979,258 @@ test "hl-line-mode highlights entire focused row in active pane toggles and obey
         assert terminal.cell_style(app.rt.grid, 70u64, lay.top_y + 1u64).bg == expected_base
     }
 }
+
+test "C-M-f and C-M-b navigate balanced s-expressions strings comments and report boundaries" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        let cm: u8 = terminal.MOD_CTRL | terminal.MOD_ALT
+
+        // Balanced (), [], {}, mid-symbol jump, and enclosing boundaries
+        let code = "foo (bar [1, {2 + 3}]) \"hello world\" baz"
+        s.buffers[0u64] = Buffer.new(1u64, "t.blood", .None, code.clone())
+        s.buffers[0u64].caret = 0u64
+
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == 3u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == 22u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == 36u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == 40u64
+
+        let _ = press_key(mut s, 'b', cm)
+        assert s.buffers[0u64].caret == 37u64
+        let _ = press_key(mut s, 'b', cm)
+        assert s.buffers[0u64].caret == 23u64
+        let _ = press_key(mut s, 'b', cm)
+        assert s.buffers[0u64].caret == 4u64
+        let _ = press_key(mut s, 'b', cm)
+        assert s.buffers[0u64].caret == 0u64
+
+        // Mid-symbol jump
+        s.buffers[0u64].caret = 1u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == 3u64
+        s.buffers[0u64].caret = 2u64
+        let _ = press_key(mut s, 'b', cm)
+        assert s.buffers[0u64].caret == 0u64
+
+        // Inside string: word-by-word and stops at closing/opening quotes
+        let .Some(q_lo) = s.buffers[0u64].search_forward("\"hello world\"", 0u64) else {
+            std.test.fail_msg("string literal not found")
+            return
+        }
+        s.buffers[0u64].caret = q_lo + 1u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == q_lo + 6u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == q_lo + 12u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == q_lo + 12u64
+        assert s.status_msg == "Containing expression ends prematurely"
+        let _ = press_key(mut s, 'b', cm)
+        assert s.buffers[0u64].caret == q_lo + 7u64
+        let _ = press_key(mut s, 'b', cm)
+        assert s.buffers[0u64].caret == q_lo + 1u64
+        let _ = press_key(mut s, 'b', cm)
+        assert s.buffers[0u64].caret == q_lo + 1u64
+        assert s.status_msg == "Containing expression ends prematurely"
+
+        // Enclosing ) and ( boundaries
+        s.buffers[0u64].caret = 8u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == 21u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == 21u64
+        assert s.status_msg == "Containing expression ends prematurely"
+        s.buffers[0u64].caret = 5u64
+        let _ = press_key(mut s, 'b', cm)
+        assert s.buffers[0u64].caret == 5u64
+        assert s.status_msg == "Containing expression ends prematurely"
+
+        // Comments (line + nested block with stray parens/quotes) and char literals / Rust lifetimes
+        let tricky = "a // ( \"unclosed\n/* outer /* ( */ ) \" */ b 'c' '\\'' &'a T"
+        s.buffers[0u64] = Buffer.new(2u64, "tricky.rs", .None, tricky.clone())
+        let .Some(b_lo) = s.buffers[0u64].search_forward("b 'c'", 0u64) else {
+            std.test.fail_msg("marker b not found")
+            return
+        }
+        s.buffers[0u64].caret = 0u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == 1u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == b_lo + 1u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == b_lo + 5u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == b_lo + 10u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == b_lo + 14u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == tricky.len()
+
+        // Unbalanced expression reports error without moving caret
+        s.buffers[0u64] = Buffer.new(3u64, "bad.blood", .None, "(abc")
+        s.buffers[0u64].caret = 0u64
+        let _ = press_key(mut s, 'f', cm)
+        assert s.buffers[0u64].caret == 0u64
+        assert s.status_is_err
+        assert s.status_msg == "Unbalanced parentheses"
+
+        // ESC C-f / ESC C-b clears "ESC-" and M-x forward-sexp / backward-sexp work
+        s.buffers[0u64] = Buffer.new(4u64, "esc.blood", .None, "(one two) three")
+        s.buffers[0u64].caret = 0u64
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        assert s.status_msg == "ESC-"
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 9u64
+        assert s.status_msg == ""
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        let _ = press_key(mut s, 'b', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 0u64
+        assert s.status_msg == ""
+
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "forward-sexp")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[0u64].caret == 9u64
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "backward-sexp")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[0u64].caret == 0u64
+    }
+}
+
+test "C-M-a beginning-of-defun navigates Blood Python C Lisp and Markdown definitions" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        let cm: u8 = terminal.MOD_CTRL | terminal.MOD_ALT
+
+        // Blood: pub fn, priv fn, impl + indented method fn, test, ignoring fn in block comment
+        let blood_src = "pub fn alpha() {\n    let x = 1\n}\n/*\nfn fake() {}\n*/\npriv fn beta() {\n    let y = 2\n}\nimpl Foo {\n    fn inner() {\n        let z = 3\n    }\n}\ntest \"my test\" {\n    assert true\n}\n"
+        s.buffers[0u64] = Buffer.new(1u64, "m.blood", .None, blood_src)
+        let .Some(pos_assert) = s.buffers[0u64].search_forward("assert true", 0u64) else {
+            std.test.fail_msg("assert true not found")
+            return
+        }
+        let .Some(pos_test) = s.buffers[0u64].search_forward("test \"my test\"", 0u64) else {
+            std.test.fail_msg("test not found")
+            return
+        }
+        let .Some(pos_inner) = s.buffers[0u64].search_forward("    fn inner()", 0u64) else {
+            std.test.fail_msg("inner not found")
+            return
+        }
+        let .Some(pos_impl) = s.buffers[0u64].search_forward("impl Foo", 0u64) else {
+            std.test.fail_msg("impl not found")
+            return
+        }
+        let .Some(pos_beta) = s.buffers[0u64].search_forward("priv fn beta()", 0u64) else {
+            std.test.fail_msg("beta not found")
+            return
+        }
+        let .Some(pos_alpha) = s.buffers[0u64].search_forward("pub fn alpha()", 0u64) else {
+            std.test.fail_msg("alpha not found")
+            return
+        }
+        s.buffers[0u64].caret = pos_assert
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == pos_test
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == pos_inner
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == pos_impl
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == pos_beta
+        // From middle of header line steps to col 0 of that header first
+        s.buffers[0u64].caret = pos_beta + 5u64
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == pos_beta
+        // Skips fn fake() inside block comment
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == pos_alpha
+
+        // Python: class, indented def, async def, ignoring def inside triple-quoted docstring
+        let py_src = "class Greeter:\n    \"\"\"\n    def fake():\n        pass\n    \"\"\"\n    def hi(self):\n        return 1\n\nasync def fetch():\n    return 2\n"
+        s.buffers[0u64] = Buffer.new(2u64, "g.py", .None, py_src)
+        let .Some(py_ret2) = s.buffers[0u64].search_forward("return 2", 0u64) else {
+            std.test.fail_msg("return 2 not found")
+            return
+        }
+        let .Some(py_async) = s.buffers[0u64].search_forward("async def fetch", 0u64) else {
+            std.test.fail_msg("async def not found")
+            return
+        }
+        let .Some(py_hi) = s.buffers[0u64].search_forward("    def hi", 0u64) else {
+            std.test.fail_msg("def hi not found")
+            return
+        }
+        s.buffers[0u64].caret = py_ret2
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == py_async
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == py_hi
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == 0u64
+
+        // C: 1TBS and K&R (must not double-stop on standalone '{')
+        let c_src = "int add(int a, int b)\n{\n    return a + b;\n}\n\nint sub(int a, int b) {\n    return a - b;\n}\n"
+        s.buffers[0u64] = Buffer.new(3u64, "math.c", .None, c_src)
+        let .Some(c_ret2) = s.buffers[0u64].search_forward("return a - b", 0u64) else {
+            std.test.fail_msg("c ret2 not found")
+            return
+        }
+        let .Some(c_sub) = s.buffers[0u64].search_forward("int sub", 0u64) else {
+            std.test.fail_msg("c sub not found")
+            return
+        }
+        s.buffers[0u64].caret = c_ret2
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == c_sub
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == 0u64
+
+        // Lisp in Fundamental mode
+        let lisp_src = "(defun foo ()\n  (+ 1 2))\n\n(defun bar ()\n  (+ 3 4))\n"
+        s.buffers[0u64] = Buffer.new(4u64, "x.el", .None, lisp_src)
+        let .Some(l_body) = s.buffers[0u64].search_forward("(+ 3 4)", 0u64) else {
+            std.test.fail_msg("lisp body not found")
+            return
+        }
+        let .Some(l_bar) = s.buffers[0u64].search_forward("(defun bar", 0u64) else {
+            std.test.fail_msg("lisp bar not found")
+            return
+        }
+        s.buffers[0u64].caret = l_body
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == l_bar
+        let _ = press_key(mut s, 'a', cm)
+        assert s.buffers[0u64].caret == 0u64
+
+        // Markdown headings (ignoring # comment inside fenced code block)
+        let md_src = "# Top\n\nIntro\n\n```sh\n# not a heading\necho hi\n```\n\n## Sub\n\nBody\n"
+        s.buffers[0u64] = Buffer.new(5u64, "doc.md", .None, md_src)
+        let .Some(md_body) = s.buffers[0u64].search_forward("Body", 0u64) else {
+            std.test.fail_msg("md body not found")
+            return
+        }
+        let .Some(md_sub) = s.buffers[0u64].search_forward("## Sub", 0u64) else {
+            std.test.fail_msg("md sub not found")
+            return
+        }
+        s.buffers[0u64].caret = md_body
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == md_sub
+        assert s.status_msg == ""
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "beginning-of-defun")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[0u64].caret == 0u64
+    }
+}

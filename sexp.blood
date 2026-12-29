@@ -1,0 +1,1004 @@
+/// Mode-aware lexical tokenizer, balanced s-expression navigation (`C-M-f` / `C-M-b`),
+/// and beginning-of-defun navigation (`C-M-a`).
+namespace emax
+
+/// Outcome of a `forward-sexp` or `backward-sexp` motion.
+@derive(Copy, std.Eq, std.Show)
+pub enum SexpMove {
+    Moved { offset: u64 },
+    Unbalanced,
+    EndOfList,
+    NotFound,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum TokKind {
+    Open,
+    Close,
+    Atom,
+    String { qlen: u8 },
+    Punct,
+    Comment,
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv struct SexpTok {
+    start: u64,
+    end: u64,
+    kind: TokKind,
+    delim: u8,
+}
+
+priv fn has_slash_slash_comments(mode: MajorMode) -> bool {
+    mode is .Blood | .Rust | .JsTs | .Cpp | .Swift | .Kotlin | .Json
+}
+
+priv fn has_block_comments(mode: MajorMode) -> bool {
+    mode is .Blood | .Rust | .JsTs | .Cpp | .Swift | .Kotlin | .Json | .Sql
+}
+
+priv fn has_nested_block_comments(mode: MajorMode) -> bool {
+    mode is .Blood | .Rust | .Swift | .Kotlin
+}
+
+priv fn has_hash_comments(mode: MajorMode) -> bool {
+    mode is .Python | .Shell | .Config
+}
+
+priv fn has_dash_dash_comments(mode: MajorMode) -> bool {
+    mode is .Sql
+}
+
+priv fn has_single_quote_strings(mode: MajorMode) -> bool {
+    mode is .Python | .JsTs | .Shell | .Sql | .Config
+}
+
+priv fn has_char_literals(mode: MajorMode) -> bool {
+    mode is .Blood | .Rust | .Cpp | .Swift | .Kotlin
+}
+
+priv fn has_triple_double_strings(mode: MajorMode) -> bool {
+    mode is .Python | .Blood | .Swift | .Kotlin | .Config
+}
+
+priv fn has_backtick_strings(mode: MajorMode) -> bool {
+    mode is .JsTs | .Shell | .Sql
+}
+
+priv fn allows_multiline_double_quote(mode: MajorMode) -> bool {
+    mode is .Rust | .Shell
+}
+
+priv fn allows_multiline_single_quote(mode: MajorMode) -> bool {
+    mode is .Shell | .Sql
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn is_unicode_ws(c: u32) -> bool {
+    c == 0xA0u32
+        || c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200Au32)
+        || c == 0x202Fu32
+        || c == 0x205Fu32
+        || c == 0x3000u32
+}
+
+priv fn is_hex_digit_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_open_delim(b: u8) -> bool {
+    b == '(' || b == '[' || b == '{'
+}
+
+priv fn is_close_delim(b: u8) -> bool {
+    b == ')' || b == ']' || b == '}'
+}
+
+priv fn matching_close(open: u8) -> u8 {
+    if open == '(' { ')' }
+    else if open == '[' { ']' }
+    else { '}' }
+}
+
+priv fn matching_open(close: u8) -> u8 {
+    if close == ')' { '(' }
+    else if close == ']' { '[' }
+    else { '{' }
+}
+
+/// Scans a C/Rust/Blood-style character literal starting at `pos` (`'...'`).
+/// Returns the exclusive end offset, or `.None` so Rust lifetimes like `'a` are not consumed.
+priv fn scan_char_literal(text: str, bs: [u8], pos: u64) -> Option<u64> {
+    let n = bs.len()
+    if pos + 2u64 >= n || bs[pos] != '\'' { return .None }
+    let b1 = bs[pos + 1u64]
+    if b1 == '\'' || b1 == '\n' { return .None }
+    if b1 == '\\' {
+        let p = pos + 2u64
+        if p >= n { return .None }
+        let esc = bs[p]
+        if esc == '\n' { return .None }
+        if esc == 'u' && p + 1u64 < n && bs[p + 1u64] == '{' {
+            let q = p + 2u64
+            let digits = 0u64
+            while q < n && is_hex_digit_byte(bs[q]) {
+                q += 1u64
+                digits += 1u64
+            }
+            if digits > 0u64 && q + 1u64 < n && bs[q] == '}' && bs[q + 1u64] == '\'' {
+                return .Some(q + 2u64)
+            }
+            return .None
+        }
+        if esc == 'x' {
+            let q = p + 1u64
+            let digits = 0u64
+            while q < n && digits < 2u64 && is_hex_digit_byte(bs[q]) {
+                q += 1u64
+                digits += 1u64
+            }
+            if digits > 0u64 && q < n && bs[q] == '\'' {
+                return .Some(q + 1u64)
+            }
+            return .None
+        }
+        if esc >= '0' && esc <= '7' {
+            let q = p
+            let digits = 0u64
+            while q < n && digits < 3u64 && bs[q] >= '0' && bs[q] <= '7' {
+                q += 1u64
+                digits += 1u64
+            }
+            if q < n && bs[q] == '\'' {
+                return .Some(q + 1u64)
+            }
+            return .None
+        }
+        let next = std.text.next_grapheme(text, p)
+        if next > p && next < n && bs[next] == '\'' {
+            return .Some(next + 1u64)
+        }
+        return .None
+    }
+    let next = std.text.next_grapheme(text, pos + 1u64)
+    if next > pos + 1u64 && next < n && bs[next] == '\'' {
+        .Some(next + 1u64)
+    } else {
+        .None
+    }
+}
+
+priv fn scan_quoted_string(
+    bs: [u8],
+    start: u64,
+    quote: u8,
+    allow_escape: bool,
+    allow_multiline: bool,
+    doubled_escape: bool,
+) -> Option<u64> {
+    let n = bs.len()
+    let i = start + 1u64
+    while i < n {
+        let b = bs[i]
+        if allow_escape && b == '\\' {
+            if i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            return .None
+        }
+        if b == quote {
+            if doubled_escape && i + 1u64 < n && bs[i + 1u64] == quote {
+                i += 2u64
+                continue
+            }
+            return .Some(i + 1u64)
+        }
+        if !allow_multiline && b == '\n' {
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn scan_triple_string(bs: [u8], start: u64, quote: u8) -> Option<u64> {
+    let n = bs.len()
+    let i = start + 3u64
+    while i < n {
+        let b = bs[i]
+        if b == '\\' {
+            if i + 1u64 < n {
+                i += 2u64
+                continue
+            }
+            return .None
+        }
+        if b == quote && i + 2u64 < n && bs[i + 1u64] == quote && bs[i + 2u64] == quote {
+            return .Some(i + 3u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn tokenize_sexp(text: str, mode: MajorMode, recognize_strings: bool) -> Vec<SexpTok> {
+    let bs: [u8] = text
+    let n = bs.len()
+    let toks = Vec.with_capacity<SexpTok>(64u64)
+    let pos = 0u64
+    while pos < n {
+        let b = bs[pos]
+        if b < 128u8 {
+            if is_ascii_ws(b) {
+                pos += 1u64
+                continue
+            }
+            // Line comments
+            if (b == '/' && pos + 1u64 < n && bs[pos + 1u64] == '/' && has_slash_slash_comments(mode))
+                || (b == '#' && has_hash_comments(mode))
+                || (b == '-' && pos + 1u64 < n && bs[pos + 1u64] == '-' && has_dash_dash_comments(mode)) {
+                let end = std.bytes.find_byte(bs, pos, n, '\n')
+                toks.push(SexpTok { start: pos, end, kind: .Comment, delim: 0u8 })
+                pos = end
+                continue
+            }
+            // Block comments
+            if b == '/' && pos + 1u64 < n && bs[pos + 1u64] == '*' && has_block_comments(mode) {
+                let nested = has_nested_block_comments(mode)
+                let depth = 1u64
+                let i = pos + 2u64
+                while i < n && depth > 0u64 {
+                    if nested && bs[i] == '/' && i + 1u64 < n && bs[i + 1u64] == '*' {
+                        depth += 1u64
+                        i += 2u64
+                    } else if bs[i] == '*' && i + 1u64 < n && bs[i + 1u64] == '/' {
+                        depth -= 1u64
+                        i += 2u64
+                    } else {
+                        i += 1u64
+                    }
+                }
+                toks.push(SexpTok { start: pos, end: i, kind: .Comment, delim: 0u8 })
+                pos = i
+                continue
+            }
+            // Double-quoted strings (including triple-quoted strings)
+            if recognize_strings && b == '"' {
+                if has_triple_double_strings(mode) && pos + 2u64 < n && bs[pos + 1u64] == '"' && bs[pos + 2u64] == '"' {
+                    if scan_triple_string(bs, pos, '"') is .Some(end) {
+                        toks.push(SexpTok { start: pos, end, kind: .String { qlen: 3u8 }, delim: '"' })
+                        pos = end
+                        continue
+                    }
+                    toks.push(SexpTok { start: pos, end: pos + 1u64, kind: .Punct, delim: '"' })
+                    pos += 1u64
+                    continue
+                }
+                if scan_quoted_string(bs, pos, '"', true, allows_multiline_double_quote(mode), false) is .Some(end) {
+                    toks.push(SexpTok { start: pos, end, kind: .String { qlen: 1u8 }, delim: '"' })
+                    pos = end
+                    continue
+                }
+                toks.push(SexpTok { start: pos, end: pos + 1u64, kind: .Punct, delim: '"' })
+                pos += 1u64
+                continue
+            }
+            // Single-quoted strings or character literals
+            if recognize_strings && b == '\'' {
+                if has_single_quote_strings(mode) {
+                    if (mode is .Python) && pos + 2u64 < n && bs[pos + 1u64] == '\'' && bs[pos + 2u64] == '\'' {
+                        if scan_triple_string(bs, pos, '\'') is .Some(end) {
+                            toks.push(SexpTok { start: pos, end, kind: .String { qlen: 3u8 }, delim: '\'' })
+                            pos = end
+                            continue
+                        }
+                        toks.push(SexpTok { start: pos, end: pos + 1u64, kind: .Punct, delim: '\'' })
+                        pos += 1u64
+                        continue
+                    }
+                    let allow_esc = !(mode is .Sql) && !(mode is .Shell)
+                    let doubled_esc = mode is .Sql
+                    if scan_quoted_string(bs, pos, '\'', allow_esc, allows_multiline_single_quote(mode), doubled_esc) is .Some(end) {
+                        toks.push(SexpTok { start: pos, end, kind: .String { qlen: 1u8 }, delim: '\'' })
+                        pos = end
+                        continue
+                    }
+                    toks.push(SexpTok { start: pos, end: pos + 1u64, kind: .Punct, delim: '\'' })
+                    pos += 1u64
+                    continue
+                }
+                if has_char_literals(mode) {
+                    if scan_char_literal(text, bs, pos) is .Some(end) {
+                        toks.push(SexpTok { start: pos, end, kind: .Atom, delim: 0u8 })
+                        pos = end
+                        continue
+                    }
+                }
+            }
+            // Backtick strings
+            if recognize_strings && b == '`' && has_backtick_strings(mode) {
+                let allow_esc = !(mode is .Sql)
+                if scan_quoted_string(bs, pos, '`', allow_esc, true, false) is .Some(end) {
+                    toks.push(SexpTok { start: pos, end, kind: .String { qlen: 1u8 }, delim: '`' })
+                    pos = end
+                    continue
+                }
+                toks.push(SexpTok { start: pos, end: pos + 1u64, kind: .Punct, delim: '`' })
+                pos += 1u64
+                continue
+            }
+            // Balanced delimiters
+            if is_open_delim(b) {
+                toks.push(SexpTok { start: pos, end: pos + 1u64, kind: .Open, delim: b })
+                pos += 1u64
+                continue
+            }
+            if is_close_delim(b) {
+                toks.push(SexpTok { start: pos, end: pos + 1u64, kind: .Close, delim: b })
+                pos += 1u64
+                continue
+            }
+            // Atoms starting with ASCII word byte
+            if is_word_scalar(b.to_u32()) {
+                let start = pos
+                while pos < n {
+                    if !is_word_scalar(text.scalar_at(pos)) { break }
+                    let next = std.text.next_grapheme(text, pos)
+                    if next <= pos { break }
+                    pos = next
+                }
+                toks.push(SexpTok { start, end: pos, kind: .Atom, delim: 0u8 })
+                continue
+            }
+            toks.push(SexpTok { start: pos, end: pos + 1u64, kind: .Punct, delim: b })
+            pos += 1u64
+        } else {
+            let c = text.scalar_at(pos)
+            let next = std.text.next_grapheme(text, pos)
+            if next <= pos { break }
+            if is_unicode_ws(c) {
+                pos = next
+                continue
+            }
+            if is_word_scalar(c) {
+                let start = pos
+                pos = next
+                while pos < n {
+                    if !is_word_scalar(text.scalar_at(pos)) { break }
+                    let step = std.text.next_grapheme(text, pos)
+                    if step <= pos { break }
+                    pos = step
+                }
+                toks.push(SexpTok { start, end: pos, kind: .Atom, delim: 0u8 })
+                continue
+            }
+            toks.push(SexpTok { start: pos, end: next, kind: .Punct, delim: 0u8 })
+            pos = next
+        }
+    }
+    toks
+}
+
+/// Binary searches for the smallest token index `i` such that `i == toks.len() || toks[i].end > at`.
+priv fn first_tok_ending_after(toks: Vec<SexpTok>, at: u64) -> u64 {
+    let lo = 0u64
+    let hi = toks.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if toks[mid].end <= at {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn match_open_forward(toks: Vec<SexpTok>, open_idx: u64) -> Option<u64> {
+    let stack = Vec.with_capacity<u8>(16u64)
+    stack.push(toks[open_idx].delim)
+    let j = open_idx + 1u64
+    let n = toks.len()
+    while j < n {
+        let t = toks[j]
+        match t.kind {
+            .Open => stack.push(t.delim),
+            .Close => {
+                if stack.len() == 0u64 { return .None }
+                let top = stack[stack.len() - 1u64]
+                if matching_close(top) != t.delim {
+                    return .None
+                }
+                let _ = stack.pop() ?? 0u8
+                if stack.len() == 0u64 {
+                    return .Some(t.end)
+                }
+            },
+            _ => (),
+        }
+        j += 1u64
+    }
+    .None
+}
+
+priv fn match_close_backward(toks: Vec<SexpTok>, close_idx: u64) -> Option<u64> {
+    let stack = Vec.with_capacity<u8>(16u64)
+    stack.push(toks[close_idx].delim)
+    let k = close_idx
+    while k > 0u64 {
+        k -= 1u64
+        let t = toks[k]
+        match t.kind {
+            .Close => stack.push(t.delim),
+            .Open => {
+                if stack.len() == 0u64 { return .None }
+                let top = stack[stack.len() - 1u64]
+                if matching_open(top) != t.delim {
+                    return .None
+                }
+                let _ = stack.pop() ?? 0u8
+                if stack.len() == 0u64 {
+                    return .Some(t.start)
+                }
+            },
+            _ => (),
+        }
+    }
+    .None
+}
+
+priv fn forward_sexp_with_mode(text: str, at: u64, mode: MajorMode, recognize_strings: bool) -> SexpMove {
+    let toks = tokenize_sexp(text, mode, recognize_strings)
+    let i = first_tok_ending_after(toks, at)
+    let n = toks.len()
+    if i >= n { return .NotFound }
+    if toks[i].start < at {
+        match toks[i].kind {
+            .Atom => return .Moved { offset: toks[i].end },
+            .String { qlen } => {
+                let inner_start = toks[i].start + qlen.to_u64()
+                let inner_end = toks[i].end.saturating_sub(qlen.to_u64())
+                if at < inner_start || at > inner_end {
+                    return .Moved { offset: toks[i].end }
+                }
+                if at >= inner_end {
+                    return .EndOfList
+                }
+                if !text.is_char_boundary(inner_start) || !text.is_char_boundary(inner_end) {
+                    return .Moved { offset: toks[i].end }
+                }
+                return match forward_sexp_with_mode(text[inner_start..inner_end], at - inner_start, .Text, false) {
+                    .Moved { offset } => .Moved { offset: inner_start + offset },
+                    .NotFound => .EndOfList,
+                    .Unbalanced => .Unbalanced,
+                    .EndOfList => .EndOfList,
+                }
+            },
+            _ => {
+                i += 1u64
+            },
+        }
+    }
+    while i < n {
+        let t = toks[i]
+        match t.kind {
+            .Comment | .Punct => i += 1u64,
+            .Atom | .String { .. } => return .Moved { offset: t.end },
+            .Open => match match_open_forward(toks, i) {
+                .Some(off) => return .Moved { offset: off },
+                .None => return .Unbalanced,
+            },
+            .Close => return .EndOfList,
+        }
+    }
+    .NotFound
+}
+
+priv fn backward_sexp_with_mode(text: str, at: u64, mode: MajorMode, recognize_strings: bool) -> SexpMove {
+    let toks = tokenize_sexp(text, mode, recognize_strings)
+    let idx = first_tok_ending_after(toks, at)
+    let n = toks.len()
+    if idx < n && toks[idx].start < at {
+        match toks[idx].kind {
+            .Atom => return .Moved { offset: toks[idx].start },
+            .String { qlen } => {
+                let inner_start = toks[idx].start + qlen.to_u64()
+                let inner_end = toks[idx].end.saturating_sub(qlen.to_u64())
+                if at < inner_start || at > inner_end {
+                    return .Moved { offset: toks[idx].start }
+                }
+                if at <= inner_start {
+                    return .EndOfList
+                }
+                if !text.is_char_boundary(inner_start) || !text.is_char_boundary(inner_end) {
+                    return .Moved { offset: toks[idx].start }
+                }
+                return match backward_sexp_with_mode(text[inner_start..inner_end], at - inner_start, .Text, false) {
+                    .Moved { offset } => .Moved { offset: inner_start + offset },
+                    .NotFound => .EndOfList,
+                    .Unbalanced => .Unbalanced,
+                    .EndOfList => .EndOfList,
+                }
+            },
+            _ => (),
+        }
+    }
+    let j = idx
+    while j > 0u64 {
+        j -= 1u64
+        let t = toks[j]
+        match t.kind {
+            .Comment | .Punct => continue,
+            .Atom | .String { .. } => return .Moved { offset: t.start },
+            .Close => match match_close_backward(toks, j) {
+                .Some(off) => return .Moved { offset: off },
+                .None => return .Unbalanced,
+            },
+            .Open => return .EndOfList,
+        }
+    }
+    .NotFound
+}
+
+priv fn forward_sexp_offset(text: str, at: u64, mode: MajorMode) -> SexpMove {
+    forward_sexp_with_mode(text, clamp_char_offset(text, at), mode, true)
+}
+
+priv fn backward_sexp_offset(text: str, at: u64, mode: MajorMode) -> SexpMove {
+    backward_sexp_with_mode(text, clamp_char_offset(text, at), mode, true)
+}
+
+priv fn sexp_line_bounds(text: str, line_starts: Vec<u64>, line: u64) -> (u64, u64) {
+    let total = line_starts.len()
+    if total == 0u64 { return (0u64, 0u64) }
+    let idx = if line >= total { total - 1u64 } else { line }
+    let start = line_starts[idx]
+    let end = if idx + 1u64 < total {
+        line_starts[idx + 1u64].saturating_sub(1u64)
+    } else {
+        text.len()
+    }
+    (start, end)
+}
+
+priv fn sexp_line_of_offset(line_starts: Vec<u64>, off: u64) -> u64 {
+    let total = line_starts.len()
+    if total <= 1u64 { return 0u64 }
+    let lo = 0u64
+    let hi = total
+    while lo + 1u64 < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if line_starts[mid] <= off {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+priv fn starts_in_comment_or_string(toks: Vec<SexpTok>, off: u64) -> bool {
+    let idx = first_tok_ending_after(toks, off)
+    if idx >= toks.len() { return false }
+    toks[idx].start <= off && (toks[idx].kind is .Comment | .String { .. })
+}
+
+priv fn is_ascii_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ascii_ident_char(b: u8) -> bool {
+    is_ascii_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn leading_ascii_word(s: str) -> str {
+    let bs: [u8] = s
+    let i = 0u64
+    while i < bs.len() && is_ascii_ident_char(bs[i]) {
+        i += 1u64
+    }
+    s[0u64..i]
+}
+
+priv fn skip_hws(s: str, start: u64) -> u64 {
+    let bs: [u8] = s
+    let i = start
+    while i < bs.len() && is_ws_byte(bs[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn has_kw_ws(s: str, kw: str) -> bool {
+    let bs: [u8] = s
+    let klen = kw.len()
+    if bs.len() <= klen { return false }
+    s[0u64..klen] == kw && is_ws_byte(bs[klen])
+}
+
+priv fn is_blood_mod(w: str) -> bool {
+    w == "pub" || w == "priv" || w == "extern" || w == "async" || w == "unsafe" || w == "const"
+}
+
+priv fn strip_blood_mods(s: str) -> str {
+    let pos = 0u64
+    while pos < s.len() {
+        let rest = s[pos..s.len()]
+        let w = leading_ascii_word(rest)
+        if w.len() == 0u64 || !is_blood_mod(w) { break }
+        let after = skip_hws(s, pos + w.len())
+        if after == pos + w.len() { break }
+        pos = after
+    }
+    s[pos..s.len()]
+}
+
+priv fn is_rust_mod(w: str) -> bool {
+    w == "pub" || w == "default" || w == "async" || w == "unsafe" || w == "const" || w == "extern"
+}
+
+priv fn strip_rust_mods(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let pos = 0u64
+    while pos < n {
+        let w = leading_ascii_word(s[pos..n])
+        if w.len() == 0u64 || !is_rust_mod(w) { break }
+        let p = pos + w.len()
+        if w == "pub" && p < n && bs[p] == '(' {
+            let depth = 1u64
+            p += 1u64
+            while p < n && depth > 0u64 {
+                if bs[p] == '(' { depth += 1u64 }
+                else if bs[p] == ')' { depth -= 1u64 }
+                p += 1u64
+            }
+        }
+        let after = skip_hws(s, p)
+        if w == "extern" && after < n && bs[after] == '"' {
+            let q = after + 1u64
+            while q < n && bs[q] != '"' {
+                if bs[q] == '\\' && q + 1u64 < n { q += 2u64 } else { q += 1u64 }
+            }
+            if q < n { q += 1u64 }
+            after = skip_hws(s, q)
+        }
+        if after == pos + w.len() { break }
+        pos = after
+    }
+    s[pos..n]
+}
+
+priv fn is_jsts_mod(w: str) -> bool {
+    w == "export" || w == "default" || w == "declare" || w == "async"
+        || w == "abstract" || w == "public" || w == "private" || w == "protected"
+        || w == "static" || w == "override"
+}
+
+priv fn strip_jsts_mods(s: str) -> str {
+    let pos = 0u64
+    while pos < s.len() {
+        let w = leading_ascii_word(s[pos..s.len()])
+        if w.len() == 0u64 || !is_jsts_mod(w) { break }
+        let after = skip_hws(s, pos + w.len())
+        if after == pos + w.len() { break }
+        pos = after
+    }
+    s[pos..s.len()]
+}
+
+priv fn is_swift_mod(w: str) -> bool {
+    w == "public" || w == "private" || w == "fileprivate" || w == "internal"
+        || w == "open" || w == "final" || w == "static" || w == "override"
+        || w == "mutating" || w == "nonmutating" || w == "indirect"
+        || w == "convenience" || w == "required" || w == "async" || w == "nonisolated"
+}
+
+priv fn strip_swift_mods(s: str) -> str {
+    let pos = 0u64
+    while pos < s.len() {
+        let w = leading_ascii_word(s[pos..s.len()])
+        if w.len() == 0u64 || !is_swift_mod(w) { break }
+        let after = skip_hws(s, pos + w.len())
+        if after == pos + w.len() { break }
+        pos = after
+    }
+    s[pos..s.len()]
+}
+
+priv fn is_kotlin_mod(w: str) -> bool {
+    w == "public" || w == "private" || w == "protected" || w == "internal"
+        || w == "override" || w == "open" || w == "abstract" || w == "final"
+        || w == "suspend" || w == "inline" || w == "noinline" || w == "crossinline"
+        || w == "tailrec" || w == "operator" || w == "infix" || w == "external"
+        || w == "data" || w == "sealed" || w == "inner" || w == "enum"
+        || w == "annotation" || w == "value" || w == "actual" || w == "expect"
+        || w == "companion"
+}
+
+priv fn strip_kotlin_mods(s: str) -> str {
+    let pos = 0u64
+    while pos < s.len() {
+        let w = leading_ascii_word(s[pos..s.len()])
+        if w.len() == 0u64 || !is_kotlin_mod(w) { break }
+        let after = skip_hws(s, pos + w.len())
+        if after == pos + w.len() { break }
+        pos = after
+    }
+    s[pos..s.len()]
+}
+
+priv fn is_fundamental_mod(w: str) -> bool {
+    w == "pub" || w == "priv" || w == "export" || w == "async" || w == "static"
+}
+
+priv fn strip_fundamental_mods(s: str) -> str {
+    let pos = 0u64
+    while pos < s.len() {
+        let w = leading_ascii_word(s[pos..s.len()])
+        if w.len() == 0u64 || !is_fundamental_mod(w) { break }
+        let after = skip_hws(s, pos + w.len())
+        if after == pos + w.len() { break }
+        pos = after
+    }
+    s[pos..s.len()]
+}
+
+priv fn trim_end_hws(s: str) -> str {
+    let bs: [u8] = s
+    let end = bs.len()
+    while end > 0u64 && is_ws_byte(bs[end - 1u64]) {
+        end -= 1u64
+    }
+    s[0u64..end]
+}
+
+priv fn ends_with_semicolon(s: str) -> bool {
+    let t = trim_end_hws(s)
+    let bs: [u8] = t
+    bs.len() > 0u64 && bs[bs.len() - 1u64] == ';'
+}
+
+priv fn is_cpp_control_kw(w: str) -> bool {
+    w == "if" || w == "for" || w == "while" || w == "switch"
+        || w == "else" || w == "do" || w == "return" || w == "case"
+        || w == "default" || w == "goto"
+}
+
+priv fn next_line_starts_with_brace(text: str, line_starts: Vec<u64>, toks: Vec<SexpTok>, ln: u64) -> bool {
+    if ln + 1u64 >= line_starts.len() { return false }
+    let (nls, nle) = sexp_line_bounds(text, line_starts, ln + 1u64)
+    if nls >= nle { return false }
+    let bs: [u8] = text
+    bs[nls] == '{' && !starts_in_comment_or_string(toks, nls)
+}
+
+priv fn is_cpp_sig_header(text: str, line_starts: Vec<u64>, toks: Vec<SexpTok>, ln: u64) -> bool {
+    let (ls, le) = sexp_line_bounds(text, line_starts, ln)
+    let line = text[ls..le]
+    let bs: [u8] = line
+    if bs.len() == 0u64 || is_ws_byte(bs[0u64]) { return false }
+    if starts_in_comment_or_string(toks, ls) { return false }
+    if bs[0u64] == '#' || ends_with_semicolon(line) { return false }
+    if has_kw_ws(line, "struct") || has_kw_ws(line, "class") || has_kw_ws(line, "union")
+        || has_kw_ws(line, "enum") || has_kw_ws(line, "namespace") {
+        return true
+    }
+    if !is_ascii_ident_start(bs[0u64]) { return false }
+    let first = leading_ascii_word(line)
+    if is_cpp_control_kw(first) { return false }
+    if std.bytes.find_byte(bs, 0u64, bs.len(), '(') >= bs.len() { return false }
+    std.bytes.find_byte(bs, 0u64, bs.len(), '{') < bs.len()
+        || next_line_starts_with_brace(text, line_starts, toks, ln)
+}
+
+priv fn is_shell_func_def(s: str) -> bool {
+    if has_kw_ws(s, "function") { return true }
+    let bs: [u8] = s
+    if bs.len() == 0u64 || !is_ascii_ident_start(bs[0u64]) { return false }
+    let i = 1u64
+    while i < bs.len() && (is_ascii_ident_char(bs[i]) || bs[i] == '-') {
+        i += 1u64
+    }
+    let p = skip_hws(s, i)
+    p + 1u64 < bs.len() && bs[p] == '(' && bs[p + 1u64] == ')'
+}
+
+priv fn is_col0_atx_heading(line: str) -> bool {
+    let bs: [u8] = line
+    let n = bs.len()
+    let i = 0u64
+    while i < n && i < 6u64 && bs[i] == '#' {
+        i += 1u64
+    }
+    i >= 1u64 && i <= 6u64 && i < n && is_ws_byte(bs[i])
+}
+
+priv fn is_defun_header_line(text: str, line_starts: Vec<u64>, toks: Vec<SexpTok>, ln: u64, mode: MajorMode) -> bool {
+    let (ls, le) = sexp_line_bounds(text, line_starts, ln)
+    let line = text[ls..le]
+    let indent = leading_ws_end(line)
+    if indent >= line.len() { return false }
+    let trimmed = line[indent..line.len()]
+    if starts_in_comment_or_string(toks, ls + indent) { return false }
+    let tbs: [u8] = trimmed
+    match mode {
+        .Blood => {
+            let core = strip_blood_mods(trimmed)
+            if has_kw_ws(core, "fn") { return true }
+            if indent != 0u64 { return false }
+            if has_kw_ws(core, "struct") || has_kw_ws(core, "enum") || has_kw_ws(core, "trait")
+                || has_kw_ws(core, "impl") || has_kw_ws(core, "layer") || has_kw_ws(core, "service") {
+                return true
+            }
+            if has_kw_ws(core, "test") { return true }
+            let cbs: [u8] = core
+            cbs.len() > 4u64 && core[0u64..4u64] == "test" && cbs[4u64] == '"'
+        },
+        .Rust => {
+            let core = strip_rust_mods(trimmed)
+            has_kw_ws(core, "fn") || has_kw_ws(core, "struct") || has_kw_ws(core, "enum")
+                || has_kw_ws(core, "trait") || has_kw_ws(core, "impl") || has_kw_ws(core, "mod")
+                || has_kw_ws(core, "union") || has_kw_ws(core, "macro_rules!")
+        },
+        .Python => {
+            if has_kw_ws(trimmed, "def") || has_kw_ws(trimmed, "class") { return true }
+            if has_kw_ws(trimmed, "async") {
+                let after = skip_hws(trimmed, 5u64)
+                return has_kw_ws(trimmed[after..trimmed.len()], "def")
+            }
+            false
+        },
+        .JsTs => {
+            let core = strip_jsts_mods(trimmed)
+            let cbs: [u8] = core
+            if cbs.len() > 8u64 && core[0u64..8u64] == "function" {
+                let ch = cbs[8u64]
+                if is_ws_byte(ch) || ch == '*' || ch == '(' { return true }
+            }
+            if has_kw_ws(core, "class") || has_kw_ws(core, "interface")
+                || has_kw_ws(core, "enum") || has_kw_ws(core, "namespace") {
+                return true
+            }
+            if indent != 0u64 { return false }
+            if has_kw_ws(core, "type") { return true }
+            if has_kw_ws(core, "const") || has_kw_ws(core, "let") || has_kw_ws(core, "var") {
+                return std.text.contains(core, "=>") && std.text.contains(core, "{")
+            }
+            false
+        },
+        .Cpp => {
+            if indent != 0u64 { return false }
+            if is_cpp_sig_header(text, line_starts, toks, ln) { return true }
+            tbs[0u64] == '{' && (ln == 0u64 || !is_cpp_sig_header(text, line_starts, toks, ln - 1u64))
+        },
+        .Shell => is_shell_func_def(trimmed),
+        .Swift => {
+            let core = strip_swift_mods(trimmed)
+            if has_kw_ws(core, "func") || has_kw_ws(core, "struct") || has_kw_ws(core, "class")
+                || has_kw_ws(core, "enum") || has_kw_ws(core, "protocol") || has_kw_ws(core, "extension")
+                || has_kw_ws(core, "actor") {
+                return true
+            }
+            if core.starts_with("init(") || core.starts_with("init?(") || core.starts_with("init!(") {
+                return true
+            }
+            let cbs: [u8] = core
+            if core.starts_with("deinit") {
+                return cbs.len() == 6u64 || is_ws_byte(cbs[6u64]) || cbs[6u64] == '{'
+            }
+            false
+        },
+        .Kotlin => {
+            let core = strip_kotlin_mods(trimmed)
+            has_kw_ws(core, "fun") || has_kw_ws(core, "class")
+                || has_kw_ws(core, "interface") || has_kw_ws(core, "object")
+        },
+        .Sql => {
+            if indent != 0u64 || tbs.len() <= 6u64 { return false }
+            lower_str_ascii(trimmed[0u64..6u64]) == "create" && is_ws_byte(tbs[6u64])
+        },
+        .Diff => indent == 0u64 && (trimmed.starts_with("diff ") || trimmed.starts_with("@@ ")),
+        .Json | .Config | .Text => indent == 0u64 && is_open_delim(tbs[0u64]),
+        .Markdown => false,
+        .Fundamental => {
+            if indent != 0u64 { return false }
+            if is_open_delim(tbs[0u64]) { return true }
+            let core = strip_fundamental_mods(trimmed)
+            has_kw_ws(core, "fn") || has_kw_ws(core, "func") || has_kw_ws(core, "function")
+                || has_kw_ws(core, "def") || has_kw_ws(core, "class") || has_kw_ws(core, "struct")
+                || has_kw_ws(core, "enum") || has_kw_ws(core, "impl") || has_kw_ws(core, "trait")
+        },
+    }
+}
+
+priv fn markdown_beginning_of_defun(text: str, line_starts: Vec<u64>, at: u64, cur_line: u64) -> u64 {
+    let fence: Option<(u8, u64)> = .None
+    let last_prev = 0u64
+    let cur_is_heading = false
+    for ln in 0..=cur_line {
+        let (ls, le) = sexp_line_bounds(text, line_starts, ln)
+        let line = text[ls..le]
+        match fence {
+            .Some((fc, fl)) => {
+                if is_closing_fence(line, fc, fl) {
+                    fence = .None
+                }
+            },
+            .None => {
+                if parse_fence(line) is .Some(opened) {
+                    fence = .Some(opened)
+                } else if is_col0_atx_heading(line) {
+                    if ln < cur_line {
+                        last_prev = ls
+                    } else {
+                        cur_is_heading = true
+                    }
+                }
+            },
+        }
+    }
+    if cur_is_heading && at > line_starts[cur_line] {
+        line_starts[cur_line]
+    } else {
+        last_prev
+    }
+}
+
+priv fn beginning_of_defun_offset(text: str, line_starts: Vec<u64>, at: u64, mode: MajorMode) -> u64 {
+    let clamped = clamp_char_offset(text, at)
+    let cur_line = sexp_line_of_offset(line_starts, clamped)
+    if mode is .Markdown {
+        return markdown_beginning_of_defun(text, line_starts, clamped, cur_line)
+    }
+    let toks = tokenize_sexp(text, mode, true)
+    if clamped > line_starts[cur_line] && is_defun_header_line(text, line_starts, toks, cur_line, mode) {
+        return line_starts[cur_line]
+    }
+    let ln = cur_line
+    while ln > 0u64 {
+        ln -= 1u64
+        if is_defun_header_line(text, line_starts, toks, ln, mode) {
+            return line_starts[ln]
+        }
+    }
+    0u64
+}
+
+/// Moves caret forward across one balanced expression (`C-M-f` / `forward-sexp`).
+pub fn Buffer.move_forward_sexp(mut b: Buffer) -> SexpMove {
+    b.sync()
+    let res = forward_sexp_offset(b.cache, b.caret, b.major_mode)
+    if res is .Moved { offset } {
+        b.caret = clamp_char_offset(b.cache, offset)
+        b.goal_col = .None
+        b.recenter_phase = 0u8
+    }
+    res
+}
+
+/// Moves caret backward across one balanced expression (`C-M-b` / `backward-sexp`).
+pub fn Buffer.move_backward_sexp(mut b: Buffer) -> SexpMove {
+    b.sync()
+    let res = backward_sexp_offset(b.cache, b.caret, b.major_mode)
+    if res is .Moved { offset } {
+        b.caret = clamp_char_offset(b.cache, offset)
+        b.goal_col = .None
+        b.recenter_phase = 0u8
+    }
+    res
+}
+
+/// Moves caret backward to the start of the enclosing definition (`C-M-a` / `beginning-of-defun`).
+pub fn Buffer.move_beginning_of_defun(mut b: Buffer) {
+    b.sync()
+    let target = beginning_of_defun_offset(b.cache, b.line_starts, b.caret, b.major_mode)
+    b.caret = clamp_char_offset(b.cache, target)
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+}

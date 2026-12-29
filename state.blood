@@ -138,6 +138,23 @@ priv fn is_alt(code: u32, key: u32, mods: u8, letter: u32) -> bool {
     m == terminal.MOD_ALT && key_matches_letter(code, key, letter)
 }
 
+priv fn is_ctrl_alt(code: u32, key: u32, mods: u8, letter: u32) -> bool {
+    let m = mod_bits(mods)
+    m == (terminal.MOD_CTRL | terminal.MOD_ALT) && key_matches_letter(code, key, letter)
+}
+
+priv fn report_sexp_move(mut s: EditorState, res: SexpMove) {
+    match res {
+        .Moved { .. } => {
+            s.status_msg = ""
+            s.status_is_err = false
+        },
+        .Unbalanced => s.set_status("Unbalanced parentheses", true),
+        .EndOfList => s.set_status("Containing expression ends prematurely", false),
+        .NotFound => (),
+    }
+}
+
 priv fn is_ctrl_space(code: u32, key: u32, mods: u8) -> bool {
     let m = mod_bits(mods)
     let is_sp = code == 32u32 || code == '@' || (code == 0u32 && key == 32u32) || key == '@'
@@ -1503,6 +1520,28 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             s.set_status(if s.show_hl_line { "Highlight line mode on" } else { "Highlight line mode off" }, false)
             .Redraw
         },
+        .ForwardSexp => {
+            let res = s.buffers[s.active].move_forward_sexp()
+            report_sexp_move(mut s, res)
+            s.last_was_kill = false
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            .Redraw
+        },
+        .BackwardSexp => {
+            let res = s.buffers[s.active].move_backward_sexp()
+            report_sexp_move(mut s, res)
+            s.last_was_kill = false
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            .Redraw
+        },
+        .BeginningOfDefun => {
+            s.buffers[s.active].move_beginning_of_defun()
+            s.status_msg = ""
+            s.status_is_err = false
+            s.last_was_kill = false
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            .Redraw
+        },
         .ExecuteExtendedCommand => { s.open_command_palette(); .Redraw },
         .KeyboardQuit => { cancel_all(mut s); .Redraw },
         .ForwardChar => { s.buffers[s.active].move_forward_char(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
@@ -1959,6 +1998,16 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         s.buffers[s.active].move_forward_word()
     } else if is_alt(code, key, mods, 'b') {
         s.buffers[s.active].move_backward_word()
+    } else if is_ctrl_alt(code, key, mods, 'f') {
+        let res = s.buffers[s.active].move_forward_sexp()
+        report_sexp_move(mut s, res)
+    } else if is_ctrl_alt(code, key, mods, 'b') {
+        let res = s.buffers[s.active].move_backward_sexp()
+        report_sexp_move(mut s, res)
+    } else if is_ctrl_alt(code, key, mods, 'a') {
+        s.buffers[s.active].move_beginning_of_defun()
+        s.status_msg = ""
+        s.status_is_err = false
     } else if is_ctrl(code, key, mods, 'v') || (code == terminal.KEY_PAGE_DOWN && m == 0u8) {
         s.buffers[s.active].move_page_down(eh, wm)
     } else if is_alt(code, key, mods, 'v') || (code == terminal.KEY_PAGE_UP && m == 0u8) {
@@ -2120,6 +2169,8 @@ pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mod
                 s.set_status("Quit", false)
                 .Redraw
             } else {
+                s.status_msg = ""
+                s.status_is_err = false
                 handle_normal_dispatch(mut s, code, key, mods | terminal.MOD_ALT)
             }
         },

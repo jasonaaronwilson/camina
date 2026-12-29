@@ -43,6 +43,9 @@ pub enum CommandId {
     ClipboardCopy,
     ClipboardPaste,
     HlLineMode,
+    ForwardSexp,
+    BackwardSexp,
+    BeginningOfDefun,
     ExecuteExtendedCommand,
     KeyboardQuit,
     ForwardChar,
@@ -67,7 +70,7 @@ pub enum CommandId {
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(39u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(42u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -107,6 +110,9 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 36u32, title: "clipboard-copy", hint: "Copy active region to system clipboard", shortcut: "", group: "Edit" })
     cmds.push(tui.CommandSpec { id: 37u32, title: "clipboard-paste", hint: "Paste from system clipboard at point", shortcut: "", group: "Edit" })
     cmds.push(tui.CommandSpec { id: 38u32, title: "hl-line-mode", hint: "Toggle current-line background highlight", shortcut: "", group: "View" })
+    cmds.push(tui.CommandSpec { id: 39u32, title: "forward-sexp", hint: "Move forward across one balanced expression", shortcut: "C-M-f", group: "Navigation" })
+    cmds.push(tui.CommandSpec { id: 40u32, title: "backward-sexp", hint: "Move backward across one balanced expression", shortcut: "C-M-b", group: "Navigation" })
+    cmds.push(tui.CommandSpec { id: 41u32, title: "beginning-of-defun", hint: "Move backward to start of enclosing definition", shortcut: "C-M-a", group: "Navigation" })
     cmds
 }
 
@@ -152,6 +158,9 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         36u32 => .Some(.ClipboardCopy),
         37u32 => .Some(.ClipboardPaste),
         38u32 => .Some(.HlLineMode),
+        39u32 => .Some(.ForwardSexp),
+        40u32 => .Some(.BackwardSexp),
+        41u32 => .Some(.BeginningOfDefun),
         _ => .None,
     }
 }
@@ -199,6 +208,9 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "clipboard-copy" => .Some(.ClipboardCopy),
         "clipboard-paste" => .Some(.ClipboardPaste),
         "hl-line-mode" | "toggle-hl-line" => .Some(.HlLineMode),
+        "forward-sexp" => .Some(.ForwardSexp),
+        "backward-sexp" => .Some(.BackwardSexp),
+        "beginning-of-defun" => .Some(.BeginningOfDefun),
         "execute-extended-command" | "command-palette" => .Some(.ExecuteExtendedCommand),
         "keyboard-quit" => .Some(.KeyboardQuit),
         "forward-char" => .Some(.ForwardChar),

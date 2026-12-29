@@ -848,6 +848,23 @@ pub fn Buffer.kill_word_backward(mut b: Buffer) -> Option<str> {
     if apply_replace(mut b, target, p, "") { .Some(killed) } else { .None }
 }
 
+/// Deletes all horizontal whitespace (`' '` and `'\t'`) around caret (`M-\`).
+pub fn Buffer.delete_horizontal_space(mut b: Buffer) -> bool {
+    b.sync()
+    let n = b.cache.len()
+    let bs: [u8] = b.cache
+    let lo = b.caret
+    while lo > 0u64 && (bs[lo - 1u64] == ' ' || bs[lo - 1u64] == '\t') {
+        lo -= 1u64
+    }
+    let hi = b.caret
+    while hi < n && (bs[hi] == ' ' || bs[hi] == '\t') {
+        hi += 1u64
+    }
+    if lo == hi { return false }
+    apply_replace(mut b, lo, hi, "")
+}
+
 /// Sets the Emacs mark at the current caret (`C-SPC`).
 pub fn Buffer.set_mark(mut b: Buffer) {
     b.sync()

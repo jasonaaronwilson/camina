@@ -1002,3 +1002,60 @@ pub fn Buffer.move_beginning_of_defun(mut b: Buffer) {
     b.goal_col = .None
     b.recenter_phase = 0u8
 }
+
+priv fn backward_up_list_offset(text: str, at: u64, mode: MajorMode) -> SexpMove {
+    let toks = tokenize_sexp(text, mode, true)
+    let k = first_tok_ending_after(toks, at)
+    let depth_stack = Vec.with_capacity<u8>(16u64)
+    while k > 0u64 {
+        k -= 1u64
+        let t = toks[k]
+        match t.kind {
+            .Close => depth_stack.push(t.delim),
+            .Open => {
+                if depth_stack.len() == 0u64 {
+                    return .Moved { offset: t.start }
+                }
+                let top = depth_stack[depth_stack.len() - 1u64]
+                if matching_open(top) != t.delim {
+                    return .Unbalanced
+                }
+                let _ = depth_stack.pop() ?? 0u8
+            },
+            _ => (),
+        }
+    }
+    .NotFound
+}
+
+/// Moves caret backward out of one level of enclosing delimiters (`C-M-u` / `backward-up-list`).
+pub fn Buffer.move_backward_up_list(mut b: Buffer) -> SexpMove {
+    b.sync()
+    let res = backward_up_list_offset(b.cache, b.caret, b.major_mode)
+    if res is .Moved { offset } {
+        b.caret = clamp_char_offset(b.cache, offset)
+        b.goal_col = .None
+        b.recenter_phase = 0u8
+    }
+    res
+}
+
+/// Kills the balanced expression following caret (`C-M-k` / `kill-sexp`).
+pub fn Buffer.kill_sexp(mut b: Buffer) -> (Option<str>, SexpMove) {
+    b.sync()
+    let p = b.caret
+    let res = forward_sexp_offset(b.cache, p, b.major_mode)
+    match res {
+        .Moved { offset } => {
+            let target = clamp_char_offset(b.cache, offset)
+            if target <= p { return (.None, .NotFound) }
+            let killed = b.cache[p..target].clone()
+            if apply_replace(mut b, p, target, "") {
+                (.Some(killed), res)
+            } else {
+                (.None, .NotFound)
+            }
+        },
+        _ => (.None, res),
+    }
+}

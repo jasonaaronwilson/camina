@@ -1792,6 +1792,33 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
             .Redraw
         },
+        .KillSexp => {
+            let (killed, res) = s.buffers[s.active].kill_sexp()
+            if move killed is .Some(k) {
+                record_kill(mut s, move k)
+                sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            } else {
+                s.last_was_kill = false
+                report_sexp_move(mut s, res)
+            }
+            .Redraw
+        },
+        .BackwardUpList => {
+            let res = s.buffers[s.active].move_backward_up_list()
+            report_sexp_move(mut s, res)
+            s.last_was_kill = false
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            .Redraw
+        },
+        .DeleteHorizontalSpace => {
+            if s.buffers[s.active].delete_horizontal_space() {
+                sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            }
+            s.last_was_kill = false
+            .Redraw
+        },
         .ExecuteExtendedCommand => { s.open_command_palette(); .Redraw },
         .KeyboardQuit => { cancel_all(mut s); .Redraw },
         .ForwardChar => { s.buffers[s.active].move_forward_char(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
@@ -2369,6 +2396,19 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         s.buffers[s.active].move_beginning_of_defun()
         s.status_msg = ""
         s.status_is_err = false
+    } else if is_ctrl_alt(code, key, mods, 'k') {
+        let (killed, res) = s.buffers[s.active].kill_sexp()
+        if move killed is .Some(k) {
+            is_kill = true
+            record_kill(mut s, move k)
+        } else {
+            report_sexp_move(mut s, res)
+        }
+    } else if is_ctrl_alt(code, key, mods, 'u') {
+        let res = s.buffers[s.active].move_backward_up_list()
+        report_sexp_move(mut s, res)
+    } else if code == '\\' && m == terminal.MOD_ALT {
+        let _ = s.buffers[s.active].delete_horizontal_space()
     } else if is_ctrl(code, key, mods, 'v') || (code == terminal.KEY_PAGE_DOWN && m == 0u8) {
         s.buffers[s.active].move_page_down(eh, wm)
     } else if is_alt(code, key, mods, 'v') || (code == terminal.KEY_PAGE_UP && m == 0u8) {

@@ -46,6 +46,9 @@ pub enum CommandId {
     ForwardSexp,
     BackwardSexp,
     BeginningOfDefun,
+    KillSexp,
+    BackwardUpList,
+    DeleteHorizontalSpace,
     ExecuteExtendedCommand,
     KeyboardQuit,
     ForwardChar,
@@ -70,7 +73,7 @@ pub enum CommandId {
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(42u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(45u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -113,6 +116,9 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 39u32, title: "forward-sexp", hint: "Move forward across one balanced expression", shortcut: "C-M-f", group: "Navigation" })
     cmds.push(tui.CommandSpec { id: 40u32, title: "backward-sexp", hint: "Move backward across one balanced expression", shortcut: "C-M-b", group: "Navigation" })
     cmds.push(tui.CommandSpec { id: 41u32, title: "beginning-of-defun", hint: "Move backward to start of enclosing definition", shortcut: "C-M-a", group: "Navigation" })
+    cmds.push(tui.CommandSpec { id: 42u32, title: "kill-sexp", hint: "Kill balanced expression following point", shortcut: "C-M-k", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 43u32, title: "backward-up-list", hint: "Move backward out of enclosing list", shortcut: "C-M-u", group: "Navigation" })
+    cmds.push(tui.CommandSpec { id: 44u32, title: "delete-horizontal-space", hint: "Delete spaces and tabs around point", shortcut: "M-\\", group: "Edit" })
     cmds
 }
 
@@ -161,6 +167,9 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         39u32 => .Some(.ForwardSexp),
         40u32 => .Some(.BackwardSexp),
         41u32 => .Some(.BeginningOfDefun),
+        42u32 => .Some(.KillSexp),
+        43u32 => .Some(.BackwardUpList),
+        44u32 => .Some(.DeleteHorizontalSpace),
         _ => .None,
     }
 }
@@ -211,6 +220,9 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "forward-sexp" => .Some(.ForwardSexp),
         "backward-sexp" => .Some(.BackwardSexp),
         "beginning-of-defun" => .Some(.BeginningOfDefun),
+        "kill-sexp" => .Some(.KillSexp),
+        "backward-up-list" => .Some(.BackwardUpList),
+        "delete-horizontal-space" => .Some(.DeleteHorizontalSpace),
         "execute-extended-command" | "command-palette" => .Some(.ExecuteExtendedCommand),
         "keyboard-quit" => .Some(.KeyboardQuit),
         "forward-char" => .Some(.ForwardChar),

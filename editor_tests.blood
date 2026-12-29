@@ -2639,3 +2639,79 @@ test "wide FindFile popup shows parent entries and non-nested buffer dirs with q
         assert s2.file_buffer_dirs[0u64] == "/home/alice/src/emax"
     }
 }
+
+test "C-M-k kill-sexp C-M-u backward-up-list and M-backslash delete-horizontal-space" {
+    assert command_from_name("kill-sexp") == .Some(.KillSexp)
+    assert command_from_name("backward-up-list") == .Some(.BackwardUpList)
+    assert command_from_name("delete-horizontal-space") == .Some(.DeleteHorizontalSpace)
+
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+        let s = EditorState.new()
+        s.buffers[0u64] = Buffer.new(1u64, "ops.blood", .None, "fn f() { let x = (1 + (2 * 3)) + foo }")
+
+        // C-M-k kills balanced list and consecutive C-M-k appends to kill ring
+        let .Some(pos_paren) = s.buffers[0u64].search_forward("(1 +", 0u64) else {
+            std.test.fail_msg("missing (1 +")
+            return
+        }
+        s.buffers[0u64].caret = pos_paren
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL | terminal.MOD_ALT)
+        assert s.kill_ring == "(1 + (2 * 3))"
+        assert buffer_text_str(mut s.buffers[0u64]) == "fn f() { let x =  + foo }"
+        // Consecutive C-M-k kills " +" (Punct skipped, wait: forward_sexp skips + and kills foo -> " + foo")
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL | terminal.MOD_ALT)
+        assert buffer_text_str(mut s.buffers[0u64]) == "fn f() { let x =  }"
+        assert s.kill_ring == "(1 + (2 * 3)) + foo"
+
+        // C-M-u walks backward out of nested delimiters one level at a time
+        s.buffers[0u64] = Buffer.new(2u64, "up.blood", .None, "(a [b {c (d) \"e\"} f] g)")
+        let .Some(pos_f) = s.buffers[0u64].search_forward("f]", 0u64) else {
+            std.test.fail_msg("missing f]")
+            return
+        }
+        s.buffers[0u64].caret = pos_f
+        let _ = press_key(mut s, 'u', terminal.MOD_CTRL | terminal.MOD_ALT)
+        assert s.buffers[0u64].caret == 3u64
+        // ESC C-u also triggers backward-up-list
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        let _ = press_key(mut s, 'u', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 0u64
+        // Already at top level: caret stays at 0
+        let _ = press_key(mut s, 'u', terminal.MOD_CTRL | terminal.MOD_ALT)
+        assert s.buffers[0u64].caret == 0u64
+
+        // C-M-u from inside a string skips the string and jumps to enclosing list
+        let .Some(pos_e) = s.buffers[0u64].search_forward("e\"", 0u64) else {
+            std.test.fail_msg("missing e")
+            return
+        }
+        s.buffers[0u64].caret = pos_e
+        let _ = press_key(mut s, 'u', terminal.MOD_CTRL | terminal.MOD_ALT)
+        assert s.buffers[0u64].caret == 6u64
+
+        // M-\ deletes spaces and tabs around point without crossing newlines
+        s.buffers[0u64] = Buffer.new(3u64, "ws.txt", .None, "foo \t  bar\n   baz")
+        s.buffers[0u64].caret = 5u64
+        let _ = press_key(mut s, '\\', terminal.MOD_ALT)
+        assert buffer_text_str(mut s.buffers[0u64]) == "foobar\n   baz"
+        assert s.buffers[0u64].caret == 3u64
+
+        // ESC \ deletes leading indentation before baz without touching the preceding newline
+        let .Some(pos_baz) = s.buffers[0u64].search_forward("baz", 0u64) else {
+            std.test.fail_msg("missing baz")
+            return
+        }
+        s.buffers[0u64].caret = pos_baz
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        let _ = press_key(mut s, '\\', 0u8)
+        assert buffer_text_str(mut s.buffers[0u64]) == "foobar\nbaz"
+        assert s.buffers[0u64].caret == 7u64
+
+        // Unbalanced C-M-k leaves text intact and reports error
+        s.buffers[0u64] = Buffer.new(4u64, "bad.blood", .None, "(unclosed")
+        s.buffers[0u64].caret = 0u64
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL | terminal.MOD_ALT)
+        assert buffer_text_str(mut s.buffers[0u64]) == "(unclosed"
+        assert s.status_is_err
+    }
+}

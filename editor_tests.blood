@@ -1850,3 +1850,62 @@ test "gutter tilde defaults to off and toggles via gutter_tilde config option" {
         assert !app.contains("~")
     }
 }
+
+test "modeline aligns right of gutter avoids redundant names uses ~/ and elides long paths" {
+    // Home path shortening
+    assert shorten_home_path("/home/alice/src/emax/README.md", .Some("/home/alice")) == "~/src/emax/README.md"
+    assert shorten_home_path("/home/alice", .Some("/home/alice/")) == "~"
+    assert shorten_home_path("/home/alice2/foo.txt", .Some("/home/alice")) == "/home/alice2/foo.txt"
+    assert shorten_home_path("/etc/hosts", .Some("/")) == "/etc/hosts"
+    assert shorten_home_path("README.md", .Some("/home/alice")) == "README.md"
+
+    // Front elision
+    assert elide_path_front("~/src/view.blood", 30u64, .Unicode) == "~/src/view.blood"
+    assert elide_path_front("/very/deep/nested/repo/src/view.blood", 23u64, .Unicode) == ".../repo/src/view.blood"
+    let elided_file = elide_path_front("supercalifragilisticexpialidocious.blood", 16u64, .Unicode)
+    assert std.text.starts_with(elided_file, "...")
+    assert ui.tokens.str_width_with(elided_file, .Unicode) <= 16u64
+
+    // Render alignment, non-redundancy, long-path elision, and unnamed fallback
+    let s = EditorState.new()
+    s.viewport_cols = 80u16
+    s.viewport_rows = 24u16
+    s.set_home_dir(.Some("/home/alice"))
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+
+    // Unnamed buffer (*scratch*) aligns right of gutter_w == 4
+    draw_and_audit(mut app, mut s, "modeline-scratch")
+    assert std.text.starts_with(app.row(22u64), "    - *scratch*")
+
+    // File under $HOME shows ~/src/emax/README.md once, aligned with gutter_w 4 -> 5 -> 0
+    s.buffers[0u64] = Buffer.new(1u64, "README.md", .Some("/home/alice/src/emax/README.md"), "# hi\n")
+    draw_and_audit(mut app, mut s, "modeline-home-g4")
+    assert std.text.starts_with(app.row(22u64), "    - ~/src/emax/README.md")
+    assert !std.text.contains(app.row(22u64), "README.md ~")
+    assert !std.text.contains(app.row(22u64), "README.md README.md")
+
+    let marks = Vec.filled<GitLineMark>(2u64, .None)
+    marks[0u64] = .Added
+    s.buffers[0u64].set_git_marks(move marks)
+    draw_and_audit(mut app, mut s, "modeline-home-g5")
+    assert std.text.starts_with(app.row(22u64), "     - ~/src/emax/README.md")
+
+    s.buffers[0u64].clear_git_marks()
+    s.show_line_numbers = false
+    draw_and_audit(mut app, mut s, "modeline-home-g0")
+    assert std.text.starts_with(app.row(22u64), "- ~/src/emax/README.md")
+
+    // Very long path elides leading segments while preserving filename and right metadata
+    s.show_line_numbers = true
+    s.buffers[0u64] = Buffer.new(
+        1u64,
+        "callback.blood",
+        .Some("/home/alice/projects/organization/backend/services/authentication/handlers/callback.blood"),
+        "namespace auth\n",
+    )
+    draw_and_audit(mut app, mut s, "modeline-long-path")
+    let long_row = app.row(22u64)
+    assert std.text.contains(long_row, "...")
+    assert std.text.contains(long_row, "callback.blood")
+    assert std.text.contains(long_row, "Ln 1, Col 1")
+}

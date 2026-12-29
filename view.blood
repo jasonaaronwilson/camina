@@ -421,6 +421,57 @@ priv fn draw_inactive_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: 
     }
 }
 
+/// Shortens `path` to `~/...` when it lives under `home_dir`.
+pub fn shorten_home_path(path: str, home_dir: Option<str>) -> str {
+    if home_dir is .Some(raw_h) {
+        let h = std.path.normalize(raw_h.trim())
+        if h.len() > 1u64 {
+            if path == h {
+                return "~"
+            }
+            let hlen = h.len()
+            if path.len() > hlen && path.is_char_boundary(hlen) && path[0u64..hlen] == h {
+                let bs: [u8] = path
+                if bs[hlen] == '/' {
+                    return "~${path[hlen..path.len()]}"
+                }
+            }
+        }
+    }
+    path.clone()
+}
+
+/// Elides the leading portion of `path` with `...` so its display width fits within `max_cols`.
+pub fn elide_path_front(path: str, max_cols: u64, wm: ui.tokens.WidthMethod) -> str {
+    if ui.tokens.str_width_with(path, wm) <= max_cols {
+        return path.clone()
+    }
+    if max_cols == 0u64 {
+        return ""
+    }
+    if max_cols <= 3u64 {
+        return "..."[0u64..max_cols].clone()
+    }
+    let avail = max_cols - 3u64
+    let bs: [u8] = path
+    let n = bs.len()
+    for i in 0..n {
+        if bs[i] == '/' && path.is_char_boundary(i) {
+            let tail = path[i..n]
+            if tail.len() > 1u64 && ui.tokens.str_width_with(tail, wm) <= avail {
+                return "...${tail}"
+            }
+        }
+    }
+    let pos = 0u64
+    while pos < n && ui.tokens.str_width_with(path[pos..n], wm) > avail {
+        let next = std.text.next_grapheme(path, pos)
+        if next <= pos { break }
+        pos = next
+    }
+    "...${path[pos..n]}"
+}
+
 priv fn draw_modeline(
     mut s: EditorState,
     mut v: tui.View<Msg>,
@@ -431,7 +482,8 @@ priv fn draw_modeline(
     key: str,
 ) {
     let dirty = s.buffers[idx].is_dirty()
-    let (line, col) = s.buffers[idx].line_col_at(caret_off, s.width_method)
+    let wm = s.width_method
+    let (line, col) = s.buffers[idx].line_col_at(caret_off, wm)
     let total = s.buffers[idx].line_count()
     let pct = if total <= 1u64 { 100u64 } else { ((line + 1u64) * 100u64) / total }
     let has_mark = s.buffers[idx].mark is .Some(_)
@@ -448,25 +500,48 @@ priv fn draw_modeline(
     } else {
         ""
     }
-    let path_str = match s.buffers[idx].path {
-        .Some(p) => p,
-        .None => "",
+    let gutter_w = s.gutter_width_for(idx)
+    let vw = s.viewport_cols.to_u64()
+    let max_lp = if vw > 2u64 { vw - 2u64 } else { 0u64 }
+    let left_pad_u64 = std.num.min<u64>(std.num.min<u64>(gutter_w, max_lp), 255u64)
+    let pos_str = "Ln ${line + 1u64}, Col ${col + 1u64} (${pct}%)"
+    let mode_str = "(${lang})"
+    let inner_w = vw.saturating_sub(left_pad_u64 + 1u64)
+    let mark_extra = if is_active && has_mark { 7u64 } else { 0u64 }
+    let pfx_extra = if pfx.len() > 0u64 { ui.tokens.str_width_with(pfx, wm) + 1u64 } else { 0u64 }
+    let reserved_w = 1u64
+        + 6u64
+        + ui.tokens.str_width_with(pos_str, wm)
+        + ui.tokens.str_width_with(mode_str, wm)
+        + ui.tokens.str_width_with(eol, wm)
+        + 5u64
+        + mark_extra
+        + pfx_extra
+    let label_budget = if inner_w > reserved_w {
+        inner_w - reserved_w
+    } else {
+        std.num.min<u64>(inner_w.saturating_sub(2u64), 12u64)
+    }
+    let label = match s.buffers[idx].path {
+        .Some(p) => {
+            let short_p = shorten_home_path(p, s.home_dir)
+            elide_path_front(short_p, label_budget, wm)
+        },
+        .None => elide_path_front(s.buffers[idx].name, label_budget, wm),
     }
     let bg = if is_active { th.raised } else { th.sunken }
     let name_fg = if is_active { th.title.foreground } else { th.quiet.foreground }
     let name_attrs = if is_active { th.title.attributes } else { 0u16 }
     let pos_fg = if is_active { th.text.foreground } else { th.faint.foreground }
+    let pad = tui.Insets { left: left_pad_u64.to_u8(), right: 1u8 }
 
-    v.row_keyed(key, width: .Fill, height: .fixed(1u16), background: bg, padding: .x(1u8), gap: 1u8) { mut v =>
+    v.row_keyed(key, width: .Fill, height: .fixed(1u16), background: bg, padding: pad, gap: 1u8, clip: true) { mut v =>
         if dirty {
             v.text("*", foreground: th.warn.foreground, bold: is_active)
         } else {
             v.text("-", foreground: if is_active { th.ok.foreground } else { th.faint.foreground }, bold: is_active)
         }
-        v.text(s.buffers[idx].name, foreground: name_fg, attributes: name_attrs, bold: is_active)
-        if path_str.len() > 0u64 {
-            v.text_untrusted(path_str, foreground: if is_active { th.quiet.foreground } else { th.faint.foreground })
-        }
+        v.text_untrusted(label, foreground: name_fg, attributes: name_attrs, bold: is_active)
         if is_active && has_mark {
             v.text("[Mark]", foreground: th.accent.foreground, bold: true)
         }
@@ -474,8 +549,8 @@ priv fn draw_modeline(
         if pfx.len() > 0u64 {
             v.text(pfx, foreground: th.accent.foreground, bold: true)
         }
-        v.text("Ln ${line + 1u64}, Col ${col + 1u64} (${pct}%)", foreground: pos_fg)
-        v.text("(${lang})", foreground: if is_active { th.quiet.foreground } else { th.faint.foreground })
+        v.text(pos_str, foreground: pos_fg)
+        v.text(mode_str, foreground: if is_active { th.quiet.foreground } else { th.faint.foreground })
         v.text(eol, foreground: th.faint.foreground)
         v.text("UTF-8", foreground: th.faint.foreground)
     }

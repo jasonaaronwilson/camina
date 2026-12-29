@@ -102,6 +102,7 @@ pub struct EditorState {
     pub active_pane: ActivePane = .Top,
     pub other_pane: PaneView = PaneView {},
     pub config_path: Option<str> = .None,
+    pub home_dir: Option<str> = .None,
     pub theme_overrides: ThemeOverrides = ThemeOverrides.empty(),
     pub custom_bindings: Vec<CustomBinding> = [],
     priv last_git_cwd: Option<str> = .None,
@@ -269,6 +270,17 @@ pub fn EditorState.new() -> EditorState {
 pub fn EditorState.set_status(mut s: EditorState, move msg: str, is_err: bool) {
     s.status_msg = move msg
     s.status_is_err = is_err
+}
+
+/// Stores normalized `$HOME` for shortening file paths in the modeline.
+pub fn EditorState.set_home_dir(mut s: EditorState, home: Option<str>) {
+    s.home_dir = match home {
+        .Some(h) => {
+            let t = h.trim()
+            if t.len() == 0u64 { .None } else { .Some(std.path.normalize(t)) }
+        },
+        .None => .None,
+    }
 }
 
 /// Computes row bounds for the editor panes and modeline(s) inside the current viewport.

@@ -27,6 +27,7 @@ pub fn main() -> u8 {
                 let use_mouse = opts.mouse
                 let use_kitty = opts.kitty
                 let state = EditorState.new()
+                state.set_home_dir(home_dir_path())
                 let cfg_warn = apply_cli_options(mut state, opts, home_config_path())
                 if cfg_warn is .Some(msg) {
                     state.set_status(move msg, true)

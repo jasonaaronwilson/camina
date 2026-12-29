@@ -697,10 +697,17 @@ pub struct EmaxConfig {
     @std.Json(omit_empty) pub keybindings: Option<Map<str, Option<str>>> = .None,
 }
 
+/// Resolves normalized `$HOME`, if set and non-empty.
+pub fn home_dir_path() -> Option<str> needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
+    let trimmed = home.trim()
+    if trimmed.len() == 0u64 { return .None }
+    .Some(std.path.normalize(trimmed))
+}
+
 /// Resolves `$HOME/.emax.json`, if `HOME` is set and non-empty.
 pub fn home_config_path() -> Option<str> needs { std.sys.Env } {
-    let .Some(home) = std.sys.Env.var("HOME") else { return .None }
-    if home.trim().len() == 0u64 { return .None }
+    let .Some(home) = home_dir_path() else { return .None }
     .Some(std.path.join(home, ".emax.json"))
 }
 

@@ -1,0 +1,561 @@
+/// ANSI SGR color styling and simple line-edit stream processor for subprocess buffers
+/// (`*shell*`, `*compile*`, `*grep-find*`, `*Shell Command Output*`).
+///
+/// Intentionally NOT a full terminal emulator: preserves infinite scrollback while supporting
+/// SGR colors/attributes, `\r` carriage return, `\b` backspace, `ESC[K` erase-in-line,
+/// `ESC[C`/`D`/`G` horizontal cursor moves, and stripping unknown CSI/OSC sequences.
+namespace emax
+
+/// Resolved SGR text attributes for a span in an ANSI-styled buffer.
+@derive(Copy, std.Eq, std.Show)
+pub struct AnsiStyle {
+    pub fg: Option<ColorSpec> = .None,
+    pub bg: Option<ColorSpec> = .None,
+    pub bold: bool = false,
+    pub dim: bool = false,
+    pub italic: bool = false,
+    pub underline: bool = false,
+    pub reverse: bool = false,
+}
+
+pub fn AnsiStyle.default() -> AnsiStyle {
+    AnsiStyle {}
+}
+
+pub fn AnsiStyle.is_default(st: AnsiStyle) -> bool {
+    (st.fg is .None)
+        && (st.bg is .None)
+        && !st.bold
+        && !st.dim
+        && !st.italic
+        && !st.underline
+        && !st.reverse
+}
+
+/// Byte-range style span produced by `apply_ansi_chunk`.
+@derive(Copy, std.Eq, std.Show)
+pub struct AnsiSpan {
+    pub start: u64,
+    pub end: u64,
+    pub style: AnsiStyle,
+}
+
+/// Mutable state persisted across streaming subprocess output chunks.
+pub struct AnsiState {
+    pub cur_style: AnsiStyle = AnsiStyle {},
+    pub pending: str = "",
+}
+
+pub fn AnsiState.new() -> AnsiState {
+    AnsiState { cur_style: AnsiStyle {}, pending: "" }
+}
+
+pub fn AnsiState.reset(mut s: AnsiState) {
+    s.cur_style = AnsiStyle {}
+    s.pending = ""
+}
+
+/// Converts an `AnsiStyle` into a `tui.Style` for the active terminal color depth.
+pub fn resolve_ansi_style(st: AnsiStyle, base: tui.Style, depth: std.sys.ColorDepth) -> tui.Style {
+    let fg = match st.fg {
+        .Some(c) => resolve_color_spec(c, depth, base.foreground),
+        .None => base.foreground,
+    }
+    let bg = match st.bg {
+        .Some(c) => resolve_color_spec(c, depth, base.background),
+        .None => base.background,
+    }
+    tui.Style {
+        foreground: fg,
+        background: bg,
+        bold: st.bold || base.bold,
+        dim: st.dim || base.dim,
+        italic: st.italic || base.italic,
+        underline: st.underline || base.underline,
+        reverse: st.reverse || base.reverse,
+    }
+}
+
+priv fn ansi_base_color(idx: u8) -> ColorSpec {
+    .Palette { idx }
+}
+
+priv fn apply_sgr_params(mut st: AnsiStyle, params: [u8]) {
+    if params.len() == 0u64 {
+        st = AnsiStyle {}
+        return
+    }
+    let nums = Vec.with_capacity<u32>(8u64)
+    let i = 0u64
+    let n = params.len()
+    while i <= n {
+        let val = 0u32
+        while i < n && params[i] != ';' {
+            let b = params[i]
+            if b >= '0' && b <= '9' {
+                val = val * 10u32 + (b - '0').to_u32()
+            }
+            i += 1u64
+        }
+        nums.push(val)
+        if i == n { break }
+        i += 1u64
+    }
+    let p = 0u64
+    let pn = nums.len()
+    while p < pn {
+        let code = nums[p]
+        if code == 0u32 {
+            st = AnsiStyle {}
+        } else if code == 1u32 {
+            st.bold = true
+        } else if code == 2u32 {
+            st.dim = true
+        } else if code == 3u32 {
+            st.italic = true
+        } else if code == 4u32 {
+            st.underline = true
+        } else if code == 7u32 {
+            st.reverse = true
+        } else if code == 22u32 {
+            st.bold = false
+            st.dim = false
+        } else if code == 23u32 {
+            st.italic = false
+        } else if code == 24u32 {
+            st.underline = false
+        } else if code == 27u32 {
+            st.reverse = false
+        } else if code >= 30u32 && code <= 37u32 {
+            st.fg = .Some(ansi_base_color((code - 30u32).to_u8()))
+        } else if code == 39u32 {
+            st.fg = .None
+        } else if code >= 90u32 && code <= 97u32 {
+            st.fg = .Some(ansi_base_color((8u32 + (code - 90u32)).to_u8()))
+        } else if code >= 40u32 && code <= 47u32 {
+            st.bg = .Some(ansi_base_color((code - 40u32).to_u8()))
+        } else if code == 49u32 {
+            st.bg = .None
+        } else if code >= 100u32 && code <= 107u32 {
+            st.bg = .Some(ansi_base_color((8u32 + (code - 100u32)).to_u8()))
+        } else if code == 38u32 || code == 48u32 {
+            let is_fg = code == 38u32
+            if p + 1u64 < pn && nums[p + 1u64] == 5u32 && p + 2u64 < pn {
+                let cidx = std.num.min<u32>(nums[p + 2u64], 255u32).to_u8()
+                if is_fg {
+                    st.fg = .Some(.Palette { idx: cidx })
+                } else {
+                    st.bg = .Some(.Palette { idx: cidx })
+                }
+                p += 2u64
+            } else if p + 1u64 < pn && nums[p + 1u64] == 2u32 && p + 4u64 < pn {
+                let r = std.num.min<u32>(nums[p + 2u64], 255u32).to_u8()
+                let g = std.num.min<u32>(nums[p + 3u64], 255u32).to_u8()
+                let b = std.num.min<u32>(nums[p + 4u64], 255u32).to_u8()
+                if is_fg {
+                    st.fg = .Some(.Rgb { r, g, b })
+                } else {
+                    st.bg = .Some(.Rgb { r, g, b })
+                }
+                p += 4u64
+            }
+        }
+        p += 1u64
+    }
+}
+
+priv fn parse_first_csi_param(params: [u8], default_val: u64) -> u64 {
+    let n = params.len()
+    if n == 0u64 { return default_val }
+    let i = 0u64
+    let seen = false
+    let val = 0u64
+    while i < n && params[i] != ';' {
+        let b = params[i]
+        if b >= '0' && b <= '9' {
+            seen = true
+            val = val * 10u64 + (b - '0').to_u64()
+        }
+        i += 1u64
+    }
+    if seen { val } else { default_val }
+}
+
+/// Removes or trims any span in `spans` that overlaps `[lo, hi)`.
+priv fn clear_span_range(mut spans: Vec<AnsiSpan>, lo: u64, hi: u64) {
+    if hi <= lo || spans.len() == 0u64 { return }
+    let out = Vec.with_capacity<AnsiSpan>(spans.len())
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        if sp.end <= lo || sp.start >= hi {
+            out.push(sp)
+        } else {
+            if sp.start < lo {
+                out.push(AnsiSpan { start: sp.start, end: lo, style: sp.style })
+            }
+            if sp.end > hi {
+                out.push(AnsiSpan { start: hi, end: sp.end, style: sp.style })
+            }
+        }
+    }
+    spans.clear()
+    for i in 0..out.len() { spans.push(out[i]) }
+}
+
+/// Shifts spans after `at` by `delta` (removing spans completely deleted if `delta < 0`).
+priv fn shift_spans_from(mut spans: Vec<AnsiSpan>, at: u64, delta: i64) {
+    if delta == 0i64 || spans.len() == 0u64 { return }
+    let out = Vec.with_capacity<AnsiSpan>(spans.len())
+    for i in 0..spans.len() {
+        let sp = spans[i]
+        if delta > 0i64 {
+            let d = delta.to_u64()
+            if sp.end <= at {
+                out.push(sp)
+            } else if sp.start >= at {
+                out.push(AnsiSpan { start: sp.start + d, end: sp.end + d, style: sp.style })
+            } else {
+                out.push(AnsiSpan { start: sp.start, end: at, style: sp.style })
+                out.push(AnsiSpan { start: at + d, end: sp.end + d, style: sp.style })
+            }
+        } else {
+            let del = (-delta).to_u64()
+            let cut_end = at + del
+            if sp.end <= at {
+                out.push(sp)
+            } else if sp.start >= cut_end {
+                out.push(AnsiSpan { start: sp.start - del, end: sp.end - del, style: sp.style })
+            } else {
+                let ns = if sp.start < at { sp.start } else { at }
+                let ne = if sp.end > cut_end { sp.end - del } else { at }
+                if ne > ns {
+                    out.push(AnsiSpan { start: ns, end: ne, style: sp.style })
+                }
+            }
+        }
+    }
+    spans.clear()
+    for i in 0..out.len() { spans.push(out[i]) }
+}
+
+/// Inserts a styled span `[lo, hi)` (replacing any overlapping spans and merging adjacent matching ones).
+priv fn push_styled_span(mut spans: Vec<AnsiSpan>, lo: u64, hi: u64, style: AnsiStyle) {
+    if hi <= lo { return }
+    clear_span_range(mut spans, lo, hi)
+    if style.is_default() { return }
+    let n = spans.len()
+    if n > 0u64 && spans[n - 1u64].end == lo && (spans[n - 1u64].style == style) {
+        spans[n - 1u64] = AnsiSpan { start: spans[n - 1u64].start, end: hi, style }
+        return
+    }
+    // Insert sorted by start
+    let pos = n
+    for i in 0..n {
+        if spans[i].start > lo {
+            pos = i
+            break
+        }
+    }
+    if pos == n {
+        spans.push(AnsiSpan { start: lo, end: hi, style })
+    } else {
+        let out = Vec.with_capacity<AnsiSpan>(n + 1u64)
+        for i in 0..pos { out.push(spans[i]) }
+        out.push(AnsiSpan { start: lo, end: hi, style })
+        for i in pos..n { out.push(spans[i]) }
+        spans.clear()
+        for i in 0..out.len() { spans.push(out[i]) }
+    }
+}
+
+/// Finds the start of the line containing byte offset `pos`.
+priv fn find_line_start_bytes(bs: [u8], pos: u64) -> u64 {
+    let i = std.num.min<u64>(pos, bs.len())
+    while i > 0u64 && bs[i - 1u64] != '\n' {
+        i -= 1u64
+    }
+    i
+}
+
+/// Finds the end of the line (index of `\n` or `bs.len()`) containing byte offset `pos`.
+priv fn find_line_end_bytes(bs: [u8], pos: u64) -> u64 {
+    let n = bs.len()
+    let i = std.num.min<u64>(pos, n)
+    while i < n && bs[i] != '\n' {
+        i += 1u64
+    }
+    i
+}
+
+/// Replaces bytes `[lo, hi)` inside `text` with `rep`, updating `spans` accordingly.
+priv fn splice_text_with_spans(mut text: str, mut spans: Vec<AnsiSpan>, lo: u64, hi: u64, rep: str) -> str {
+    let n = text.len()
+    let clo = std.num.min<u64>(lo, n)
+    let chi = std.num.min<u64>(std.num.max<u64>(clo, hi), n)
+    let old_len = chi - clo
+    let new_len = rep.len()
+    let delta: i64 = new_len.to_i64() - old_len.to_i64()
+    let next = std.text.with_capacity(n - old_len + new_len)
+    if clo > 0u64 { next.push(text[0u64..clo]) }
+    if new_len > 0u64 { next.push(rep) }
+    if chi < n { next.push(text[chi..n]) }
+    if old_len > 0u64 && new_len == 0u64 {
+        shift_spans_from(mut spans, clo, -(old_len.to_i64()))
+    } else if delta != 0i64 {
+        if old_len > 0u64 {
+            clear_span_range(mut spans, clo, chi)
+        }
+        shift_spans_from(mut spans, chi, delta)
+    } else {
+        if old_len > 0u64 {
+            clear_span_range(mut spans, clo, chi)
+        }
+    }
+    next
+}
+
+/// Applies a chunk of subprocess output containing ANSI SGR sequences and simple line edits
+/// to `text` starting at `mark`, returning `(updated_text, new_mark)`.
+pub fn apply_ansi_chunk(
+    text_in: str,
+    mark_in: u64,
+    mut spans: Vec<AnsiSpan>,
+    mut state: AnsiState,
+    chunk: str,
+) -> (str, u64) {
+    let input = if state.pending.len() > 0u64 {
+        let joined = "${state.pending}${chunk}"
+        state.pending = ""
+        joined
+    } else {
+        chunk.clone()
+    }
+    let text = text_in.clone()
+    let pos = std.num.min<u64>(mark_in, text.len())
+    let ibs: [u8] = input
+    let in_len = ibs.len()
+    let i = 0u64
+
+    while i < in_len {
+        let b = ibs[i]
+        if b == 0x1bu8 {
+            if i + 1u64 >= in_len {
+                state.pending = input[i..in_len].clone()
+                break
+            }
+            let next_b = ibs[i + 1u64]
+            if next_b == '[' {
+                // CSI sequence: ESC [ <params> <final 0x40..=0x7E>
+                let j = i + 2u64
+                let found_final = false
+                while j < in_len {
+                    let cb = ibs[j]
+                    if cb >= 0x40u8 && cb <= 0x7Eu8 {
+                        found_final = true
+                        break
+                    }
+                    if j - i > 128u64 {
+                        break
+                    }
+                    j += 1u64
+                }
+                if !found_final {
+                    if j - i <= 128u64 && j == in_len {
+                        state.pending = input[i..in_len].clone()
+                        break
+                    }
+                    i = j
+                    continue
+                }
+                let final_b = ibs[j]
+                let params = ibs[i + 2u64..j]
+                if final_b == 'm' {
+                    apply_sgr_params(mut state.cur_style, params)
+                } else if final_b == 'K' {
+                    let mode = parse_first_csi_param(params, 0u64)
+                    let tbs: [u8] = text
+                    let ls = find_line_start_bytes(tbs, pos)
+                    let le = find_line_end_bytes(tbs, pos)
+                    if mode == 0u64 {
+                        text = splice_text_with_spans(mut text, mut spans, pos, le, "")
+                    } else if mode == 1u64 {
+                        let spaces = std.text.with_capacity(pos - ls)
+                        for _ in ls..pos { spaces.push(" ") }
+                        text = splice_text_with_spans(mut text, mut spans, ls, pos, spaces)
+                    } else if mode == 2u64 {
+                        text = splice_text_with_spans(mut text, mut spans, ls, le, "")
+                        pos = ls
+                    }
+                } else if final_b == 'D' {
+                    let count = parse_first_csi_param(params, 1u64)
+                    let tbs: [u8] = text
+                    let ls = find_line_start_bytes(tbs, pos)
+                    let step = 0u64
+                    while step < count && pos > ls {
+                        pos = prev_char_boundary(text, pos)
+                        step += 1u64
+                    }
+                } else if final_b == 'C' {
+                    let count = parse_first_csi_param(params, 1u64)
+                    let tbs: [u8] = text
+                    let le = find_line_end_bytes(tbs, pos)
+                    let step = 0u64
+                    while step < count && pos < le {
+                        pos = next_char_boundary(text, pos)
+                        step += 1u64
+                    }
+                } else if final_b == 'G' {
+                    let col1 = parse_first_csi_param(params, 1u64)
+                    let target_col = col1.saturating_sub(1u64)
+                    let tbs: [u8] = text
+                    let ls = find_line_start_bytes(tbs, pos)
+                    let le = find_line_end_bytes(tbs, pos)
+                    let cur = ls
+                    let c = 0u64
+                    while c < target_col && cur < le {
+                        cur = next_char_boundary(text, cur)
+                        c += 1u64
+                    }
+                    pos = cur
+                }
+                i = j + 1u64
+            } else if next_b == ']' {
+                // OSC sequence: ESC ] ... (BEL or ESC \)
+                let j = i + 2u64
+                let term_end = 0u64
+                let done = false
+                while j < in_len {
+                    if ibs[j] == 0x07u8 {
+                        term_end = j + 1u64
+                        done = true
+                        break
+                    }
+                    if ibs[j] == 0x1bu8 && j + 1u64 < in_len && ibs[j + 1u64] == '\\' {
+                        term_end = j + 2u64
+                        done = true
+                        break
+                    }
+                    if j - i > 512u64 {
+                        break
+                    }
+                    j += 1u64
+                }
+                if !done {
+                    if j - i <= 512u64 && j == in_len {
+                        state.pending = input[i..in_len].clone()
+                        break
+                    }
+                    i = j
+                    continue
+                }
+                i = term_end
+            } else if next_b == '(' || next_b == ')' || next_b == '*' || next_b == '+' {
+                // Designate character set (3-byte sequence)
+                if i + 2u64 >= in_len {
+                    state.pending = input[i..in_len].clone()
+                    break
+                }
+                i += 3u64
+            } else {
+                // Other 2-byte escape sequence
+                i += 2u64
+            }
+        } else if b == '\r' {
+            if i + 1u64 < in_len && ibs[i + 1u64] == '\n' {
+                i += 1u64
+                continue
+            }
+            let tbs: [u8] = text
+            pos = find_line_start_bytes(tbs, pos)
+            i += 1u64
+        } else if b == '\n' {
+            let tbs: [u8] = text
+            let le = find_line_end_bytes(tbs, pos)
+            if le < tbs.len() && tbs[le] == '\n' {
+                pos = le + 1u64
+            } else {
+                text = splice_text_with_spans(mut text, mut spans, le, le, "\n")
+                pos = le + 1u64
+            }
+            i += 1u64
+        } else if b == 0x08u8 {
+            let tbs: [u8] = text
+            let ls = find_line_start_bytes(tbs, pos)
+            if pos > ls {
+                pos = prev_char_boundary(text, pos)
+            }
+            i += 1u64
+        } else if b < 0x20u8 && b != '\t' {
+            // Skip stray control bytes (BEL, etc.)
+            i += 1u64
+        } else {
+            // Collect run of normal printable bytes (plus tab).
+            let run_start = i
+            while i < in_len {
+                let rb = ibs[i]
+                if rb == 0x1bu8 || rb == '\r' || rb == '\n' || rb == 0x08u8 || (rb < 0x20u8 && rb != '\t') {
+                    break
+                }
+                i += 1u64
+            }
+            let run_end = i
+            if run_end > run_start {
+                let run = input[run_start..run_end]
+                let tbs: [u8] = text
+                let le = find_line_end_bytes(tbs, pos)
+                let avail = le - pos
+                let run_len = run.len()
+                let overwrite_end = if avail == 0u64 {
+                    pos
+                } else if run_len >= avail {
+                    le
+                } else {
+                    let cand = pos + run_len
+                    while cand < le && !text.is_char_boundary(cand) {
+                        cand += 1u64
+                    }
+                    cand
+                }
+                let span_start = pos
+                text = splice_text_with_spans(mut text, mut spans, pos, overwrite_end, run)
+                pos = span_start + run_len
+                push_styled_span(mut spans, span_start, pos, state.cur_style)
+            }
+        }
+    }
+    (text, pos)
+}
+
+priv fn prev_char_boundary(s: str, pos: u64) -> u64 {
+    if pos == 0u64 { return 0u64 }
+    let p = pos - 1u64
+    while p > 0u64 && !s.is_char_boundary(p) {
+        p -= 1u64
+    }
+    p
+}
+
+priv fn next_char_boundary(s: str, pos: u64) -> u64 {
+    let n = s.len()
+    if pos >= n { return n }
+    let p = pos + 1u64
+    while p < n && !s.is_char_boundary(p) {
+        p += 1u64
+    }
+    p
+}
+
+/// Returns the index of the first `AnsiSpan` whose `end > at` (or `spans.len()` if none).
+pub fn first_ansi_span_after(spans: Vec<AnsiSpan>, at: u64) -> u64 {
+    let lo = 0u64
+    let hi = spans.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if spans[mid].end <= at {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}

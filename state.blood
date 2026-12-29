@@ -11,6 +11,7 @@ pub enum Msg {
     DismissOverlay,
     OpenParentEntry { idx: u64 },
     JumpBufferDir { idx: u64 },
+    SubprocPoll,
 }
 
 /// Active Emacs key prefix state.
@@ -36,6 +37,9 @@ pub enum OverlayKind {
     ConfirmKillBuffer,
     ConfirmQuit,
     ConfirmMakeDir,
+    CompilePrompt,
+    GrepFindPrompt,
+    ShellCommandPrompt,
 }
 
 /// One entry in the `C-x C-f` fuzzy file picker directory listing.
@@ -94,6 +98,8 @@ pub struct EditorState {
     pub file_parent_entries: Vec<FileCandidate>,
     pub file_buffer_dirs: Vec<str>,
     pub cwd_dir: Option<str> = .None,
+    pub last_compile_cmd: str = "make -k",
+    pub last_grep_find_cmd: str = "find . -type f -exec grep --color=always -nH -e '' {} +",
     priv pending_mkdir_dir: str = "",
     priv pending_mkdir_save_path: Option<str> = .None,
     priv pending_mkdir_buf_idx: u64 = 0u64,
@@ -254,6 +260,18 @@ priv fn is_alt_lt(code: u32, mods: u8) -> bool {
 priv fn is_alt_gt(code: u32, mods: u8) -> bool {
     let m = mod_bits(mods)
     code == '>' && (m == terminal.MOD_ALT || m == (terminal.MOD_ALT | terminal.MOD_SHIFT))
+}
+
+priv fn is_alt_bang(code: u32, key: u32, mods: u8) -> bool {
+    let m = mod_bits(mods)
+    if (code == '!' || key == '!') && (m == terminal.MOD_ALT || m == (terminal.MOD_ALT | terminal.MOD_SHIFT)) {
+        return true
+    }
+    // Under Kitty keyboard protocol, Alt+Shift+1 can arrive with base codepoint '1'.
+    if (code == '1' || key == '1') && m == (terminal.MOD_ALT | terminal.MOD_SHIFT) {
+        return true
+    }
+    false
 }
 
 priv fn is_printable_scalar(code: u32, mods: u8) -> bool {
@@ -1000,9 +1018,12 @@ pub fn EditorState.create_named_buffer(mut s: EditorState, raw_name: str) {
 }
 
 /// Force-kills the active buffer, recreating `*scratch*` if it was the last open buffer.
-pub fn EditorState.kill_active_buffer_force(mut s: EditorState) {
+pub fn EditorState.kill_active_buffer_force(mut s: EditorState) needs { Subproc } {
     let idx = s.active
     let killed_id = s.buffers[idx].id
+    if s.buffers[idx].process_running {
+        Subproc.kill(killed_id)
+    }
     let killed_name = s.buffers[idx].name.clone()
     let prev_id = s.prev_buffer_id
     if s.buffers.len() <= 1u64 {
@@ -1451,6 +1472,177 @@ pub fn EditorState.open_goto_line_prompt(mut s: EditorState) {
     s.prompt_input.clear()
 }
 
+priv fn active_buffer_dir(s: EditorState) -> Option<str> {
+    match s.buffers[s.active].path {
+        .Some(p) => {
+            let parent = try { std.path.parent(p)? } catch { std.NotFound {} => "." }
+            .Some(resolve_dir_with_cwd(parent, s.cwd_dir))
+        },
+        .None => match s.cwd_dir {
+            .Some(c) => .Some(c.clone()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn find_buffer_by_name(bufs: Vec<Buffer>, target: str) -> Option<u64> {
+    for i in 0..bufs.len() {
+        if bufs[i].name == target { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ensure_process_buffer(mut s: EditorState, name: str, kind: BufferKind, move initial_text: str) -> u64 {
+    if find_buffer_by_name(s.buffers, name) is .Some(idx) {
+        s.switch_to_index(idx)
+        s.buffers[idx].kind = kind
+        s.buffers[idx].is_ansi = true
+        if !(kind is .Shell) {
+            s.buffers[idx].reset_process_buffer(move initial_text)
+        }
+        return s.buffers[idx].id
+    }
+    let id = s.next_buffer_id
+    s.next_buffer_id += 1u64
+    let buf = Buffer.new_process(id, name.clone(), kind, move initial_text)
+    s.buffers.push(move buf)
+    let new_idx = s.buffers.len() - 1u64
+    s.switch_to_index(new_idx)
+    id
+}
+
+priv const SHELL_PROMPT_CMD: str = "printf '\\033[1;32m%s\\033[0m$ ' \"$$PWD\"\n"
+
+priv fn shell_is_exit_cmd(line: str) -> bool {
+    let t = line.trim()
+    t == "exit" || std.text.starts_with(t, "exit ") || t == "logout"
+}
+
+/// Opens (or switches to) the interactive `*shell*` buffer with ANSI coloring and infinite scrollback.
+pub fn EditorState.open_shell(mut s: EditorState) needs { Subproc } {
+    let cwd = active_buffer_dir(s)
+    if find_buffer_by_name(s.buffers, "*shell*") is .Some(idx) {
+        s.switch_to_index(idx)
+        if !s.buffers[idx].process_running {
+            let bid = s.buffers[idx].id
+            let started = Subproc.start_shell(bid, cwd)
+            s.buffers[idx].process_running = started
+            if started {
+                let _ = Subproc.send_input(bid, SHELL_PROMPT_CMD)
+            } else {
+                s.set_status("Subprocess unavailable", true)
+            }
+        }
+        return
+    }
+    let bid = ensure_process_buffer(mut s, "*shell*", .Shell, "")
+    let started = Subproc.start_shell(bid, cwd)
+    s.buffers[s.active].process_running = started
+    if started {
+        let _ = Subproc.send_input(bid, SHELL_PROMPT_CMD)
+        s.set_status("Shell started — Enter sends line, infinite scrollback", false)
+    } else {
+        s.buffers[s.active].append_ansi_chunk("Subprocess runner unavailable.\n")
+        s.set_status("Failed to start shell", true)
+    }
+}
+
+/// Opens the `M-x compile` bottom minibuffer prompt.
+pub fn EditorState.open_compile_prompt(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .CompilePrompt
+    s.prompt_input.set_text(s.last_compile_cmd.clone())
+}
+
+/// Opens the `M-x grep-find` bottom minibuffer prompt.
+pub fn EditorState.open_grep_find_prompt(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .GrepFindPrompt
+    s.prompt_input.set_text(s.last_grep_find_cmd.clone())
+}
+
+/// Opens the `M-!` / `M-x shell-command` bottom minibuffer prompt.
+pub fn EditorState.open_shell_command_prompt(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .ShellCommandPrompt
+    s.prompt_input.clear()
+}
+
+priv fn run_command_buffer(mut s: EditorState, buf_name: str, kind: BufferKind, cmd: str) needs { Subproc } {
+    let cwd = active_buffer_dir(s)
+    let hdr = match kind {
+        .Compile => "Compilation started: ${cmd}\n\n",
+        .GrepFind => "grep-find: ${cmd}\n\n",
+        _ => "$ ${cmd}\n\n",
+    }
+    let bid = ensure_process_buffer(mut s, buf_name, kind, move hdr)
+    let started = Subproc.start_command(bid, cmd, cwd)
+    s.buffers[s.active].process_running = started
+    s.buffers[s.active].process_exit_code = .None
+    if started {
+        s.set_status("Running: ${cmd}", false)
+    } else {
+        s.buffers[s.active].append_ansi_chunk("Failed to spawn command.\n")
+        s.set_status("Failed to run command", true)
+    }
+}
+
+/// Drains all pending subprocess events and applies ANSI output to matching buffers.
+pub fn EditorState.drain_subproc_events(mut s: EditorState) -> bool needs { Subproc } {
+    let changed = false
+    let (ew, eh) = s.editor_dims()
+    let wm = s.width_method
+    let limit = 0u64
+    while limit < 128u64 {
+        limit += 1u64
+        match Subproc.poll() {
+            .None => break,
+            .Some(.Output { buf_id, data }) => {
+                if find_buffer_by_id(s.buffers, buf_id) is .Some(idx) {
+                    s.buffers[idx].append_ansi_chunk(data)
+                    if idx == s.active {
+                        s.buffers[idx].ensure_cursor_visible(ew, eh, wm)
+                    }
+                    changed = true
+                }
+            },
+            .Some(.Exited { buf_id, code }) => {
+                if find_buffer_by_id(s.buffers, buf_id) is .Some(idx) {
+                    s.buffers[idx].process_running = false
+                    s.buffers[idx].process_exit_code = code
+                    let code_label = match code {
+                        .Some(c) => "exit ${c}",
+                        .None => "terminated",
+                    }
+                    let msg = match s.buffers[idx].kind {
+                        .Compile => "\nCompilation finished (${code_label})\n",
+                        .GrepFind => "\ngrep-find finished (${code_label})\n",
+                        .Shell => "\n[Process exited: ${code_label}]\n",
+                        _ => "\n[Finished: ${code_label}]\n",
+                    }
+                    s.buffers[idx].append_ansi_chunk(msg)
+                    if idx == s.active {
+                        s.buffers[idx].ensure_cursor_visible(ew, eh, wm)
+                        s.set_status("${s.buffers[idx].name} finished (${code_label})", false)
+                    }
+                    changed = true
+                }
+            },
+            .Some(.Failed { buf_id, message }) => {
+                if find_buffer_by_id(s.buffers, buf_id) is .Some(idx) {
+                    s.buffers[idx].process_running = false
+                    s.buffers[idx].append_ansi_chunk("\n${message}\n")
+                    if idx == s.active {
+                        s.set_status(message, true)
+                    }
+                    changed = true
+                }
+            },
+        }
+    }
+    changed
+}
+
 /// Opens `C-s` / `C-r` incremental search.
 pub fn EditorState.open_isearch(mut s: EditorState, forward: bool) {
     s.prefix = .None
@@ -1598,7 +1790,7 @@ priv fn request_quit(mut s: EditorState) -> tui.Action {
     }
 }
 
-priv fn request_kill_buffer(mut s: EditorState) {
+priv fn request_kill_buffer(mut s: EditorState) needs { Subproc } {
     if s.buffers[s.active].is_dirty() {
         s.prefix = .None
         s.overlay = .ConfirmKillBuffer
@@ -1676,7 +1868,7 @@ pub fn EditorState.open_config_file(mut s: EditorState) needs { std.sys.Fs, Git 
 }
 
 /// Executes a command from the `M-x` palette or a custom keybinding.
-pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
+pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
     close_overlay(mut s)
     let (ew, eh) = s.editor_dims()
     let wm = s.width_method
@@ -1819,6 +2011,10 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             s.last_was_kill = false
             .Redraw
         },
+        .Shell => { s.open_shell(); .Redraw },
+        .Compile => { s.open_compile_prompt(); .Redraw },
+        .GrepFind => { s.open_grep_find_prompt(); .Redraw },
+        .ShellCommand => { s.open_shell_command_prompt(); .Redraw },
         .ExecuteExtendedCommand => { s.open_command_palette(); .Redraw },
         .KeyboardQuit => { cancel_all(mut s); .Redraw },
         .ForwardChar => { s.buffers[s.active].move_forward_char(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
@@ -1893,7 +2089,7 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
     }
 }
 
-priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
+priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
     match s.overlay {
         .CommandPalette => {
             if match_pos >= s.palette_matches.len() { close_overlay(mut s); return .Redraw }
@@ -2009,7 +2205,7 @@ priv fn tab_complete_switch_buffer(mut s: EditorState) {
     s.refresh_matches()
 }
 
-priv fn handle_confirm_key(mut s: EditorState, code: u32, key: u32, mods: u8, kill_buf: bool) -> tui.Action {
+priv fn handle_confirm_key(mut s: EditorState, code: u32, key: u32, mods: u8, kill_buf: bool) -> tui.Action needs { Subproc } {
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         cancel_all(mut s)
         return .Redraw
@@ -2090,7 +2286,7 @@ priv fn handle_confirm_mkdir_key(mut s: EditorState, code: u32, key: u32, mods: 
     .Redraw
 }
 
-priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
+priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
     if is_ctrl(code, key, mods, 'c') {
         s.set_status("Use C-x C-c to exit", false)
         return .Redraw
@@ -2183,6 +2379,53 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
                 _ => return .Redraw,
             }
         },
+        .CompilePrompt => {
+            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+            match act {
+                .Cancel => { cancel_all(mut s); return .Redraw },
+                .Submit => {
+                    let cmd = s.prompt_input.text().trim()
+                    close_overlay(mut s)
+                    if cmd.len() > 0u64 {
+                        s.last_compile_cmd = cmd.clone()
+                        run_command_buffer(mut s, "*compile*", .Compile, cmd)
+                    }
+                    return .Redraw
+                },
+                _ => return .Redraw,
+            }
+        },
+        .GrepFindPrompt => {
+            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+            match act {
+                .Cancel => { cancel_all(mut s); return .Redraw },
+                .Submit => {
+                    let cmd = s.prompt_input.text().trim()
+                    close_overlay(mut s)
+                    if cmd.len() > 0u64 {
+                        s.last_grep_find_cmd = cmd.clone()
+                        run_command_buffer(mut s, "*grep-find*", .GrepFind, cmd)
+                    }
+                    return .Redraw
+                },
+                _ => return .Redraw,
+            }
+        },
+        .ShellCommandPrompt => {
+            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+            match act {
+                .Cancel => { cancel_all(mut s); return .Redraw },
+                .Submit => {
+                    let cmd = s.prompt_input.text().trim()
+                    close_overlay(mut s)
+                    if cmd.len() > 0u64 {
+                        run_command_buffer(mut s, "*Shell Command Output*", .ShellCommand, cmd)
+                    }
+                    return .Redraw
+                },
+                _ => return .Redraw,
+            }
+        },
         .ISearch { forward, origin_caret, origin_scroll } => {
             if is_ctrl(code, key, mods, 's') {
                 let start = match s.search_match {
@@ -2242,7 +2485,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
     }
 }
 
-priv fn handle_ctrl_x_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git } {
+priv fn handle_ctrl_x_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Subproc } {
     s.prefix = .None
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         s.set_status("Quit", false)
@@ -2331,7 +2574,7 @@ priv fn handle_meta_g_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     .Redraw
 }
 
-priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { Clipboard } {
+priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
     if is_ctrl(code, key, mods, 'g') {
         cancel_all(mut s)
         return .Redraw
@@ -2409,6 +2652,9 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         report_sexp_move(mut s, res)
     } else if code == '\\' && m == terminal.MOD_ALT {
         let _ = s.buffers[s.active].delete_horizontal_space()
+    } else if is_alt_bang(code, key, mods) {
+        s.open_shell_command_prompt()
+        return .Redraw
     } else if is_ctrl(code, key, mods, 'v') || (code == terminal.KEY_PAGE_DOWN && m == 0u8) {
         s.buffers[s.active].move_page_down(eh, wm)
     } else if is_alt(code, key, mods, 'v') || (code == terminal.KEY_PAGE_UP && m == 0u8) {
@@ -2469,15 +2715,64 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     } else if is_ctrl(code, key, mods, 'o') {
         let _ = s.buffers[s.active].insert_open_line()
     } else if is_ctrl(code, key, mods, 'd') || (code == terminal.KEY_DELETE && m == 0u8) {
-        let _ = s.buffers[s.active].delete_forward_char()
+        if (s.buffers[s.active].kind is .Shell) && s.buffers[s.active].process_running
+            && s.buffers[s.active].caret >= s.buffers[s.active].process_mark
+            && s.buffers[s.active].caret >= s.buffers[s.active].text_len()
+            && s.buffers[s.active].process_mark >= s.buffers[s.active].text_len()
+            && is_ctrl(code, key, mods, 'd') {
+            Subproc.close_stdin(s.buffers[s.active].id)
+            s.set_status("Sent EOF to shell", false)
+        } else {
+            let _ = s.buffers[s.active].delete_forward_char()
+        }
     } else if code == terminal.KEY_BACKSPACE && m == 0u8 {
-        let _ = s.buffers[s.active].delete_backward_char()
+        if (s.buffers[s.active].kind is .Shell) && s.buffers[s.active].caret <= s.buffers[s.active].process_mark {
+            // Protect committed shell output before the input line.
+            ()
+        } else {
+            let _ = s.buffers[s.active].delete_backward_char()
+        }
     } else if is_ctrl_undo(code, key, mods) {
         if s.buffers[s.active].undo() { s.set_status("Undo", false) } else { s.set_status("No further undo", false) }
     } else if is_alt_redo(code, key, mods) {
         if s.buffers[s.active].redo() { s.set_status("Redo", false) } else { s.set_status("No further redo", false) }
     } else if is_return_key(code, key, mods) {
-        let _ = s.buffers[s.active].insert_text("\n")
+        match s.buffers[s.active].kind {
+            .Shell => {
+                if s.buffers[s.active].process_running && s.buffers[s.active].caret >= s.buffers[s.active].process_mark {
+                    if s.buffers[s.active].take_shell_input() is .Some(line) {
+                        let payload = if shell_is_exit_cmd(line) {
+                            line
+                        } else {
+                            "${line}${SHELL_PROMPT_CMD}"
+                        }
+                        let _ = Subproc.send_input(s.buffers[s.active].id, payload)
+                    }
+                } else {
+                    let _ = s.buffers[s.active].insert_text("\n")
+                }
+            },
+            .Compile | .GrepFind => {
+                let line_txt = s.buffers[s.active].current_line_text()
+                if parse_jump_location(line_txt) is .Some((path, ln, col_opt)) {
+                    let resolved = resolve_dir_with_cwd(path, s.cwd_dir)
+                    s.open_path(resolved)
+                    s.buffers[s.active].goto_line(ln)
+                    if col_opt is .Some(c) {
+                        let target_col = c.saturating_sub(1u64)
+                        let line_idx = ln.saturating_sub(1u64)
+                        s.buffers[s.active].caret = s.buffers[s.active].offset_at_line_col(line_idx, target_col, wm)
+                    }
+                    s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+                    return .Redraw
+                } else {
+                    s.set_status("No file:line location on this line", false)
+                }
+            },
+            _ => {
+                let _ = s.buffers[s.active].insert_text("\n")
+            },
+        }
     } else if code == terminal.KEY_TAB && m == 0u8 {
         let _ = s.buffers[s.active].insert_text("    ")
     } else if is_printable_scalar(code, mods) {
@@ -2499,7 +2794,7 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     .Redraw
 }
 
-priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
+priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
     s.prefix = .None
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         s.set_status("Quit", false)
@@ -2515,7 +2810,7 @@ priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u3
     }
 }
 
-priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
+priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
     match lookup_single_binding(s.custom_bindings, code, key, mods) {
         .Bound { cmd } => return s.execute_command(cmd),
         .Unbound => { s.set_status("Key unbound", false); return .Redraw },
@@ -2533,7 +2828,7 @@ priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8
 }
 
 /// Dispatches a single key press event (ignoring releases).
-pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
+pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
     if kind == terminal.KEY_RELEASE { return .None }
     if !(s.overlay is .None) {
         return handle_overlay_key(mut s, code, key, mods)
@@ -2588,7 +2883,7 @@ priv fn navigate_find_file_dir(mut s: EditorState, target: str) needs { std.sys.
 }
 
 /// Handles a routed widget message from `view.blood`.
-pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
+pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
     match msg {
         .SwitchTab { idx } => {
             if s.overlay is .None {
@@ -2621,6 +2916,9 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
                 navigate_find_file_dir(mut s, target)
             }
             .Redraw
+        },
+        .SubprocPoll => {
+            if s.drain_subproc_events() { .Redraw } else { .None }
         },
     }
 }
@@ -2674,7 +2972,7 @@ priv fn position_active_caret_at_click(mut s: EditorState, rel_row: u64, c64: u6
 }
 
 /// Handles an unrouted `terminal.Event` from `tui.run`.
-pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
+pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
     match ev {
         .Key { code, mods, kind, key, .. } => s.handle_key_event(code, key, mods, kind),
         .Paste { span } => {

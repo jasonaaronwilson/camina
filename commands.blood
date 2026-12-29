@@ -49,6 +49,10 @@ pub enum CommandId {
     KillSexp,
     BackwardUpList,
     DeleteHorizontalSpace,
+    Shell,
+    Compile,
+    GrepFind,
+    ShellCommand,
     ExecuteExtendedCommand,
     KeyboardQuit,
     ForwardChar,
@@ -73,7 +77,7 @@ pub enum CommandId {
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(45u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(49u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -119,6 +123,10 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 42u32, title: "kill-sexp", hint: "Kill balanced expression following point", shortcut: "C-M-k", group: "Edit" })
     cmds.push(tui.CommandSpec { id: 43u32, title: "backward-up-list", hint: "Move backward out of enclosing list", shortcut: "C-M-u", group: "Navigation" })
     cmds.push(tui.CommandSpec { id: 44u32, title: "delete-horizontal-space", hint: "Delete spaces and tabs around point", shortcut: "M-\\", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 45u32, title: "shell", hint: "Open interactive shell buffer with ANSI colors", shortcut: "", group: "Tools" })
+    cmds.push(tui.CommandSpec { id: 46u32, title: "compile", hint: "Run compile command asynchronously", shortcut: "", group: "Tools" })
+    cmds.push(tui.CommandSpec { id: 47u32, title: "grep-find", hint: "Run grep/find command asynchronously", shortcut: "", group: "Tools" })
+    cmds.push(tui.CommandSpec { id: 48u32, title: "shell-command", hint: "Run shell command asynchronously", shortcut: "M-!", group: "Tools" })
     cmds
 }
 
@@ -170,6 +178,10 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         42u32 => .Some(.KillSexp),
         43u32 => .Some(.BackwardUpList),
         44u32 => .Some(.DeleteHorizontalSpace),
+        45u32 => .Some(.Shell),
+        46u32 => .Some(.Compile),
+        47u32 => .Some(.GrepFind),
+        48u32 => .Some(.ShellCommand),
         _ => .None,
     }
 }
@@ -223,6 +235,10 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "kill-sexp" => .Some(.KillSexp),
         "backward-up-list" => .Some(.BackwardUpList),
         "delete-horizontal-space" => .Some(.DeleteHorizontalSpace),
+        "shell" => .Some(.Shell),
+        "compile" => .Some(.Compile),
+        "grep-find" => .Some(.GrepFind),
+        "shell-command" => .Some(.ShellCommand),
         "execute-extended-command" | "command-palette" => .Some(.ExecuteExtendedCommand),
         "keyboard-quit" => .Some(.KeyboardQuit),
         "forward-char" => .Some(.ForwardChar),

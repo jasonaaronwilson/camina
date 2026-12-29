@@ -1,0 +1,397 @@
+/// Background subprocess runner for `M-x shell`, `M-x compile`, `M-x grep-find`, and
+/// `M-x shell-command` (`M-!`), using `std.sys.spawn_io` pipes with non-blocking polling
+/// and a `Subproc` effect service so headless tests remain deterministic.
+namespace emax
+
+/// Events emitted by running or finished subprocesses.
+pub enum SubprocEvent {
+    Output { buf_id: u64, data: str },
+    Exited { buf_id: u64, code: Option<i32> },
+    Failed { buf_id: u64, message: str },
+}
+
+/// Effect service managing asynchronous subprocesses attached to editor buffers.
+pub service Subproc {
+    fn start_shell(buf_id: u64, cwd: Option<str>) -> bool from {};
+    fn start_command(buf_id: u64, cmd: str, cwd: Option<str>) -> bool from {};
+    fn send_input(buf_id: u64, text: str) -> bool from {};
+    fn close_stdin(buf_id: u64) from {};
+    fn kill(buf_id: u64) from {};
+    fn poll() -> Option<SubprocEvent> from {};
+}
+
+/// Disabled `Subproc` layer used in headless tests that do not spawn processes.
+pub layer SubprocDisabled: Subproc {
+    fn start_shell(_buf_id: u64, _cwd: Option<str>) -> bool { false }
+    fn start_command(_buf_id: u64, _cmd: str, _cwd: Option<str>) -> bool { false }
+    fn send_input(_buf_id: u64, _text: str) -> bool { false }
+    fn close_stdin(_buf_id: u64) {}
+    fn kill(_buf_id: u64) {}
+    fn poll() -> Option<SubprocEvent> { .None }
+}
+
+priv struct SubprocSlot {
+    buf_id: u64,
+    child: std.sys.IoChild,
+    stdout_eof: bool,
+    stderr_eof: bool,
+}
+
+priv struct SubprocHubInner {
+    slots: Vec<SubprocSlot>,
+    events: Vec<SubprocEvent>,
+}
+
+/// Thread-safe handle coordinating live subprocess pipes between UI and background poller thread.
+pub struct SubprocHub {
+    inner: std.sync.Shared<std.sync.Mutex<SubprocHubInner>>,
+}
+
+pub fn SubprocHub.new() -> SubprocHub {
+    let inner = SubprocHubInner {
+        slots: Vec.with_capacity<SubprocSlot>(8u64),
+        events: Vec.with_capacity<SubprocEvent>(64u64),
+    }
+    SubprocHub { inner: std.sync.Shared.new_mutex<SubprocHubInner>(move inner) }
+}
+
+pub fn SubprocHub.share(hub: SubprocHub) -> SubprocHub {
+    SubprocHub { inner: hub.inner.share() }
+}
+
+pub fn SubprocHub.release(move hub: SubprocHub) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move hub.inner) { move st =>
+        let SubprocHubInner { slots, events: _ } = move st
+        std.Vec.drain_with(move slots) { move s => std.sys.IoChild.abort(move s.child) }
+    }
+}
+
+priv fn exit_to_code(ex: std.sys.Exit) -> Option<i32> {
+    match ex {
+        .Code(c) => .Some(c.to_i32()),
+        .Signal(s) => .Some(-(s.to_i32())),
+        _ => .None,
+    }
+}
+
+priv fn shell_program() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("SHELL") is .Some(sh) {
+        let t = sh.trim()
+        if t.len() > 0u64 { return t.clone() }
+    }
+    "/bin/sh"
+}
+
+priv fn apply_cwd(mut cmd: std.sys.Command, cwd: Option<str>) {
+    if cwd is .Some(d) {
+        let t = d.trim()
+        if t.len() > 0u64 {
+            cmd.cwd = t.clone()
+        }
+    }
+}
+
+priv fn hub_insert_slot(hub: SubprocHub, buf_id: u64, move child: std.sys.IoChild) needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        let found: Option<u64> = for i in 0..st.slots.len() {
+            if st.slots[i].buf_id == buf_id { break .Some(i) }
+        } else {
+            .None
+        }
+        if found is .Some(idx) {
+            let _ = try {
+                let old = st.slots.swap_remove(idx)?
+                std.sys.IoChild.abort(move old.child)
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+        }
+        st.slots.push(SubprocSlot { buf_id, child: move child, stdout_eof: false, stderr_eof: false })
+    }
+}
+
+priv fn hub_start_shell(hub: SubprocHub, buf_id: u64, cwd: Option<str>) -> bool needs { std.sys.Process, std.sys.Env } {
+    let sh = shell_program()
+    let cmd = std.sys.command(sh)
+    apply_cwd(mut cmd, cwd)
+    let child_opt: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move child_opt {
+        .Some(child) => {
+            hub_insert_slot(hub, buf_id, move child)
+            true
+        },
+        .None => {
+            std.sync.Shared.with_mutex(hub.inner) { mut st =>
+                st.events.push(.Failed { buf_id, message: "Failed to start shell: ${sh}" })
+            }
+            false
+        },
+    }
+}
+
+priv fn hub_start_command(hub: SubprocHub, buf_id: u64, cmd_str: str, cwd: Option<str>) -> bool needs { std.sys.Process, std.sys.Env } {
+    let sh = shell_program()
+    let cmd = std.sys.command(sh)
+    cmd.args.push("-c")
+    cmd.args.push(cmd_str.clone())
+    apply_cwd(mut cmd, cwd)
+    let child_opt: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match move child_opt {
+        .Some(child) => {
+            hub_insert_slot(hub, buf_id, move child)
+            true
+        },
+        .None => {
+            std.sync.Shared.with_mutex(hub.inner) { mut st =>
+                st.events.push(.Failed { buf_id, message: "Failed to run command: ${cmd_str}" })
+            }
+            false
+        },
+    }
+}
+
+priv fn hub_send_input(hub: SubprocHub, buf_id: u64, text: str) -> bool {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        let found: Option<u64> = for i in 0..st.slots.len() {
+            if st.slots[i].buf_id == buf_id { break .Some(i) }
+        } else {
+            .None
+        }
+        if found is .Some(idx) {
+            let bs: [u8] = text
+            try {
+                st.slots[idx].child.write_all(bs)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        } else {
+            false
+        }
+    }
+}
+
+priv fn hub_close_stdin(hub: SubprocHub, buf_id: u64) needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        for i in 0..st.slots.len() {
+            if st.slots[i].buf_id == buf_id {
+                st.slots[i].child.close_stdin()
+                break
+            }
+        }
+    }
+}
+
+priv fn hub_kill(hub: SubprocHub, buf_id: u64) needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        let found: Option<u64> = for i in 0..st.slots.len() {
+            if st.slots[i].buf_id == buf_id { break .Some(i) }
+        } else {
+            .None
+        }
+        if found is .Some(idx) {
+            let _ = try {
+                let old = st.slots.swap_remove(idx)?
+                std.sys.IoChild.abort(move old.child)
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+        }
+    }
+}
+
+/// Non-blocking drain of all active subprocess pipes. Returns `true` if any new event was queued.
+pub fn SubprocHub.poll_io(hub: SubprocHub) -> bool needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        let produced = false
+        let i = 0u64
+        while i < st.slots.len() {
+            let bid = st.slots[i].buf_id
+            let exit_opt: Option<std.sys.Exit> = try {
+                st.slots[i].child.try_wait()?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let exited = exit_opt is .Some(_)
+
+            if !st.slots[i].stdout_eof {
+                let buf = std.bytes.Bytes.with_capacity(4096u64)
+                let read_res: Result<u64, std.sys.IoError> = try {
+                    .Ok(st.slots[i].child.read_stdout_within(mut buf, 2_000_000u64)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match read_res {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            if exited {
+                                st.slots[i].stdout_eof = true
+                            }
+                        } else {
+                            let s = std.bytes.Bytes.into_str_lossy(move buf)
+                            st.events.push(.Output { buf_id: bid, data: move s })
+                            produced = true
+                        }
+                    },
+                    .Err(std.sys.IoError { kind, .. }) => {
+                        if !(kind is .TimedOut | .WouldBlock) && exited {
+                            st.slots[i].stdout_eof = true
+                        }
+                    },
+                }
+            }
+            if !st.slots[i].stderr_eof {
+                let buf2 = std.bytes.Bytes.with_capacity(4096u64)
+                let read_res2: Result<u64, std.sys.IoError> = try {
+                    .Ok(st.slots[i].child.read_stderr_within(mut buf2, 2_000_000u64)?)
+                } catch {
+                    e => .Err(e),
+                }
+                match read_res2 {
+                    .Ok(n) => {
+                        if n == 0u64 {
+                            if exited {
+                                st.slots[i].stderr_eof = true
+                            }
+                        } else {
+                            let s = std.bytes.Bytes.into_str_lossy(move buf2)
+                            st.events.push(.Output { buf_id: bid, data: move s })
+                            produced = true
+                        }
+                    },
+                    .Err(std.sys.IoError { kind, .. }) => {
+                        if !(kind is .TimedOut | .WouldBlock) && exited {
+                            st.slots[i].stderr_eof = true
+                        }
+                    },
+                }
+            }
+            if exit_opt is .Some(ex) && st.slots[i].stdout_eof && st.slots[i].stderr_eof {
+                let _ = try {
+                    let old = st.slots.swap_remove(i)?
+                    let _ = try { std.sys.IoChild.close_exit(move old.child)? } catch { std.sys.IoError { .. } => ex }
+                    true
+                } catch {
+                    std.NotFound { .. } => false,
+                }
+                st.events.push(.Exited { buf_id: bid, code: exit_to_code(ex) })
+                produced = true
+            } else {
+                i += 1u64
+            }
+        }
+        produced || st.events.len() > 0u64
+    }
+}
+
+priv fn hub_pop_event(hub: SubprocHub) -> Option<SubprocEvent> needs { std.sys.Process } {
+    let _ = hub.poll_io()
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        if st.events.len() == 0u64 {
+            .None
+        } else {
+            try { .Some(st.events.remove(0u64)?) } catch { std.NotFound { .. } => .None }
+        }
+    }
+}
+
+/// Aborts all still-running child processes during editor shutdown.
+pub fn SubprocHub.shutdown(hub: SubprocHub) needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(hub.inner) { mut st =>
+        while st.slots.len() > 0u64 {
+            let ok = try {
+                let old = st.slots.swap_remove(0u64)?
+                std.sys.IoChild.abort(move old.child)
+                true
+            } catch {
+                std.NotFound { .. } => false,
+            }
+            if !ok { break }
+        }
+    }
+}
+
+/// Production `Subproc` layer backed by `SubprocHub` and `std.sys.spawn_io`.
+pub layer SubprocLive(hub: SubprocHub): Subproc needs { std.sys.Process, std.sys.Env } {
+    fn start_shell(buf_id: u64, cwd: Option<str>) -> bool {
+        hub_start_shell(hub, buf_id, cwd)
+    }
+    fn start_command(buf_id: u64, cmd: str, cwd: Option<str>) -> bool {
+        hub_start_command(hub, buf_id, cmd, cwd)
+    }
+    fn send_input(buf_id: u64, text: str) -> bool {
+        hub_send_input(hub, buf_id, text)
+    }
+    fn close_stdin(buf_id: u64) {
+        hub_close_stdin(hub, buf_id)
+    }
+    fn kill(buf_id: u64) {
+        hub_kill(hub, buf_id)
+    }
+    fn poll() -> Option<SubprocEvent> {
+        hub_pop_event(hub)
+    }
+}
+
+/// Parses a compiler/grep output line of the form `path:line[:col][: ...]` into
+/// `(path, 1-based line, optional 1-based col)`.
+pub fn parse_jump_location(raw: str) -> Option<(str, u64, Option<u64>)> {
+    let line = raw.trim()
+    let bs: [u8] = line
+    let n = bs.len()
+    if n < 3u64 { return .None }
+    // Skip URLs like https://...
+    if std.text.starts_with(line, "http://") || std.text.starts_with(line, "https://") {
+        return .None
+    }
+    let first_colon = std.bytes.find_byte(bs, 0u64, n, ':')
+    if first_colon == 0u64 || first_colon >= n { return .None }
+    let path = line[0u64..first_colon].trim()
+    if path.len() == 0u64 || std.text.contains(path, " ") { return .None }
+    let p = first_colon + 1u64
+    let ln_start = p
+    while p < n && bs[p] >= '0' && bs[p] <= '9' {
+        p += 1u64
+    }
+    if p == ln_start { return .None }
+    let ln_opt: Option<u64> = try {
+        .Some(std.num.parse_u64(line[ln_start..p])?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+    let .Some(ln) = ln_opt else { return .None }
+    if ln == 0u64 { return .None }
+    let col_opt: Option<u64> = if p < n && bs[p] == ':' {
+        let cp = p + 1u64
+        let c_start = cp
+        while cp < n && bs[cp] >= '0' && bs[cp] <= '9' {
+            cp += 1u64
+        }
+        if cp > c_start {
+            let parsed_c: Option<u64> = try {
+                .Some(std.num.parse_u64(line[c_start..cp])?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => .None,
+            }
+            match parsed_c {
+                .Some(c) => if c > 0u64 { .Some(c) } else { .None },
+                .None => .None,
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    .Some((path, ln, col_opt))
+}

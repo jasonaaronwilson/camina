@@ -337,6 +337,80 @@ priv fn draw_static_editor_line(
     }
 }
 
+priv fn draw_ansi_editor_line(
+    mut v: tui.View<Msg>,
+    th: tui.Theme,
+    depth: std.sys.ColorDepth,
+    line_slice: view str,
+    ansi_spans: Vec<AnsiSpan>,
+    ls: u64,
+    le: u64,
+    scroll_x: u64,
+    pane_w: u64,
+    wm: ui.tokens.WidthMethod,
+    sel_vis: Option<(u64, u64)>,
+    search_vis: Option<(u64, u64)>,
+) {
+    let (lead_spaces, byte_start, byte_end) = slice_line_horizontal(line_slice, scroll_x, pane_w, wm)
+    if byte_start >= byte_end {
+        v.spacer(.Fill, .fixed(1u16))
+        return
+    }
+    let vis = line_slice[byte_start..byte_end]
+    let has_overlay = !(sel_vis is .None) || !(search_vis is .None)
+    let first_sp = first_ansi_span_after(ansi_spans, ls + byte_start)
+    let has_ansi = first_sp < ansi_spans.len() && ansi_spans[first_sp].start < ls + byte_end
+    if terminal.has_term_hazard(vis) {
+        if lead_spaces == 0u64 {
+            v.text_untrusted(vis, width: .Fill, height: .fixed(1u16), foreground: th.text.foreground)
+        } else {
+            v.row(width: .Fill, height: .fixed(1u16)) { mut v =>
+                v.spacer(.fixed(lead_spaces.to_u16()), .fixed(1u16))
+                v.text_untrusted(vis, width: .Fill, height: .fixed(1u16), foreground: th.text.foreground)
+            }
+        }
+    } else if !has_ansi && !has_overlay {
+        if lead_spaces == 0u64 {
+            v.text(vis, width: .Fill, height: .fixed(1u16), foreground: th.text.foreground)
+        } else {
+            v.row(width: .Fill, height: .fixed(1u16)) { mut v =>
+                v.spacer(.fixed(lead_spaces.to_u16()), .fixed(1u16))
+                v.text(vis, width: .Fill, height: .fixed(1u16), foreground: th.text.foreground)
+            }
+        }
+    } else {
+        let plain_st = tui.Style.plain()
+        let base_st = tui.Style { foreground: th.text.foreground, background: th.base }
+        v.rich(width: .Fill, height: .fixed(1u16), foreground: th.text.foreground) { mut v =>
+            for _sp in 0..lead_spaces {
+                v.span(" ", plain_st)
+            }
+            let cur = byte_start
+            let k = first_sp
+            let sn = ansi_spans.len()
+            while k < sn && ansi_spans[k].start < ls + byte_end {
+                let sp = ansi_spans[k]
+                let rel_lo = if sp.start > ls { sp.start - ls } else { 0u64 }
+                let rel_hi = if sp.end > ls { std.num.min<u64>(sp.end - ls, le - ls) } else { 0u64 }
+                let slo = std.num.max<u64>(rel_lo, byte_start)
+                let shi = std.num.min<u64>(rel_hi, byte_end)
+                if shi > slo {
+                    if slo > cur {
+                        emit_range_styled(mut v, line_slice, cur, slo, plain_st, th, sel_vis, search_vis)
+                    }
+                    let st = resolve_ansi_style(sp.style, base_st, depth)
+                    emit_range_styled(mut v, line_slice, slo, shi, st, th, sel_vis, search_vis)
+                    cur = shi
+                }
+                k += 1u64
+            }
+            if cur < byte_end {
+                emit_range_styled(mut v, line_slice, cur, byte_end, plain_st, th, sel_vis, search_vis)
+            }
+        }
+    }
+}
+
 priv fn draw_active_editor_pane(
     mut s: EditorState,
     mut v: tui.View<Msg>,
@@ -357,7 +431,9 @@ priv fn draw_active_editor_pane(
     let search_opt = s.search_match
     let scroll_x = s.buffers[idx].scroll_x
     let lang_hint = s.buffers[idx].lang_hint.clone()
-    let use_syntax = s.buffers[idx].major_mode.is_source() && win_end > win_start
+    let is_ansi = s.buffers[idx].is_ansi
+    let use_syntax = !is_ansi && s.buffers[idx].major_mode.is_source() && win_end > win_start
+    let depth = v.color_depth()
 
     let row_h: tui.Sizing = if fixed_height { .fixed(editor_h.to_u16()) } else { .Fill }
 
@@ -426,7 +502,21 @@ priv fn draw_active_editor_pane(
                                 multiline: false,
                             }
                             v.input_box("editor_buf", line_slice, opts)
-                            if use_syntax {
+                            if is_ansi {
+                                let base_st = tui.Style { foreground: th.text.foreground, background: hl_bg }
+                                let k = first_ansi_span_after(s.buffers[idx].ansi_spans, ls)
+                                let sn = s.buffers[idx].ansi_spans.len()
+                                while k < sn && s.buffers[idx].ansi_spans[k].start < le {
+                                    let sp = s.buffers[idx].ansi_spans[k]
+                                    let rel_lo = if sp.start > ls { sp.start - ls } else { 0u64 }
+                                    let rel_hi = if sp.end > ls { std.num.min<u64>(sp.end - ls, le - ls) } else { 0u64 }
+                                    if rel_hi > rel_lo {
+                                        let st = resolve_ansi_style(sp.style, base_st, depth)
+                                        emit_clipped_span(mut v, 0u64, rel_lo, rel_hi, st, search_line)
+                                    }
+                                    k += 1u64
+                                }
+                            } else if use_syntax {
                                 for k in 0..spans.len() {
                                     let sp = spans[k]
                                     if sp.end > sp.start && !(sp.tone is .Plain | .Space) {
@@ -442,6 +532,8 @@ priv fn draw_active_editor_pane(
                                 let hi_st = tui.Style { foreground: th.base, background: th.warn.foreground, bold: true }
                                 v.input_span(lo.to_u32(), (hi - lo).to_u32(), hi_st)
                             }
+                        } else if is_ansi {
+                            draw_ansi_editor_line(mut v, th, depth, line_slice, s.buffers[idx].ansi_spans, ls, le, scroll_x, pane_w, wm, sel_line, search_line)
                         } else {
                             draw_static_editor_line(mut v, th, ov, line_slice, use_syntax, spans, scroll_x, pane_w, wm, sel_line, search_line)
                         }
@@ -463,7 +555,9 @@ priv fn draw_inactive_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: 
     let (caret_line, _caret_col) = s.buffers[idx].line_col_at(s.other_pane.caret, wm)
     let scroll_x = s.other_pane.scroll_x
     let lang_hint = s.buffers[idx].lang_hint.clone()
-    let use_syntax = s.buffers[idx].major_mode.is_source() && win_end > win_start
+    let is_ansi = s.buffers[idx].is_ansi
+    let use_syntax = !is_ansi && s.buffers[idx].major_mode.is_source() && win_end > win_start
+    let depth = v.color_depth()
     let ov = s.theme_overrides.clone()
 
     let lexer = syntax.start(lang_hint)
@@ -510,7 +604,11 @@ priv fn draw_inactive_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: 
                         spans.clear()
                         syntax.lex_line(mut lexer, line_slice, mut spans)
                     }
-                    draw_static_editor_line(mut v, th, ov, line_slice, use_syntax, spans, scroll_x, pane_w, wm, .None, .None)
+                    if is_ansi {
+                        draw_ansi_editor_line(mut v, th, depth, line_slice, s.buffers[idx].ansi_spans, ls, le, scroll_x, pane_w, wm, .None, .None)
+                    } else {
+                        draw_static_editor_line(mut v, th, ov, line_slice, use_syntax, spans, scroll_x, pane_w, wm, .None, .None)
+                    }
                 }
             }
         }
@@ -640,6 +738,12 @@ priv fn draw_modeline(
         v.text_untrusted(label, foreground: name_fg, attributes: name_attrs, bold: is_active)
         if is_active && has_mark {
             v.text("[Mark]", foreground: th.accent.foreground, bold: true)
+        }
+        if s.buffers[idx].process_running {
+            v.text("[run]", foreground: th.ok.foreground, bold: true)
+        } else if s.buffers[idx].process_exit_code is .Some(ec) {
+            let ec_fg = if ec == 0i32 { th.quiet.foreground } else { th.warn.foreground }
+            v.text("[exit ${ec}]", foreground: ec_fg)
         }
         v.spacer(.Fill, .fixed(1u16))
         if pfx.len() > 0u64 {
@@ -917,6 +1021,9 @@ priv fn draw_minibuffer(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme,
     let label = match s.overlay {
         .WriteFile => "Write file: ",
         .GotoLine => "Goto line: ",
+        .CompilePrompt => "Compile command: ",
+        .GrepFindPrompt => "Run find (like this): ",
+        .ShellCommandPrompt => "Shell command: ",
         .ISearch { forward, .. } => if forward { "I-search: " } else { "I-search backward: " },
         _ => "",
     }
@@ -992,7 +1099,7 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
         }
         match s.overlay {
             .CommandPalette | .SwitchBuffer | .FindFile => draw_palette_modal(mut s, mut v, th, vw, vh),
-            .WriteFile | .GotoLine | .ISearch { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
+            .WriteFile | .GotoLine | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .ISearch { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
             .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmMakeDir => (),
         }
     }

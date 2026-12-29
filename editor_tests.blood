@@ -34,11 +34,11 @@ priv layer MemClipboard(slot: std.sync.Shared<std.sync.Mutex<Option<str>>>): Cli
     }
 }
 
-priv fn press_key(mut s: EditorState, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
+priv fn press_key(mut s: EditorState, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
     s.handle_key_event(code, 0u32, mods, terminal.KEY_PRESS)
 }
 
-priv fn type_ascii(mut s: EditorState, text: str) needs { std.sys.Fs, Git, Clipboard } {
+priv fn type_ascii(mut s: EditorState, text: str) needs { std.sys.Fs, Git, Clipboard, Subproc } {
     let bs: [u8] = text
     for i in 0..bs.len() {
         let _ = press_key(mut s, bs[i].to_u32(), 0u8)
@@ -64,7 +64,7 @@ priv fn draw_and_audit(mut app: tui.TestApp<Msg>, mut s: EditorState, label: str
 }
 
 test "cursor motion covers C-f C-b C-n C-p sticky goal_col C-a C-e M-f M-b C-v M-v M-< M-> C-l" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         let s = EditorState.new()
         let content = "hello world\nhi\nabcdefghijkl\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n"
         s.buffers[0u64] = Buffer.new(1u64, "*t*", .None, move content)
@@ -138,7 +138,7 @@ test "cursor motion covers C-f C-b C-n C-p sticky goal_col C-a C-e M-f M-b C-v M
 }
 
 test "utf-8 grapheme stepping moves cleanly over multibyte characters" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         let s = EditorState.new()
         let txt = "aé中z"
         s.buffers[0u64] = Buffer.new(1u64, "*u*", .None, move txt)
@@ -156,7 +156,7 @@ test "utf-8 grapheme stepping moves cleanly over multibyte characters" {
 }
 
 test "editing kill ring mark region undo redo dirty tracking and bracketed paste" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         let s = EditorState.new()
         type_ascii(mut s, "abc")
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
@@ -228,7 +228,7 @@ test "editing kill ring mark region undo redo dirty tracking and bracketed paste
 }
 
 test "ESC acts as Meta prefix and C-g cancels prefixes and overlays" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         let s = EditorState.new()
         type_ascii(mut s, "one two")
         let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
@@ -263,7 +263,7 @@ test "ESC acts as Meta prefix and C-g cancels prefixes and overlays" {
 }
 
 test "file load save save-as save-some CRLF preservation and error handling with MemFs" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.Fs.make_dir_all("proj/sub")?
         std.sys.write_text("proj/hello.blood", "fn hi() {}\n")?
         std.sys.write_text("proj/sub/notes.txt", "line1\r\nline2\r\n")?
@@ -328,7 +328,7 @@ test "file load save save-as save-some CRLF preservation and error handling with
 }
 
 test "C-x C-f fuzzy find-file descends directories opens files and creates new files" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.Fs.make_dir_all("ws/alpha")?
         std.sys.write_text("ws/alpha/code.blood", "pub fn ok() {}\n")?
         std.sys.write_text("ws/readme.md", "# hi\n")?
@@ -362,7 +362,7 @@ test "C-x C-f fuzzy find-file descends directories opens files and creates new f
 }
 
 test "real TempDir file round-trip save and reload" {
-    provide { std.sys.Host, GitLive, ClipboardDisabled } {
+    provide { std.sys.Host, GitLive, ClipboardDisabled, SubprocDisabled } {
         let td = std.r#test.TempDir.with_prefix("emax-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let fp = td.join("demo.blood")?
@@ -379,7 +379,7 @@ test "real TempDir file round-trip save and reload" {
 }
 
 test "buffers disambiguate duplicate names switch with C-x b cycle and confirm dirty kill" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.Fs.make_dir_all("a")?
         std.sys.Fs.make_dir_all("b")?
         std.sys.write_text("a/file.txt", "AAA")?
@@ -441,7 +441,7 @@ test "buffers disambiguate duplicate names switch with C-x b cycle and confirm d
 }
 
 test "M-x command palette fuzzy filters and executes commands and C-s C-r isearch works" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         let s = EditorState.new()
         assert s.show_line_numbers
         assert s.theme_mode is .Dark
@@ -477,7 +477,7 @@ test "M-x command palette fuzzy filters and executes commands and C-s C-r isearc
 }
 
 test "natural exit protects dirty buffers and bare C-c does not force quit" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         let s = EditorState.new()
 
         // Bare C-c returns Redraw, never None
@@ -506,7 +506,7 @@ test "natural exit protects dirty buffers and bare C-c does not force quit" {
 }
 
 test "TestApp renders and passes audit_frame and audit_focus across modes and sizes" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.write_text("main.blood", "namespace app\npub fn main() -> u8 {\n    0u8\n}\n")?
         let s = EditorState.new()
         s.open_path("main.blood")
@@ -578,7 +578,7 @@ test "TestApp renders and passes audit_frame and audit_focus across modes and si
 }
 
 test "C-x 2 C-x 1 C-x o C-x 0 split window max-2 views edit remapping buffer kill and mouse" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.write_text("a.txt", "line1\nline2\nline3\n")?
         std.sys.write_text("b.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\n")?
 
@@ -747,7 +747,7 @@ test "C-x 2 C-x 1 C-x o C-x 0 split window max-2 views edit remapping buffer kil
 }
 
 test "TestApp renders split panes moves cursor on C-x o keeps Tab focus and passes audits" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.write_text("top.blood", "namespace top\npub fn one() -> u8 {\n    1u8\n}\n")?
         std.sys.write_text("bot.rs", "fn two() -> u8 {\n    2u8\n}\n")?
 
@@ -818,7 +818,7 @@ test "TestApp renders split panes moves cursor on C-x o keeps Tab focus and pass
 }
 
 test "C-x b tab completion C-x C-b and C-l recenter near EOF and short files" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.write_text("alpha.txt", "alpha body\n")?
         std.sys.write_text("beta.md", "beta body\n")?
         std.sys.write_text("gamma.blood", "namespace g\n")?
@@ -886,7 +886,7 @@ test "C-x b tab completion C-x C-b and C-l recenter near EOF and short files" {
 }
 
 test "major modes detect markdown text source and fundamental and support M-x switching" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         assert detect_major_mode("doc.md") is .Markdown
         assert detect_major_mode("notes.markdown") is .Markdown
         assert detect_major_mode("todo.txt") is .Text
@@ -980,7 +980,7 @@ priv fn goto_substring(mut b: Buffer, needle: str) {
 }
 
 test "M-q fill-paragraph reflows text and markdown buffers and refuses source buffers" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         // Source and Fundamental buffers refuse M-q without changing text or dirty flag
         let s = EditorState.new()
         let fund_txt = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen"
@@ -1089,7 +1089,7 @@ test "M-q fill-paragraph reflows text and markdown buffers and refuses source bu
 }
 
 test "config ~/.emax.json loads theme presets custom colors options reloads and reports errors" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         // Color parsing
         assert parse_color_spec("#1e1e2e") is .Some(.Rgb { r: 0x1eu8, g: 0x1eu8, b: 0x2eu8 })
         assert parse_color_spec("#f0a") is .Some(.Rgb { r: 0xffu8, g: 0x00u8, b: 0xaau8 })
@@ -1185,7 +1185,7 @@ test "config ~/.emax.json loads theme presets custom colors options reloads and 
         assert s.buffers[s.active].name == ".emax.json"
     }
     // Real TempDir file load check
-    provide { std.sys.Host, GitLive, ClipboardDisabled } {
+    provide { std.sys.Host, GitLive, ClipboardDisabled, SubprocDisabled } {
         let td = std.r#test.TempDir.with_prefix("emax-cfg-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let cp = td.join(".emax.json")?
@@ -1199,7 +1199,7 @@ test "config ~/.emax.json loads theme presets custom colors options reloads and 
 }
 
 test "config keybindings rebind chords prefixes custom prefixes unbind and update palette" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         // Key sequence parsing
         assert parse_key_seq("M-p") == .Some(KeySeq { first: KeyStroke { code: 'p', mods: terminal.MOD_ALT }, second: .None })
         assert parse_key_seq("C-SPC") == .Some(KeySeq { first: KeyStroke { code: 32u32, mods: terminal.MOD_CTRL }, second: .None })
@@ -1395,7 +1395,7 @@ test "GNU long CLI options parse --help --version --theme --config -q --fill-col
     assert parse_cli_args(["--fill-column=abc"]) is .Error { .. }
 
     // apply_cli_options with MemFs
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.Fs.make_dir_all("home")?
         std.sys.write_text("home/.emax.json", "{\"theme\":\"light\",\"line_numbers\":true,\"fill_column\":60}")?
         std.sys.write_text("alt.json", "{\"theme\":\"gruvbox-dark\",\"fill_column\":92}")?
@@ -1533,7 +1533,7 @@ test "git diff parser gutter rendering line shifting and non-repo errors" {
     assert m_multi[4u64] == .Deleted
 
     // Line shifting on insert/delete newline + undo
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         let s = EditorState.new()
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
@@ -1600,7 +1600,7 @@ test "git diff parser gutter rendering line shifting and non-repo errors" {
 }
 
 test "git integration with real repo updates gutter on open save revert and runs git-diff and git-status" {
-    provide { std.sys.Host, GitLive, ClipboardDisabled } {
+    provide { std.sys.Host, GitLive, ClipboardDisabled, SubprocDisabled } {
         let td = std.r#test.TempDir.with_prefix("emax-git-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -1728,7 +1728,7 @@ test "system clipboard syncs M-w C-w C-k C-y minibuffer yank M-x clipboard-copy/
     // Sync via MemClipboard
     let slot: std.sync.Shared<std.sync.Mutex<Option<str>>> = std.sync.Shared.new_mutex<Option<str>>(.None)
     defer std.sync.Shared.release_mutex(move slot)
-    provide { std.sys.MemFs, GitDisabled, MemClipboard(slot) } {
+    provide { std.sys.MemFs, GitDisabled, MemClipboard(slot), SubprocDisabled } {
         let s = EditorState.new()
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
@@ -1798,7 +1798,7 @@ test "system clipboard syncs M-w C-w C-k C-y minibuffer yank M-x clipboard-copy/
     }
 
     // Fallback when clipboard is unavailable
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         let s2 = EditorState.new()
         s2.buffers[0u64] = Buffer.new(1u64, "noc.txt", .None, "abcde")
         s2.buffers[0u64].caret = 0u64
@@ -1824,7 +1824,7 @@ test "system clipboard syncs M-w C-w C-k C-y minibuffer yank M-x clipboard-copy/
 }
 
 test "gutter tilde defaults to off and toggles via gutter_tilde config option" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.Fs.make_dir_all("home")?
         let s = EditorState.new()
         s.viewport_cols = 80u16
@@ -1911,7 +1911,7 @@ test "modeline aligns right of gutter avoids redundant names uses ~/ and elides 
 }
 
 test "hl-line-mode highlights entire focused row in active pane toggles and obeys config" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.Fs.make_dir_all("home")?
         let s = EditorState.new()
         s.viewport_cols = 80u16
@@ -1981,7 +1981,7 @@ test "hl-line-mode highlights entire focused row in active pane toggles and obey
 }
 
 test "C-M-f and C-M-b navigate balanced s-expressions strings comments and report boundaries" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         let s = EditorState.new()
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
@@ -2105,7 +2105,7 @@ test "C-M-f and C-M-b navigate balanced s-expressions strings comments and repor
 }
 
 test "C-M-a beginning-of-defun navigates Blood Python C Lisp and Markdown definitions" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         let s = EditorState.new()
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
@@ -2236,7 +2236,7 @@ test "C-M-a beginning-of-defun navigates Blood Python C Lisp and Markdown defini
 }
 
 test "C-j acts as Return synonym in editor and overlays and C-x u performs undo" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.Fs.make_dir_all("cjdir")?
         std.sys.write_text("cjdir/alpha.txt", "first line\nsecond line\n")?
 
@@ -2338,7 +2338,7 @@ test "tilde path expansion shadowing dotfiles in FindFile and parent directory c
     assert shadow_user_path("/tmp/a/b/~") == "~"
     assert normalize_user_path("/home/alice/src/emax/~/.config/", .Some("/home/alice")) == "/home/alice/.config"
 
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.Fs.make_dir_all("/home/alice/.config/emax")?
         std.sys.write_text("/home/alice/.config/emax/theme.json", "{}\n")?
         std.sys.Fs.make_dir_all("/home/alice/src/emax")?
@@ -2426,7 +2426,7 @@ test "tilde path expansion shadowing dotfiles in FindFile and parent directory c
 }
 
 test "isearch exits on cursor movement commands, ESC, wraps backward, and extends from current hit" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         let s = EditorState.new()
         s.buffers[0u64] = Buffer.new(1u64, "isearch.txt", .None, "alpha12 alpha12\nline two alpha12 end")
         s.buffers[0u64].caret = 0u64
@@ -2515,7 +2515,7 @@ test "wide FindFile popup shows parent entries and non-nested buffer dirs with q
     assert is_same_or_under_dir("ws/alpha/deep", "ws/alpha")
     assert !is_same_or_under_dir("ws/beta", "ws/alpha")
 
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         std.sys.Fs.make_dir_all("/home/alice/src/emax/sub")?
         std.sys.Fs.make_dir_all("/home/alice/src/sibling")?
         std.sys.Fs.make_dir_all("/home/alice/.config/app")?
@@ -2645,7 +2645,7 @@ test "C-M-k kill-sexp C-M-u backward-up-list and M-backslash delete-horizontal-s
     assert command_from_name("backward-up-list") == .Some(.BackwardUpList)
     assert command_from_name("delete-horizontal-space") == .Some(.DeleteHorizontalSpace)
 
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
         let s = EditorState.new()
         s.buffers[0u64] = Buffer.new(1u64, "ops.blood", .None, "fn f() { let x = (1 + (2 * 3)) + foo }")
 
@@ -2713,5 +2713,188 @@ test "C-M-k kill-sexp C-M-u backward-up-list and M-backslash delete-horizontal-s
         let _ = press_key(mut s, 'k', terminal.MOD_CTRL | terminal.MOD_ALT)
         assert buffer_text_str(mut s.buffers[0u64]) == "(unclosed"
         assert s.status_is_err
+    }
+}
+
+priv struct FakeSubprocState {
+    started_shells: Vec<u64>,
+    started_cmds: Vec<(u64, str)>,
+    sent_inputs: Vec<(u64, str)>,
+    events: Vec<SubprocEvent>,
+}
+
+priv layer MemSubproc(slot: std.sync.Shared<std.sync.Mutex<FakeSubprocState>>): Subproc {
+    fn start_shell(buf_id: u64, _cwd: Option<str>) -> bool {
+        std.sync.Shared.with_mutex(slot) { mut st =>
+            st.started_shells.push(buf_id)
+        }
+        true
+    }
+    fn start_command(buf_id: u64, cmd: str, _cwd: Option<str>) -> bool {
+        std.sync.Shared.with_mutex(slot) { mut st =>
+            st.started_cmds.push((buf_id, cmd.clone()))
+        }
+        true
+    }
+    fn send_input(buf_id: u64, text: str) -> bool {
+        std.sync.Shared.with_mutex(slot) { mut st =>
+            st.sent_inputs.push((buf_id, text.clone()))
+        }
+        true
+    }
+    fn close_stdin(_buf_id: u64) {}
+    fn kill(_buf_id: u64) {}
+    fn poll() -> Option<SubprocEvent> {
+        std.sync.Shared.with_mutex(slot) { mut st =>
+            if st.events.len() == 0u64 {
+                .None
+            } else {
+                try { .Some(st.events.remove(0u64)?) } catch { std.NotFound { .. } => .None }
+            }
+        }
+    }
+}
+
+test "ANSI SGR coloring, simple line edits, and split escape sequences" {
+    let spans = Vec.new<AnsiSpan>()
+    let ast = AnsiState.new()
+    let text = ""
+    let mark = 0u64
+
+    // SGR color + bold split across two chunks
+    let (t1, m1) = apply_ansi_chunk(text, mark, mut spans, mut ast, "plain \u{1b}[1;3")
+    let (t2, m2) = apply_ansi_chunk(t1, m1, mut spans, mut ast, "1mRED\u{1b}[0m end\n")
+    assert t2 == "plain RED end\n"
+    assert m2 == 14u64
+    assert spans.len() == 1u64
+    assert spans[0u64].start == 6u64
+    assert spans[0u64].end == 9u64
+    assert spans[0u64].style.bold
+    assert spans[0u64].style.fg == .Some(.Palette { idx: 1u8 })
+
+    // Carriage return overwrites current line (progress bar) and ESC[K clears tail
+    let (t3, m3) = apply_ansi_chunk(t2, m2, mut spans, mut ast, "10% loading...")
+    let (t4, m4) = apply_ansi_chunk(t3, m3, mut spans, mut ast, "\r100%\u{1b}[K\n")
+    assert t4 == "plain RED end\n100%\n"
+    assert m4 == 19u64
+
+    // Backspace and OSC title sequence stripped
+    let (t5, m5) = apply_ansi_chunk(t4, m4, mut spans, mut ast, "\u{1b}]0;my title\u{7}abx\u{8}c\n")
+    assert t5 == "plain RED end\n100%\nabc\n"
+    assert m5 == 23u64
+
+    // Jump location parser for compile / grep-find
+    assert parse_jump_location("src/app.blood:12:4: error: bad") == .Some(("src/app.blood", 12u64, .Some(4u64)))
+    assert parse_jump_location("README.md:5: # Title") == .Some(("README.md", 5u64, .None))
+    assert parse_jump_location("https://example.com:8080") is .None
+    assert parse_jump_location("no location here") is .None
+}
+
+test "M-x shell, compile, grep-find, and M-! shell-command with ANSI rendering and jump-to-error" {
+    assert command_from_name("shell") == .Some(.Shell)
+    assert command_from_name("compile") == .Some(.Compile)
+    assert command_from_name("grep-find") == .Some(.GrepFind)
+    assert command_from_name("shell-command") == .Some(.ShellCommand)
+
+    let init_st = FakeSubprocState {
+        started_shells: Vec.new<u64>(),
+        started_cmds: Vec.new<(u64, str)>(),
+        sent_inputs: Vec.new<(u64, str)>(),
+        events: Vec.new<SubprocEvent>(),
+    }
+    let slot = std.sync.Shared.new_mutex<FakeSubprocState>(move init_st)
+    defer std.sync.Shared.release_mutex(move slot)
+
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, MemSubproc(slot) } {
+        std.sys.Fs.make_dir_all("src")?
+        std.sys.write_text("src/app.blood", "line 1\n  line 2\nline 3\n")?
+
+        let s = EditorState.new()
+        let app = tui.TestApp.new(100u16, 28u16)
+
+        // M-x shell opens *shell*, receives ANSI output, submits command on Enter
+        assert s.execute_command(.Shell) is .Redraw
+        assert s.buffers[s.active].name == "*shell*"
+        assert s.buffers[s.active].process_running
+        let sh_id = s.buffers[s.active].id
+        std.sync.Shared.with_mutex(slot) { mut st =>
+            st.events.push(.Output { buf_id: sh_id, data: "\u{1b}[32m$ \u{1b}[0m" })
+        }
+        let _ = s.handle_msg(.SubprocPoll)
+        type_ascii(mut s, "echo hi")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        let sent_ok = std.sync.Shared.with_mutex(slot) { st =>
+            st.sent_inputs.len() == 2u64
+                && std.text.contains(st.sent_inputs[0u64].1, "$$PWD")
+                && std.text.starts_with(st.sent_inputs[1u64].1, "echo hi\n")
+        }
+        assert sent_ok
+        draw_and_audit(mut app, mut s, "shell-100x28")
+        assert app.contains("*shell*")
+
+        // M-x compile opens prompt, runs command, renders ANSI, Enter jumps to file:line:col
+        assert s.execute_command(.Compile) is .Redraw
+        assert s.overlay is .CompilePrompt
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].name == "*compile*"
+        let comp_id = s.buffers[s.active].id
+        std.sync.Shared.with_mutex(slot) { mut st =>
+            st.events.push(.Output { buf_id: comp_id, data: "\u{1b}[31msrc/app.blood:2:3: boom\u{1b}[0m\n" })
+            st.events.push(.Exited { buf_id: comp_id, code: .Some(1i32) })
+        }
+        let _ = s.handle_msg(.SubprocPoll)
+        assert !s.buffers[s.active].process_running
+        draw_and_audit(mut app, mut s, "compile-100x28")
+        assert app.contains("src/app.blood:2:3: boom")
+        s.buffers[s.active].goto_line(3u64)
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].name == "app.blood"
+        assert s.buffers[s.active].caret_line_col(.Unicode) == (1u64, 2u64)
+
+        // M-! opens ShellCommandPrompt and runs into *Shell Command Output*
+        let _ = press_key(mut s, '!', terminal.MOD_ALT | terminal.MOD_SHIFT)
+        assert s.overlay is .ShellCommandPrompt
+        type_ascii(mut s, "uname -a")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].name == "*Shell Command Output*"
+
+        // Kitty-style Alt+Shift+1 also triggers M-!
+        let _ = press_key(mut s, '1', terminal.MOD_ALT | terminal.MOD_SHIFT)
+        assert s.overlay is .ShellCommandPrompt
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+    }
+}
+
+test "live SubprocLive shell emits ANSI prompt and runs command" {
+    let hub = SubprocHub.new()
+    provide { std.sys.Host, GitDisabled, ClipboardDisabled, SubprocLive(hub) } {
+        defer hub.release()
+        defer hub.shutdown()
+        let s = EditorState.new()
+        assert s.execute_command(.Shell) is .Redraw
+        let sh_id = s.buffers[s.active].id
+        let got_prompt = false
+        for _ in 0u64..500u64 {
+            let _ = s.drain_subproc_events()
+            let txt = buffer_text_str(mut s.buffers[s.active])
+            if std.text.contains(txt, "$ ") {
+                got_prompt = true
+                break
+            }
+        }
+        assert got_prompt
+        // Send a command and wait for its output
+        assert Subproc.send_input(sh_id, "echo EMAX_SHELL_OK\nexit\n")
+        let got_out = false
+        for _ in 0u64..500u64 {
+            let _ = s.drain_subproc_events()
+            let txt = buffer_text_str(mut s.buffers[s.active])
+            if std.text.contains(txt, "EMAX_SHELL_OK") {
+                got_out = true
+                break
+            }
+        }
+        assert got_out
     }
 }

@@ -6,6 +6,16 @@ namespace emax
 priv const BUFFER_MAX_UNDO_EDITS: u64 = 256u64
 priv const BUFFER_MAX_UNDO_BYTES: u64 = 4_194_304u64
 
+/// Role of a buffer (regular file vs subprocess output / interactive shell).
+@derive(Copy, std.Eq, std.Show)
+pub enum BufferKind {
+    File,
+    Shell,
+    Compile,
+    GrepFind,
+    ShellCommand,
+}
+
 /// One open text buffer backed by `ui.doc.Document`.
 pub struct Buffer {
     pub id: u64,
@@ -30,6 +40,13 @@ pub struct Buffer {
     priv last_delta: Option<ui.doc.EditDelta>,
     priv git_marks: Vec<GitLineMark>,
     priv has_git_diff: bool,
+    pub kind: BufferKind = .File,
+    pub is_ansi: bool = false,
+    pub ansi_spans: Vec<AnsiSpan>,
+    pub ansi_state: AnsiState,
+    pub process_mark: u64 = 0u64,
+    pub process_running: bool = false,
+    pub process_exit_code: Option<i32> = .None,
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -217,6 +234,8 @@ pub fn Buffer.new(id: u64, move name: str, path: Option<str>, move raw_text: str
         last_delta: .None,
         git_marks: Vec.new<GitLineMark>(),
         has_git_diff: false,
+        ansi_spans: Vec.new<AnsiSpan>(),
+        ansi_state: AnsiState.new(),
     }
     b.sync()
     move b
@@ -846,6 +865,90 @@ pub fn Buffer.kill_word_backward(mut b: Buffer) -> Option<str> {
     if target >= p { return .None }
     let killed = b.cache[target..p].clone()
     if apply_replace(mut b, target, p, "") { .Some(killed) } else { .None }
+}
+
+/// Creates a new ANSI-enabled subprocess buffer (`*shell*`, `*compile*`, `*grep-find*`,
+/// or `*Shell Command Output*`) with infinite scrollback.
+pub fn Buffer.new_process(id: u64, move name: str, kind: BufferKind, move initial_text: str) -> Buffer {
+    let b = Buffer.new(id, move name, .None, move initial_text)
+    b.kind = kind
+    b.is_ansi = true
+    b.major_mode = .Fundamental
+    b.lang_hint = ""
+    b.dirty = false
+    b.sync()
+    b.process_mark = b.cache.len()
+    b.caret = b.process_mark
+    b
+}
+
+/// Resets an ANSI subprocess buffer with fresh header text (used when re-running compile/grep/shell-command).
+pub fn Buffer.reset_process_buffer(mut b: Buffer, move initial_text: str) {
+    let (norm, _crlf) = normalize_crlf(initial_text)
+    b.doc = ui.doc.Document.new(move norm, make_history_limit())
+    b.cache_valid = false
+    b.ansi_spans.clear()
+    b.ansi_state.reset()
+    b.dirty = false
+    b.saved_undo_len = .Some(0u64)
+    b.mark = .None
+    b.goal_col = .None
+    b.scroll_y = 0u64
+    b.scroll_x = 0u64
+    b.process_exit_code = .None
+    b.sync()
+    b.process_mark = b.cache.len()
+    b.caret = b.process_mark
+}
+
+/// Applies a chunk of ANSI subprocess output at `b.process_mark`, updating `ansi_spans` and
+/// following the output end when the caret was at or after the previous `process_mark`.
+pub fn Buffer.append_ansi_chunk(mut b: Buffer, chunk: str) {
+    if chunk.len() == 0u64 { return }
+    b.sync()
+    let old_mark = b.process_mark
+    let follow = b.caret >= old_mark
+    let (next_text, new_mark) = apply_ansi_chunk(b.cache, old_mark, mut b.ansi_spans, mut b.ansi_state, chunk)
+    let next_len = next_text.len()
+    b.doc = ui.doc.Document.new(move next_text, make_history_limit())
+    b.cache_valid = false
+    b.sync()
+    b.process_mark = std.num.min<u64>(new_mark, next_len)
+    if follow {
+        b.caret = clamp_char_offset(b.cache, b.process_mark)
+        b.goal_col = .None
+    } else if b.caret > next_len {
+        b.caret = next_len
+    }
+}
+
+/// Returns the plain text of the line currently containing `b.caret`.
+pub fn Buffer.current_line_text(mut b: Buffer) -> str {
+    b.sync()
+    let ln = b.line_of_offset(b.caret)
+    let (ls, le) = b.line_bounds(ln)
+    b.cache[ls..le].clone()
+}
+
+/// Consumes user input from `b.process_mark` to end of buffer for `*shell*`, appending a newline
+/// if needed and advancing `b.process_mark` past the submitted line.
+pub fn Buffer.take_shell_input(mut b: Buffer) -> Option<str> {
+    b.sync()
+    if b.caret < b.process_mark {
+        return .None
+    }
+    let n = b.cache.len()
+    let pm = std.num.min<u64>(b.process_mark, n)
+    let raw = if pm < n { b.cache[pm..n].clone() } else { "" }
+    let to_send = if raw.ends_with("\n") { raw.clone() } else { "${raw}\n" }
+    if !raw.ends_with("\n") {
+        let _ = apply_replace(mut b, n, n, "\n")
+    }
+    b.sync()
+    b.process_mark = b.cache.len()
+    b.caret = b.process_mark
+    b.goal_col = .None
+    .Some(to_send)
 }
 
 /// Deletes all horizontal whitespace (`' '` and `'\t'`) around caret (`M-\`).

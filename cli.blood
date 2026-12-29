@@ -290,14 +290,15 @@ pub fn apply_cli_options(mut s: EditorState, opts: CliOptions, default_cfg_path:
     if opts.no_init_file {
         s.set_config_path(default_cfg_path)
     } else if opts.config_path is .Some(explicit) {
-        s.set_config_path(.Some(explicit.clone()))
+        let resolved = normalize_user_path(explicit, s.home_dir)
+        s.set_config_path(.Some(resolved.clone()))
         let exists = try {
-            std.sys.Fs.exists(explicit)?
+            std.sys.Fs.exists(resolved)?
         } catch {
             std.sys.IoError { .. } => false,
         }
         if !exists {
-            cfg_warn = .Some("Cannot read ${explicit}: not found")
+            cfg_warn = .Some("Cannot read ${resolved}: not found")
         } else {
             cfg_warn = s.load_config()
         }
@@ -326,7 +327,7 @@ pub fn apply_cli_options(mut s: EditorState, opts: CliOptions, default_cfg_path:
     for i in 0..opts.files.len() {
         let fa = opts.files[i]
         if fa.line is .Some(line_1) {
-            let norm = std.path.normalize(fa.path.trim())
+            let norm = normalize_user_path(fa.path, s.home_dir)
             if find_buffer_by_path(s.buffers, norm) is .Some(idx) {
                 s.buffers[idx].goto_line(line_1)
                 if fa.col is .Some(col_1) {

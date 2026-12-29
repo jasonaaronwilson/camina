@@ -59,7 +59,7 @@ blood test
 
 | Key | Action |
 | --- | --- |
-| `C-x C-f` | Open or create a file |
+| `C-x C-f` | Open or create a file (`~` expansion, offers to create missing parent directories) |
 | `C-x C-s` / `C-x C-w` | Save buffer / Save as |
 | `C-x s` | Save all modified file buffers |
 | `C-x b` / `C-x C-b` / `C-x k` | Switch buffer (fuzzy + `Tab`) / Kill buffer |
@@ -75,11 +75,12 @@ blood test
 | `C-SPC` / `C-x h` | Set mark / Mark whole buffer |
 | `C-k` / `C-w` / `M-w` / `C-y` | Kill line / Kill region / Copy region / Yank |
 | `M-q` | Reflow paragraph in Markdown/Text modes |
-| `C-/` (`C-_`) / `M-_` | Undo / Redo |
+| `C-/` (`C-_`, `C-x u`) / `M-_` | Undo / Redo |
 | `C-g` | Cancel prefix, prompt, or mark |
 | `C-x C-c` | Quit |
 
-`ESC` works as a prefix for Meta (`M-`) bindings.
+`ESC` works as a prefix for Meta (`M-`) bindings, and `C-j` acts as a
+synonym for `RET`.
 
 ## Configuration (`~/.emax.json`)
 

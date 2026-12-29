@@ -33,6 +33,7 @@ pub enum OverlayKind {
     ISearch { forward: bool, origin_caret: u64, origin_scroll: u64 },
     ConfirmKillBuffer,
     ConfirmQuit,
+    ConfirmMakeDir,
 }
 
 /// One entry in the `C-x C-f` fuzzy file picker directory listing.
@@ -86,6 +87,11 @@ pub struct EditorState {
     pub palette_selected: u64,
     pub file_dir: str,
     pub file_entries: Vec<FileCandidate>,
+    pub file_dir_exists: bool = true,
+    priv pending_mkdir_dir: str = "",
+    priv pending_mkdir_save_path: Option<str> = .None,
+    priv pending_mkdir_buf_idx: u64 = 0u64,
+    priv pending_mkdir_reopen_find: bool = false,
     pub kill_ring: str,
     priv last_was_kill: bool,
     pub search_match: Option<(u64, u64)>,
@@ -141,6 +147,67 @@ priv fn is_alt(code: u32, key: u32, mods: u8, letter: u32) -> bool {
 priv fn is_ctrl_alt(code: u32, key: u32, mods: u8, letter: u32) -> bool {
     let m = mod_bits(mods)
     m == (terminal.MOD_CTRL | terminal.MOD_ALT) && key_matches_letter(code, key, letter)
+}
+
+priv fn is_return_key(code: u32, key: u32, mods: u8) -> bool {
+    (code == terminal.KEY_ENTER && mod_bits(mods) == 0u8) || is_ctrl(code, key, mods, 'j')
+}
+
+priv fn overlay_prompt_event(code: u32, key: u32, mods: u8) -> tui.KeyEvent {
+    if is_ctrl(code, key, mods, 'j') {
+        tui.KeyEvent { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }
+    } else {
+        tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS }
+    }
+}
+
+priv fn perform_undo(mut s: EditorState) {
+    let (ew, eh) = s.editor_dims()
+    if s.buffers[s.active].undo() {
+        sync_other_pane_after_edit(mut s)
+        s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+        s.set_status("Undo", false)
+    } else {
+        s.set_status("No further undo", false)
+    }
+    s.last_was_kill = false
+}
+
+priv fn is_existing_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn missing_parent_dir(norm_path: str) -> Option<str> needs { std.sys.Fs } {
+    let parent = try {
+        std.path.parent(norm_path)?
+    } catch {
+        std.NotFound {} => return .None,
+    }
+    if parent.len() == 0u64 || parent == "." || parent == "/" {
+        return .None
+    }
+    let exists = try {
+        std.sys.Fs.exists(parent)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists { .None } else { .Some(parent) }
+}
+
+priv fn prompt_make_dir(mut s: EditorState, move dir: str, buf_idx: u64, move save_path: Option<str>, reopen_find: bool) {
+    let disp = shorten_home_path(dir, s.home_dir)
+    s.prefix = .None
+    s.overlay = .ConfirmMakeDir
+    s.pending_mkdir_dir = move dir
+    s.pending_mkdir_buf_idx = buf_idx
+    s.pending_mkdir_save_path = move save_path
+    s.pending_mkdir_reopen_find = reopen_find
+    s.set_status("Directory ${disp} does not exist; create? (y/n)", false)
 }
 
 priv fn report_sexp_move(mut s: EditorState, res: SexpMove) {
@@ -564,7 +631,11 @@ pub fn EditorState.open_path(mut s: EditorState, raw_path: str) needs { std.sys.
         s.set_status("Empty path", true)
         return
     }
-    let norm = std.path.normalize(trimmed)
+    let norm = normalize_user_path(trimmed, s.home_dir)
+    if norm.len() == 0u64 {
+        s.set_status("Empty path", true)
+        return
+    }
     if find_buffer_by_path(s.buffers, norm) is .Some(existing) {
         s.switch_to_index(existing)
         let nm = s.buffers[existing].name.clone()
@@ -576,8 +647,17 @@ pub fn EditorState.open_path(mut s: EditorState, raw_path: str) needs { std.sys.
     } catch {
         std.sys.IoError { .. } => false,
     }
+    let disp = shorten_home_path(norm, s.home_dir)
     let content = ""
-    let status = "(New file) ${norm}"
+    let status = if !exists {
+        if missing_parent_dir(norm) is .Some(_) {
+            "(New file) ${disp} (parent directory does not exist)"
+        } else {
+            "(New file) ${disp}"
+        }
+    } else {
+        "(New file) ${disp}"
+    }
     let is_err = false
     if exists {
         let read_ok = false
@@ -640,11 +720,17 @@ pub fn EditorState.load_args(mut s: EditorState, args: Vec<str>) needs { std.sys
     }
 }
 
-priv fn write_buffer_to(mut s: EditorState, idx: u64, raw_path: str) -> bool needs { std.sys.Fs, Git } {
-    let norm = std.path.normalize(raw_path.trim())
+priv fn write_buffer_to_inner(mut s: EditorState, idx: u64, raw_path: str, offer_mkdir: bool) -> bool needs { std.sys.Fs, Git } {
+    let norm = normalize_user_path(raw_path, s.home_dir)
     if norm.len() == 0u64 {
         s.set_status("Empty save path", true)
         return false
+    }
+    if offer_mkdir {
+        if missing_parent_dir(norm) is .Some(parent) {
+            prompt_make_dir(mut s, move parent, idx, .Some(norm), false)
+            return false
+        }
     }
     let data = s.buffers[idx].text_for_save()
     let lines = s.buffers[idx].line_count()
@@ -666,7 +752,8 @@ priv fn write_buffer_to(mut s: EditorState, idx: u64, raw_path: str) -> bool nee
     let new_name = unique_buffer_name(s.buffers, base, .Some(idx))
     s.buffers[idx].mark_saved(norm, move new_name)
     refresh_buffer_git_marks(mut s, idx)
-    s.set_status("Wrote ${norm} (${lines} lines)", false)
+    let disp = shorten_home_path(norm, s.home_dir)
+    s.set_status("Wrote ${disp} (${lines} lines)", false)
     true
 }
 
@@ -677,7 +764,7 @@ pub fn EditorState.save_active(mut s: EditorState) -> bool needs { std.sys.Fs, G
         .None => .None,
     }
     match move path_opt {
-        .Some(p) => write_buffer_to(mut s, s.active, p),
+        .Some(p) => write_buffer_to_inner(mut s, s.active, p, true),
         .None => {
             s.open_write_file_prompt()
             false
@@ -687,7 +774,7 @@ pub fn EditorState.save_active(mut s: EditorState) -> bool needs { std.sys.Fs, G
 
 /// Saves the active buffer to `raw_path` and updates its path, name, and language hint.
 pub fn EditorState.save_active_as(mut s: EditorState, raw_path: str) -> bool needs { std.sys.Fs, Git } {
-    write_buffer_to(mut s, s.active, raw_path)
+    write_buffer_to_inner(mut s, s.active, raw_path, true)
 }
 
 /// Saves all modified buffers that already have file paths (`C-x s`).
@@ -704,7 +791,7 @@ pub fn EditorState.save_all_modified(mut s: EditorState) needs { std.sys.Fs, Git
         }
         match move p_opt {
             .Some(p) => {
-                if write_buffer_to(mut s, i, p) {
+                if write_buffer_to_inner(mut s, i, p, false) {
                     saved += 1u64
                 } else {
                     failed += 1u64
@@ -988,17 +1075,23 @@ priv fn candidate_comes_first(a: FileCandidate, b: FileCandidate) -> bool {
 }
 
 priv fn load_file_dir(mut s: EditorState, dir: str) needs { std.sys.Fs } {
-    let norm_dir = if dir.len() == 0u64 { "." } else { std.path.normalize(dir) }
+    let norm_dir = if dir.len() == 0u64 { "." } else { std.path.normalize(expand_user_path(dir, s.home_dir)) }
     s.file_dir = norm_dir.clone()
     s.file_entries.clear()
-    let raw = try {
-        std.sys.Fs.list(norm_dir)?
+    let raw = Vec.new<std.sys.DirEntry>()
+    let listed_ok = try {
+        raw = std.sys.Fs.list(norm_dir)?
+        true
     } catch {
-        std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+        std.sys.IoError { .. } => false,
+    }
+    s.file_dir_exists = listed_ok
+    if !listed_ok {
+        return
     }
     let collected = Vec.with_capacity<FileCandidate>(raw.len())
     for i in 0..raw.len() {
-        let is_dir = raw[i].kind is .Dir
+        let is_dir = (raw[i].kind is .Dir) || ((raw[i].kind is .Symlink) && is_existing_dir(join_dir_name(norm_dir, raw[i].name)))
         collected.push(FileCandidate { name: raw[i].name.clone(), is_dir })
     }
     // Sort dirs first, then files alphabetically.
@@ -1076,6 +1169,29 @@ priv fn join_dir_name(dir: str, name: str) -> str {
     }
 }
 
+priv fn resolve_find_file_query(raw: str, home_dir: Option<str>) -> (str, str) {
+    let eff = shadow_user_path(raw)
+    if eff == "~" {
+        return match home_dir {
+            .Some(h) => {
+                let ht = h.trim()
+                if ht.len() > 0u64 { (std.path.normalize(ht), "") } else { (".", "~") }
+            },
+            .None => (".", "~"),
+        }
+    }
+    let exp = expand_user_path(eff, home_dir)
+    let (dp, _pfx, nq) = split_dir_query(exp)
+    (std.path.normalize(dp), nq)
+}
+
+priv fn sync_find_file_dir(mut s: EditorState) needs { std.sys.Fs } {
+    let (dp, _nq) = resolve_find_file_query(s.prompt_input.text(), s.home_dir)
+    if dp != s.file_dir {
+        load_file_dir(mut s, dp)
+    }
+}
+
 /// Refreshes `s.palette_matches` for the active modal overlay (`CommandPalette`, `SwitchBuffer`,
 /// or `FindFile`).
 pub fn EditorState.refresh_matches(mut s: EditorState) {
@@ -1119,7 +1235,7 @@ pub fn EditorState.refresh_matches(mut s: EditorState) {
         },
         .FindFile => {
             s.palette_matches.clear()
-            let (_dp, _pfx, name_q) = split_dir_query(q)
+            let (_dp, name_q) = resolve_find_file_query(q, s.home_dir)
             let n = s.file_entries.len()
             if name_q.len() == 0u64 {
                 for i in 0..n { s.palette_matches.push(i) }
@@ -1174,7 +1290,7 @@ pub fn EditorState.open_find_file(mut s: EditorState) needs { std.sys.Fs } {
     }
     let dir_use = if start_dir.len() == 0u64 { "." } else { start_dir }
     load_file_dir(mut s, dir_use)
-    let seed = ensure_trailing_slash(dir_use)
+    let seed = ensure_trailing_slash(shorten_home_path(dir_use, s.home_dir))
     s.prompt_input.set_text(move seed)
     s.palette_selected = 0u64
     s.refresh_matches()
@@ -1185,7 +1301,7 @@ pub fn EditorState.open_write_file_prompt(mut s: EditorState) {
     s.prefix = .None
     s.overlay = .WriteFile
     let seed = match s.buffers[s.active].path {
-        .Some(p) => p.clone(),
+        .Some(p) => shorten_home_path(p, s.home_dir),
         .None => "",
     }
     s.prompt_input.set_text(move seed)
@@ -1240,6 +1356,10 @@ priv fn close_overlay(mut s: EditorState) {
     s.search_match = .None
     s.palette_matches.clear()
     s.palette_selected = 0u64
+    s.pending_mkdir_dir = ""
+    s.pending_mkdir_save_path = .None
+    s.pending_mkdir_buf_idx = 0u64
+    s.pending_mkdir_reopen_find = false
 }
 
 priv fn cancel_all(mut s: EditorState) {
@@ -1447,14 +1567,7 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         },
         .MarkWholeBuffer => { s.buffers[s.active].mark_whole_buffer(); s.set_status("Mark set", false); .Redraw },
         .Undo => {
-            if s.buffers[s.active].undo() {
-                sync_other_pane_after_edit(mut s)
-                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
-                s.set_status("Undo", false)
-            } else {
-                s.set_status("No further undo", false)
-            }
-            s.last_was_kill = false
+            perform_undo(mut s)
             .Redraw
         },
         .Redo => {
@@ -1655,7 +1768,7 @@ priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action nee
                 let target = join_dir_name(s.file_dir, name)
                 if is_dir {
                     load_file_dir(mut s, target)
-                    let seed = ensure_trailing_slash(s.file_dir)
+                    let seed = ensure_trailing_slash(shorten_home_path(s.file_dir, s.home_dir))
                     s.prompt_input.set_text(move seed)
                     s.palette_selected = 0u64
                     s.refresh_matches()
@@ -1666,11 +1779,33 @@ priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action nee
                     .Redraw
                 }
             } else {
-                close_overlay(mut s)
-                if typed.trim().len() > 0u64 {
-                    s.open_path(typed)
+                let trimmed = typed.trim()
+                if trimmed.len() == 0u64 {
+                    close_overlay(mut s)
+                    return .Redraw
                 }
-                .Redraw
+                let eff = shadow_user_path(trimmed)
+                let trailing_slash = eff.ends_with("/") || eff == "~"
+                let norm = normalize_user_path(eff, s.home_dir)
+                if is_existing_dir(norm) {
+                    load_file_dir(mut s, norm)
+                    let seed = ensure_trailing_slash(shorten_home_path(s.file_dir, s.home_dir))
+                    s.prompt_input.set_text(move seed)
+                    s.palette_selected = 0u64
+                    s.refresh_matches()
+                    return .Redraw
+                } else if trailing_slash {
+                    close_overlay(mut s)
+                    prompt_make_dir(mut s, move norm, s.active, .None, true)
+                    return .Redraw
+                } else {
+                    close_overlay(mut s)
+                    s.open_path(norm)
+                    if missing_parent_dir(norm) is .Some(parent) {
+                        prompt_make_dir(mut s, move parent, s.active, .None, false)
+                    }
+                    return .Redraw
+                }
             }
         },
         _ => .Redraw,
@@ -1678,6 +1813,13 @@ priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action nee
 }
 
 priv fn tab_complete_find_file(mut s: EditorState) needs { std.sys.Fs } {
+    if shadow_user_path(s.prompt_input.text()) == "~" && (s.home_dir is .Some(_)) {
+        load_file_dir(mut s, expand_user_path("~", s.home_dir))
+        s.prompt_input.set_text("~/")
+        s.palette_selected = 0u64
+        s.refresh_matches()
+        return
+    }
     if s.palette_matches.len() == 0u64 || s.palette_selected >= s.palette_matches.len() { return }
     let ei = s.palette_matches[s.palette_selected]
     let is_dir = s.file_entries[ei].is_dir
@@ -1685,10 +1827,10 @@ priv fn tab_complete_find_file(mut s: EditorState) needs { std.sys.Fs } {
     let target = join_dir_name(s.file_dir, name)
     if is_dir {
         load_file_dir(mut s, target)
-        let seed = ensure_trailing_slash(s.file_dir)
+        let seed = ensure_trailing_slash(shorten_home_path(s.file_dir, s.home_dir))
         s.prompt_input.set_text(move seed)
     } else {
-        s.prompt_input.set_text(move target)
+        s.prompt_input.set_text(shorten_home_path(target, s.home_dir))
     }
     s.palette_selected = 0u64
     s.refresh_matches()
@@ -1726,6 +1868,64 @@ priv fn handle_confirm_key(mut s: EditorState, code: u32, key: u32, mods: u8, ki
     .Redraw
 }
 
+priv fn handle_confirm_mkdir_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git } {
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        cancel_all(mut s)
+        return .Redraw
+    }
+    let m = mod_bits(mods)
+    if m == 0u8 && (code == 'y' || code == 'Y') {
+        let dir = s.pending_mkdir_dir.clone()
+        let buf_idx = s.pending_mkdir_buf_idx
+        let save_path: Option<str> = match s.pending_mkdir_save_path {
+            .Some(p) => .Some(p.clone()),
+            .None => .None,
+        }
+        let reopen = s.pending_mkdir_reopen_find
+        close_overlay(mut s)
+        let mk_err = ""
+        let ok = try {
+            std.sys.Fs.make_dir_all(dir)?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let disp_err = shorten_home_path(dir, s.home_dir)
+                mk_err = "Cannot create directory ${disp_err}: ${io_error_label(kind)}"
+                false
+            },
+        }
+        if !ok {
+            s.set_status(move mk_err, true)
+            return .Redraw
+        }
+        if move save_path is .Some(sp) {
+            if buf_idx < s.buffers.len() {
+                let _ = write_buffer_to_inner(mut s, buf_idx, sp, false)
+            }
+        } else if reopen {
+            s.overlay = .FindFile
+            load_file_dir(mut s, dir)
+            let seed = ensure_trailing_slash(shorten_home_path(s.file_dir, s.home_dir))
+            s.prompt_input.set_text(move seed)
+            s.palette_selected = 0u64
+            s.refresh_matches()
+            let disp = shorten_home_path(dir, s.home_dir)
+            s.set_status("Created directory ${disp}", false)
+        } else {
+            let disp = shorten_home_path(dir, s.home_dir)
+            s.set_status("Created directory ${disp}", false)
+        }
+        return .Redraw
+    }
+    if m == 0u8 && (code == 'n' || code == 'N') {
+        let had_save = s.pending_mkdir_save_path is .Some(_)
+        close_overlay(mut s)
+        s.set_status(if had_save { "Canceled" } else { "Directory not created" }, false)
+        return .Redraw
+    }
+    .Redraw
+}
+
 priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
     if is_ctrl(code, key, mods, 'c') {
         s.set_status("Use C-x C-c to exit", false)
@@ -1735,13 +1935,14 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
         cancel_all(mut s)
         return .Redraw
     }
-    if is_ctrl(code, key, mods, 'y') && !(s.overlay is .ConfirmQuit | .ConfirmKillBuffer) {
+    if is_ctrl(code, key, mods, 'y') && !(s.overlay is .ConfirmQuit | .ConfirmKillBuffer | .ConfirmMakeDir) {
         let txt = resolve_yank_text(mut s)
         return if txt.len() > 0u64 { handle_paste(mut s, txt) } else { .Redraw }
     }
     match s.overlay {
         .ConfirmQuit => return handle_confirm_key(mut s, code, key, mods, false),
         .ConfirmKillBuffer => return handle_confirm_key(mut s, code, key, mods, true),
+        .ConfirmMakeDir => return handle_confirm_mkdir_key(mut s, code, key, mods),
         .CommandPalette | .SwitchBuffer | .FindFile => {
             if code == terminal.KEY_ESCAPE {
                 cancel_all(mut s)
@@ -1765,16 +1966,13 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
                 tab_complete_switch_buffer(mut s)
                 return .Redraw
             }
-            let act = s.prompt_input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
+            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
             match act {
                 .Cancel => { cancel_all(mut s); return .Redraw },
                 .Submit => return submit_palette_row(mut s, s.palette_selected),
                 .Changed => {
                     if s.overlay is .FindFile {
-                        let (dp, _pfx, _nq) = split_dir_query(s.prompt_input.text())
-                        if std.path.normalize(dp) != s.file_dir {
-                            load_file_dir(mut s, dp)
-                        }
+                        sync_find_file_dir(mut s)
                     }
                     s.palette_selected = 0u64
                     s.refresh_matches()
@@ -1784,7 +1982,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
             }
         },
         .WriteFile => {
-            let act = s.prompt_input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
+            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
             match act {
                 .Cancel => { cancel_all(mut s); return .Redraw },
                 .Submit => {
@@ -1797,7 +1995,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
             }
         },
         .GotoLine => {
-            let act = s.prompt_input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
+            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
             match act {
                 .Cancel => { cancel_all(mut s); return .Redraw },
                 .Submit => {
@@ -1840,7 +2038,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
                 update_isearch(mut s, false, start)
                 return .Redraw
             }
-            let act = s.prompt_input.handle_key(tui.KeyEvent { code, mods, kind: terminal.KEY_PRESS })
+            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
             match act {
                 .Cancel => { cancel_all(mut s); return .Redraw },
                 .Submit => {
@@ -1899,6 +2097,10 @@ priv fn handle_ctrl_x_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     if m == 0u8 && code == 'h' {
         s.buffers[s.active].mark_whole_buffer()
         s.set_status("Mark set", false)
+        return .Redraw
+    }
+    if m == 0u8 && code == 'u' {
+        perform_undo(mut s)
         return .Redraw
     }
     if m == 0u8 && code == terminal.KEY_RIGHT {
@@ -2075,7 +2277,7 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         if s.buffers[s.active].undo() { s.set_status("Undo", false) } else { s.set_status("No further undo", false) }
     } else if is_alt_redo(code, key, mods) {
         if s.buffers[s.active].redo() { s.set_status("Redo", false) } else { s.set_status("No further redo", false) }
-    } else if code == terminal.KEY_ENTER && m == 0u8 {
+    } else if is_return_key(code, key, mods) {
         let _ = s.buffers[s.active].insert_text("\n")
     } else if code == terminal.KEY_TAB && m == 0u8 {
         let _ = s.buffers[s.active].insert_text("    ")
@@ -2195,7 +2397,7 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
     }
 }
 
-priv fn handle_paste(mut s: EditorState, raw: str) -> tui.Action {
+priv fn handle_paste(mut s: EditorState, raw: str) -> tui.Action needs { std.sys.Fs } {
     let keep_nl = s.overlay is .None
     let b = std.bytes.Bytes.with_capacity(raw.len())
     terminal.push_sanitized(mut b, raw, keep_nl)
@@ -2211,6 +2413,9 @@ priv fn handle_paste(mut s: EditorState, raw: str) -> tui.Action {
         },
         .CommandPalette | .SwitchBuffer | .FindFile => {
             let _ = s.prompt_input.paste(clean)
+            if s.overlay is .FindFile {
+                sync_find_file_dir(mut s)
+            }
             s.palette_selected = 0u64
             s.refresh_matches()
         },

@@ -738,6 +738,57 @@ pub fn home_config_path() -> Option<str> needs { std.sys.Env } {
     .Some(std.path.join(home, ".emax.json"))
 }
 
+/// Applies Emacs path shadowing (`//` resets to `/`, `/~` or `/~/` resets to `~`).
+pub fn shadow_user_path(raw: str) -> str {
+    let bs: [u8] = raw
+    let n = bs.len()
+    let cut: Option<u64> = .None
+    for i in 0..n {
+        if bs[i] == '/' && i + 1u64 < n {
+            if bs[i + 1u64] == '/' {
+                cut = .Some(i + 1u64)
+            } else if bs[i + 1u64] == '~' && (i + 2u64 == n || bs[i + 2u64] == '/') {
+                cut = .Some(i + 1u64)
+            }
+        }
+    }
+    if cut is .Some(pos) {
+        if raw.is_char_boundary(pos) {
+            return raw[pos..n].clone()
+        }
+    }
+    raw.clone()
+}
+
+/// Applies Emacs path shadowing and expands leading `~` or `~/` using `home_dir`, preserving a
+/// trailing slash (e.g. `"~/.config/"` -> `"/home/alice/.config/"`).
+pub fn expand_user_path(raw: str, home_dir: Option<str>) -> str {
+    let eff = shadow_user_path(raw)
+    if home_dir is .Some(raw_h) {
+        let h = std.path.normalize(raw_h.trim())
+        if h.len() > 0u64 {
+            if eff == "~" {
+                return h
+            }
+            if eff.starts_with("~/") {
+                let tail = eff[2u64..eff.len()]
+                if h == "/" {
+                    return "/${tail}"
+                }
+                return "${h}/${tail}"
+            }
+        }
+    }
+    eff
+}
+
+/// Trims, shadows, expands `~`, and normalizes a user-supplied filesystem path.
+pub fn normalize_user_path(raw: str, home_dir: Option<str>) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 { return "" }
+    std.path.normalize(expand_user_path(trimmed, home_dir))
+}
+
 priv fn note_warn(mut first_warn: Option<str>, move msg: str) {
     if first_warn is .None {
         first_warn = .Some(move msg)

@@ -654,7 +654,7 @@ priv fn draw_modeline(
 
 priv fn draw_echo_area(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
     v.row_keyed("echo", width: .Fill, height: .fixed(1u16), background: th.sunken, padding: .x(1u8)) { mut v =>
-        if s.overlay is .ConfirmQuit | .ConfirmKillBuffer {
+        if s.overlay is .ConfirmQuit | .ConfirmKillBuffer | .ConfirmMakeDir {
             v.text_untrusted(s.status_msg, foreground: th.warn.foreground, bold: true)
         } else if s.status_msg.len() > 0u64 {
             let fg = if s.status_is_err { th.danger.foreground } else { th.text.foreground }
@@ -702,7 +702,7 @@ priv fn draw_palette_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tui.The
             }
             ("Switch Buffer (C-x b)", ph, "Enter switch  Tab complete  C-n/C-p move  C-g cancel")
         },
-        .FindFile => ("Find File (C-x C-f) — ${s.file_dir}", "Path or fuzzy filter...", "Enter open  Tab complete  C-g cancel"),
+        .FindFile => ("Find File (C-x C-f) — ${shorten_home_path(s.file_dir, s.home_dir)}", "Path or fuzzy filter...", "Enter open  Tab complete  C-g cancel"),
         _ => ("", "", ""),
     }
 
@@ -733,7 +733,11 @@ priv fn draw_palette_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tui.The
         v.divider(foreground: th.border, border: .Single)
         if total == 0u64 {
             let empty_msg = if s.overlay is .FindFile {
-                "No matches — press Enter to create file"
+                if !s.file_dir_exists {
+                    "Directory does not exist — press Enter to create"
+                } else {
+                    "No matches — press Enter to create file"
+                }
             } else if s.overlay is .SwitchBuffer {
                 "No matches — press Enter to create buffer"
             } else {
@@ -866,7 +870,7 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
         match s.overlay {
             .CommandPalette | .SwitchBuffer | .FindFile => draw_palette_modal(mut s, mut v, th, vw, vh),
             .WriteFile | .GotoLine | .ISearch { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
-            .None | .ConfirmKillBuffer | .ConfirmQuit => (),
+            .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmMakeDir => (),
         }
     }
 }

@@ -2234,3 +2234,193 @@ test "C-M-a beginning-of-defun navigates Blood Python C Lisp and Markdown defini
         assert s.buffers[0u64].caret == 0u64
     }
 }
+
+test "C-j acts as Return synonym in editor and overlays and C-x u performs undo" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+        std.sys.Fs.make_dir_all("cjdir")?
+        std.sys.write_text("cjdir/alpha.txt", "first line\nsecond line\n")?
+
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+
+        // Normal editing: C-j inserts newline
+        type_ascii(mut s, "hello")
+        let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
+        type_ascii(mut s, "world")
+        assert buffer_text_str(mut s.buffers[0u64]) == "hello\nworld"
+
+        // C-x u undoes edits (and syncs split pane)
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'u', 0u8)
+        assert s.status_msg == "Undo"
+        let after_one_undo = buffer_text_str(mut s.buffers[0u64])
+        assert after_one_undo != "hello\nworld"
+        let saw_no_further = for _step in 0..20 {
+            let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+            let _ = press_key(mut s, 'u', 0u8)
+            if s.status_msg == "No further undo" {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_no_further
+        assert s.buffers[0u64].caret == s.other_pane.caret
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '1', 0u8)
+        type_ascii(mut s, "x")
+
+        // M-x palette: C-j executes selected command
+        assert s.show_line_numbers
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "toggle-line-numbers")
+        let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert !s.show_line_numbers
+
+        // C-x C-f find-file: C-j descends and opens file
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        type_ascii(mut s, "cjdir/alpha.txt")
+        let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert s.buffers[s.active].name == "alpha.txt"
+
+        // C-x b buffer switcher: C-j switches back to *scratch*
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'b', 0u8)
+        let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert s.buffers[s.active].name == "*scratch*"
+
+        // Switch back to alpha.txt via C-x b + C-j
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'b', 0u8)
+        let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
+        assert s.buffers[s.active].name == "alpha.txt"
+
+        // M-g g goto-line: C-j jumps to line 2
+        let _ = press_key(mut s, 'g', terminal.MOD_ALT)
+        let _ = press_key(mut s, 'g', 0u8)
+        type_ascii(mut s, "2")
+        let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert s.buffers[s.active].caret_line_col(.Unicode).0 == 1u64
+
+        // C-s isearch: C-j confirms search and closes overlay
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        type_ascii(mut s, "line")
+        let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
+        assert s.overlay is .None
+
+        // C-x C-w write-file: C-j saves buffer
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'w', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL)
+        type_ascii(mut s, "cjdir/out.txt")
+        let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert std.sys.Fs.read_text("cjdir/out.txt")? == "first line\nsecond line\n"
+    }
+}
+
+test "tilde path expansion shadowing dotfiles in FindFile and parent directory creation prompts" {
+    // Unit checks for Emacs path shadowing, tilde expansion, and normalization
+    assert expand_user_path("~/.config/", .Some("/home/alice")) == "/home/alice/.config/"
+    assert expand_user_path("/home/alice/src/emax/~/.config/app.toml", .Some("/home/alice")) == "/home/alice/.config/app.toml"
+    assert expand_user_path("/home/alice/src/emax//etc/hosts", .Some("/home/alice")) == "/etc/hosts"
+    assert expand_user_path("~", .Some("/home/alice")) == "/home/alice"
+    assert expand_user_path("/home/alice/~backup", .Some("/home/alice")) == "/home/alice/~backup"
+    assert shadow_user_path("/tmp/a/b/~") == "~"
+    assert normalize_user_path("/home/alice/src/emax/~/.config/", .Some("/home/alice")) == "/home/alice/.config"
+
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+        std.sys.Fs.make_dir_all("/home/alice/.config/emax")?
+        std.sys.write_text("/home/alice/.config/emax/theme.json", "{}\n")?
+        std.sys.Fs.make_dir_all("/home/alice/src/emax")?
+        std.sys.write_text("/home/alice/src/emax/main.blood", "namespace emax\n")?
+
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        s.set_home_dir(.Some("/home/alice"))
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+
+        // Open file under $HOME, then press C-x C-f: prompt is seeded with "~/src/emax/"
+        s.open_path("/home/alice/src/emax/main.blood")
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        assert s.overlay is .FindFile
+        assert s.prompt_input.text() == "~/src/emax/"
+
+        // Type "~/.config/" directly after the seed without clearing it
+        type_ascii(mut s, "~/.config/")
+        assert s.file_dir == "/home/alice/.config"
+        assert s.file_dir_exists
+        let has_emax = for i in 0..s.file_entries.len() {
+            if s.file_entries[i].name == "emax" { break true }
+        } else {
+            false
+        }
+        assert has_emax
+
+        // Descend into emax and open theme.json with C-j
+        type_ascii(mut s, "emax")
+        let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
+        assert s.overlay is .FindFile
+        assert s.file_dir == "/home/alice/.config/emax"
+        assert s.prompt_input.text() == "~/.config/emax/"
+        let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert s.buffers[s.active].name == "theme.json"
+        assert buffer_text_str(mut s.buffers[s.active]) == "{}\n"
+
+        // Missing parent directory via C-x C-f prompts ConfirmMakeDir
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        type_ascii(mut s, "~/fresh/sub/note.txt")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .ConfirmMakeDir
+        draw_and_audit(mut app, mut s, "confirm-mkdir")
+        let _ = press_key(mut s, 'n', 0u8)
+        assert s.overlay is .None
+        assert !std.sys.Fs.exists("/home/alice/fresh/sub")?
+
+        // Saving that buffer via C-x C-s offers to create the missing parent dir
+        type_ascii(mut s, "hello")
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        assert s.overlay is .ConfirmMakeDir
+        let _ = press_key(mut s, 'y', 0u8)
+        assert s.overlay is .None
+        assert std.sys.Fs.read_text("/home/alice/fresh/sub/note.txt")? == "hello"
+
+        // Missing parent directory via C-x C-w (WriteFile) with C-j
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'w', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL)
+        type_ascii(mut s, "~/another/dir/saved.txt")
+        let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
+        assert s.overlay is .ConfirmMakeDir
+        let _ = press_key(mut s, 'y', 0u8)
+        assert s.overlay is .None
+        assert std.sys.Fs.read_text("/home/alice/another/dir/saved.txt")? == "hello"
+
+        // Trailing-slash missing directory via C-x C-f creates dir and reopens FindFile inside it
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        type_ascii(mut s, "~/newdir/")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .ConfirmMakeDir
+        let _ = press_key(mut s, 'y', 0u8)
+        assert s.overlay is .FindFile
+        assert s.file_dir == "/home/alice/newdir"
+        assert s.file_dir_exists
+    }
+}

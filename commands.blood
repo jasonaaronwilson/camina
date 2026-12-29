@@ -88,7 +88,7 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 14u32, title: "end-of-buffer", hint: "Jump to end of buffer", shortcut: "M->", group: "Navigation" })
     cmds.push(tui.CommandSpec { id: 15u32, title: "recenter-top-bottom", hint: "Recenter viewport around point", shortcut: "C-l", group: "Navigation" })
     cmds.push(tui.CommandSpec { id: 16u32, title: "mark-whole-buffer", hint: "Select the entire buffer", shortcut: "C-x h", group: "Edit" })
-    cmds.push(tui.CommandSpec { id: 17u32, title: "undo", hint: "Undo last edit", shortcut: "C-/", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 17u32, title: "undo", hint: "Undo last edit (C-/ or C-x u)", shortcut: "C-/", group: "Edit" })
     cmds.push(tui.CommandSpec { id: 18u32, title: "redo", hint: "Redo last undone edit", shortcut: "M-_", group: "Edit" })
     cmds.push(tui.CommandSpec { id: 19u32, title: "kill-line", hint: "Kill to end of line", shortcut: "C-k", group: "Edit" })
     cmds.push(tui.CommandSpec { id: 20u32, title: "yank", hint: "Paste from kill ring", shortcut: "C-y", group: "Edit" })

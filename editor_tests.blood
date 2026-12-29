@@ -2424,3 +2424,82 @@ test "tilde path expansion shadowing dotfiles in FindFile and parent directory c
         assert s.file_dir_exists
     }
 }
+
+test "isearch exits on cursor movement commands, ESC, wraps backward, and extends from current hit" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+        let s = EditorState.new()
+        s.buffers[0u64] = Buffer.new(1u64, "isearch.txt", .None, "alpha12 alpha12\nline two alpha12 end")
+        s.buffers[0u64].caret = 0u64
+
+        // C-s, type "alpha", C-s moves to second match (8), then typing "1" stays at 8
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        type_ascii(mut s, "alpha")
+        assert s.buffers[0u64].caret == 0u64
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 8u64
+        type_ascii(mut s, "1")
+        assert s.buffers[0u64].caret == 8u64
+
+        // Cursor movement (C-f) exits I-search at the hit and executes C-f (8 -> 9)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert s.search_match is .None
+        assert s.buffers[0u64].caret == 9u64
+
+        // Cursor movement (C-n) exits I-search at the hit and moves down a line
+        s.buffers[0u64].caret = 0u64
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        type_ascii(mut s, "alpha")
+        assert s.buffers[0u64].caret == 0u64
+        let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert s.search_match is .None
+        assert s.buffers[0u64].caret_line_col(.Unicode).0 == 1u64
+
+        // C-r from offset 0 wraps around to the last match ("alpha" on line 2 at offset 25)
+        s.buffers[0u64].caret = 0u64
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        type_ascii(mut s, "alpha")
+        assert s.buffers[0u64].caret == 0u64
+        let _ = press_key(mut s, 'r', terminal.MOD_CTRL)
+        assert s.buffers[0u64].caret == 25u64
+
+        // Bare ESC exits I-search at the current hit (unlike C-g which restores origin)
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        assert s.overlay is .None
+        assert s.search_match is .None
+        assert s.buffers[0u64].caret == 25u64
+
+        // Backspace to empty query clears match and restores origin_caret
+        s.buffers[0u64].caret = 5u64
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        type_ascii(mut s, "alpha")
+        assert s.buffers[0u64].caret == 8u64
+        for _ in 0u64..5u64 {
+            let _ = press_key(mut s, terminal.KEY_BACKSPACE, 0u8)
+        }
+        assert s.overlay is .ISearch { .. }
+        assert s.search_match is .None
+        assert s.buffers[0u64].caret == 5u64
+
+        // C-x exits I-search at the current hit and enters C-x prefix mode
+        type_ascii(mut s, "two")
+        assert s.buffers[0u64].caret == 21u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert s.search_match is .None
+        assert s.prefix is .CtrlX
+        assert s.buffers[0u64].caret == 21u64
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        assert s.prefix is .None
+
+        // Arrow key (KEY_RIGHT) exits I-search and moves right by one char
+        s.buffers[0u64].caret = 0u64
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        type_ascii(mut s, "two")
+        assert s.buffers[0u64].caret == 21u64
+        let _ = press_key(mut s, terminal.KEY_RIGHT, 0u8)
+        assert s.overlay is .None
+        assert s.buffers[0u64].caret == 22u64
+    }
+}

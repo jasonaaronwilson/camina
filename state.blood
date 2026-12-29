@@ -2031,26 +2031,48 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
             }
             if is_ctrl(code, key, mods, 'r') {
                 let start = match s.search_match {
-                    .Some((lo, _hi)) => lo.saturating_sub(1u64),
+                    .Some((lo, _hi)) => {
+                        if lo == 0u64 { s.buffers[s.active].text_len() } else { lo - 1u64 }
+                    },
                     .None => s.buffers[s.active].caret,
                 }
                 s.overlay = .ISearch { forward: false, origin_caret, origin_scroll }
                 update_isearch(mut s, false, start)
                 return .Redraw
             }
-            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
-            match act {
-                .Cancel => { cancel_all(mut s); return .Redraw },
-                .Submit => {
-                    close_overlay(mut s)
-                    return .Redraw
-                },
-                .Changed => {
-                    update_isearch(mut s, forward, origin_caret)
-                    return .Redraw
-                },
-                .None => return .Redraw,
+            if is_return_key(code, key, mods) || (code == terminal.KEY_ESCAPE && mod_bits(mods) == 0u8) {
+                close_overlay(mut s)
+                return .Redraw
             }
+            if code == terminal.KEY_BACKSPACE && mod_bits(mods) == 0u8 {
+                let _ = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+                if s.prompt_input.text().len() == 0u64 {
+                    s.search_match = .None
+                    s.buffers[s.active].caret = origin_caret
+                    s.buffers[s.active].scroll_y = origin_scroll
+                    let (ew, eh) = s.editor_dims()
+                    s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+                    s.set_status("", false)
+                } else {
+                    update_isearch(mut s, forward, origin_caret)
+                }
+                return .Redraw
+            }
+            if is_printable_scalar(code, mods) {
+                let start = match s.search_match {
+                    .Some((lo, _hi)) => lo,
+                    .None => s.buffers[s.active].caret,
+                }
+                let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+                if act is .Changed {
+                    update_isearch(mut s, forward, start)
+                }
+                return .Redraw
+            }
+            // Emacs behavior: any cursor movement or other non-isearch command exits
+            // I-search at the current hit and executes that command immediately.
+            close_overlay(mut s)
+            return handle_normal_dispatch(mut s, code, key, mods)
         },
         .None => .Redraw,
     }

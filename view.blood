@@ -102,6 +102,7 @@ priv fn draw_gutter(
     ov: ThemeOverrides,
     buf: Buffer,
     show_line_numbers: bool,
+    show_gutter_tilde: bool,
     gutter_w: u64,
     editor_h: u64,
     top_line: u64,
@@ -144,8 +145,10 @@ priv fn draw_gutter(
                         th.faint.foreground
                     }
                     v.text("${ln + 1u64}", width: .Fill, align: .End, foreground: fg, bold: is_cur && is_active)
-                } else {
+                } else if show_gutter_tilde {
                     v.text("~", width: .Fill, align: .End, foreground: th.faint.foreground)
+                } else {
+                    v.spacer(.Fill, .fixed(1u16))
                 }
             }
         }
@@ -211,8 +214,9 @@ priv fn draw_active_editor_pane(
 
     let gutter_ov = s.theme_overrides.clone()
     let show_ln = s.show_line_numbers
+    let show_tilde = s.show_gutter_tilde
     v.row(width: .Fill, height: row_h, background: th.base) { mut v =>
-        draw_gutter(mut v, th, gutter_ov, s.buffers[idx], show_ln, gutter_w, editor_h, top_line, total_lines, caret_line, true)
+        draw_gutter(mut v, th, gutter_ov, s.buffers[idx], show_ln, show_tilde, gutter_w, editor_h, top_line, total_lines, caret_line, true)
 
         v.keyed(pane_key) { mut v =>
             let text = s.buffers[idx].text_view()
@@ -348,8 +352,9 @@ priv fn draw_inactive_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: 
 
     let plain_st = tui.Style.plain()
     let show_ln = s.show_line_numbers
+    let show_tilde = s.show_gutter_tilde
     v.row(width: .Fill, height: .fixed(pane_h.to_u16()), background: th.base) { mut v =>
-        draw_gutter(mut v, th, ov, s.buffers[idx], show_ln, gutter_w, pane_h, top_line, total_lines, caret_line, false)
+        draw_gutter(mut v, th, ov, s.buffers[idx], show_ln, show_tilde, gutter_w, pane_h, top_line, total_lines, caret_line, false)
         v.col(width: .Fill, height: .Fill, background: th.base, clip: true) { mut v =>
             for r in 0..pane_h {
                 let ln = top_line + r

@@ -691,6 +691,7 @@ pub fn has_custom_prefix(bindings: Vec<CustomBinding>, code: u32, key: u32, mods
 pub struct EmaxConfig {
     @std.Json(omit_empty) pub theme: Option<str> = .None,
     @std.Json(omit_empty) pub line_numbers: Option<bool> = .None,
+    @std.Json(omit_empty) pub gutter_tilde: Option<bool> = .None,
     @std.Json(omit_empty) pub fill_column: Option<u64> = .None,
     @std.Json(omit_empty) pub colors: Option<Map<str, str>> = .None,
     @std.Json(omit_empty) pub keybindings: Option<Map<str, Option<str>>> = .None,
@@ -722,6 +723,7 @@ pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
     s.theme_mode = .Dark
     s.theme_overrides = ThemeOverrides.empty()
     s.show_line_numbers = true
+    s.show_gutter_tilde = false
     s.fill_column = 70u64
     s.custom_bindings.clear()
 
@@ -733,6 +735,9 @@ pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
     }
     if cfg.line_numbers is .Some(ln) {
         s.show_line_numbers = ln
+    }
+    if cfg.gutter_tilde is .Some(gt) {
+        s.show_gutter_tilde = gt
     }
     if cfg.fill_column is .Some(fc) {
         if fc >= 20u64 && fc <= 400u64 {

@@ -88,6 +88,7 @@ Emax loads `~/.emax.json` automatically on startup if it exists. All fields are 
 {
   "theme": "catppuccin-mocha",
   "line_numbers": true,
+  "gutter_tilde": false,
   "fill_column": 70,
   "colors": {
     "base": "#1e1e2e",

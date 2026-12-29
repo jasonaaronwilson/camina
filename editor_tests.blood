@@ -1822,3 +1822,31 @@ test "system clipboard syncs M-w C-w C-k C-y minibuffer yank M-x clipboard-copy/
         assert buffer_text_str(mut s2.buffers[0u64]) == "abcabcde"
     }
 }
+
+test "gutter tilde defaults to off and toggles via gutter_tilde config option" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+        std.sys.Fs.make_dir_all("home")?
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        s.buffers[0u64] = Buffer.new(1u64, "short.txt", .None, "line1\nline2")
+        s.set_config_path(.Some("home/.emax.json"))
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+
+        assert !s.show_gutter_tilde
+        draw_and_audit(mut app, mut s, "gutter-tilde-off-default")
+        assert !app.contains("~")
+
+        std.sys.write_text("home/.emax.json", "{\"gutter_tilde\":true}")?
+        assert s.load_config() is .None
+        assert s.show_gutter_tilde
+        draw_and_audit(mut app, mut s, "gutter-tilde-on")
+        assert app.contains("~")
+
+        std.sys.write_text("home/.emax.json", "{}")?
+        assert s.load_config() is .None
+        assert !s.show_gutter_tilde
+        draw_and_audit(mut app, mut s, "gutter-tilde-reset-off")
+        assert !app.contains("~")
+    }
+}

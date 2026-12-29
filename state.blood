@@ -92,6 +92,7 @@ pub struct EditorState {
     pub status_msg: str,
     pub status_is_err: bool,
     pub show_line_numbers: bool = true,
+    pub show_gutter_tilde: bool = false,
     pub theme_mode: ui.tokens.Theme = .Dark,
     pub viewport_cols: u16 = 80u16,
     pub viewport_rows: u16 = 24u16,

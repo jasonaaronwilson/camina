@@ -20,6 +20,11 @@ fuzzy pop-up palettes.
   preservation, bracketed paste, and mouse support
 - Basic Git integration: cached `git diff` gutter markers (`+`, `~`,
   `-`), `M-x git-diff`, and `M-x git-status`
+- System clipboard sync for Wayland/X11/macOS/WSL (with Python
+  GTK3/Tkinter fallback on Linux when `wl-copy`/`xclip`/`xsel` are
+  absent, plus OSC 52 write fallback): integrates with
+  `M-w`/`C-w`/`C-k`/`C-y` (including prompt yanking), plus
+  `M-x clipboard-copy` and `M-x clipboard-paste`
 
 ## Build & Run
 
@@ -121,6 +126,8 @@ Emax loads `~/.emax.json` automatically on startup if it exists. All fields are 
   overrides, and keybindings
 - `git.blood` — `Git` service, unified diff gutter parser, and
   `git diff` / `git status` commands
+- `clipboard.blood` — `Clipboard` service, native OS/display-server
+  backends, and OSC 52 fallback
 - `view.blood` — TUI rendering (tab bar, gutter, syntax highlighting,
   modeline, palettes, minibuffer)
 - `commands.blood` — Command palette registry (`M-x`)

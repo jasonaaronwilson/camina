@@ -1,0 +1,236 @@
+/// System/windowing-system clipboard integration: native Wayland/X11/macOS/Windows/WSL backends
+/// with OSC 52 terminal fallback, abstracted behind the `Clipboard` effect service.
+namespace emax
+
+priv const CLIPBOARD_TIMEOUT_NS: u64 = 2_500_000_000u64
+priv const OSC52_MAX_BYTES: u64 = 1_048_576u64
+
+priv const GTK3_WRITE_SCRIPT: str = "import subprocess, sys, gi\ngi.require_version('Gtk', '3.0')\nfrom gi.repository import Gtk, Gdk\ndata = sys.stdin.buffer.read().decode('utf-8', 'replace')\nd = Gdk.Display.get_default()\nif d is None:\n    sys.exit(1)\ncb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)\nif d.supports_clipboard_persistence():\n    cb.set_text(data, -1)\n    cb.set_can_store(None)\n    cb.store()\nelse:\n    serve = \"import sys, gi; gi.require_version('Gtk','3.0'); from gi.repository import Gtk, Gdk; data = sys.stdin.buffer.read().decode('utf-8','replace'); cb = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD); cb.set_text(data, -1); seen = [False]; cb.connect('owner-change', lambda *_: Gtk.main_quit() if seen[0] else seen.__setitem__(0, True)); Gtk.main()\"\n    p = subprocess.Popen([sys.executable, '-c', serve], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n    p.stdin.write(data.encode('utf-8'))\n    p.stdin.close()\n"
+priv const GTK3_READ_SCRIPT: str = "import sys, gi\ngi.require_version('Gtk', '3.0')\nfrom gi.repository import Gtk, Gdk\nd = Gdk.Display.get_default()\nif d is None:\n    sys.exit(1)\nt = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).wait_for_text()\nif t is None:\n    sys.exit(1)\nsys.stdout.buffer.write(t.encode('utf-8'))\n"
+priv const TK_READ_SCRIPT: str = "import sys, tkinter as tk\nr = tk.Tk()\nr.withdraw()\ntry:\n    t = r.clipboard_get()\nfinally:\n    r.destroy()\nsys.stdout.buffer.write(t.encode('utf-8'))\n"
+
+/// Capability service for reading and writing the host/windowing-system clipboard.
+pub service Clipboard {
+    fn write(text: str) -> bool;
+    fn read() -> Option<str> from {};
+}
+
+/// Normalizes incoming clipboard text: converts CRLF/CR to LF, strips NUL bytes, and preserves tabs.
+pub fn normalize_clipboard_in(raw: str) -> str {
+    let bs: [u8] = raw
+    let n = bs.len()
+    let needs_clean = for i in 0..n {
+        if bs[i] == '\r' || bs[i] == 0u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !needs_clean {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let b = bs[i]
+        if b == 0u8 {
+            i += 1u64
+        } else if b == '\r' {
+            out.push_byte('\n')
+            if i + 1u64 < n && bs[i + 1u64] == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Builds an OSC 52 clipboard write sequence wrapped for `mux`, or `""` above `OSC52_MAX_BYTES`.
+pub fn osc52_sequence_for_text(text: str, mux: terminal.Mux) -> str {
+    if text.len() > OSC52_MAX_BYTES {
+        return ""
+    }
+    terminal.clip_seq_for(text, mux)
+}
+
+priv fn has_env(name: str) -> bool needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => v.trim().len() > 0u64,
+        .None => false,
+    }
+}
+
+priv fn run_clipboard_writer(program: str, args: Vec<str>, text: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = CLIPBOARD_TIMEOUT_NS
+    try {
+        let child = std.sys.spawn_stdin(cmd)?
+        let wrote = try {
+            child.write_all(text)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !wrote {
+            std.sys.PipeChild.abort(move child)
+            false
+        } else {
+            let status = std.sys.PipeChild.close_exit(move child)?
+            status == (std.sys.Exit.Code { code: 0u8 })
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn run_clipboard_reader(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    cmd.timeout_ns = CLIPBOARD_TIMEOUT_NS
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let std.sys.Output { status, stdout, timed_out, .. } = move out
+        if !timed_out && status == (std.sys.Exit.Code { code: 0u8 }) {
+            .Some(stdout)
+        } else {
+            .None
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+/// Whether emitting OSC 52 clipboard sequences is safe for the detected terminal.
+pub fn osc52_write_allowed(caps: terminal.Caps, has_vte: bool) -> bool {
+    !has_vte && caps.term_name != "dumb" && !(caps.mux is .Zellij) && caps.can_write_clipboard()
+}
+
+priv fn osc52_write_live(text: str) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1i32) {
+        return false
+    }
+    let has_vte = has_env("VTE_VERSION")
+    let caps = terminal.caps_from_env()
+    if !osc52_write_allowed(caps, has_vte) {
+        return false
+    }
+    let seq = osc52_sequence_for_text(text, caps.mux)
+    if seq.len() == 0u64 {
+        return false
+    }
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(seq)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn gtk3_clipboard_write(text: str) -> bool needs { std.sys.Process } {
+    run_clipboard_writer("/usr/bin/python3", ["-c", GTK3_WRITE_SCRIPT], text)
+        || run_clipboard_writer("python3", ["-c", GTK3_WRITE_SCRIPT], text)
+}
+
+priv fn gtk3_clipboard_read() -> Option<str> needs { std.sys.Process } {
+    if run_clipboard_reader("/usr/bin/python3", ["-c", GTK3_READ_SCRIPT]) is .Some(s) {
+        return .Some(s)
+    }
+    run_clipboard_reader("python3", ["-c", GTK3_READ_SCRIPT])
+}
+
+priv fn tk_clipboard_read() -> Option<str> needs { std.sys.Process } {
+    if run_clipboard_reader("/usr/bin/python3", ["-c", TK_READ_SCRIPT]) is .Some(s) {
+        return .Some(s)
+    }
+    run_clipboard_reader("python3", ["-c", TK_READ_SCRIPT])
+}
+
+priv fn clipboard_write_live(text: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let native_ok = match std.os.target() {
+        .MacOs => run_clipboard_writer("pbcopy", [], text),
+        .Windows => run_clipboard_writer("clip.exe", [], text),
+        .Linux => {
+            let has_wayland = has_env("WAYLAND_DISPLAY")
+            let has_x11 = has_env("DISPLAY")
+            if has_wayland && run_clipboard_writer("wl-copy", [], text) {
+                true
+            } else if has_x11
+                && (run_clipboard_writer("xclip", ["-selection", "clipboard", "-in"], text)
+                    || run_clipboard_writer("xsel", ["--clipboard", "--input"], text)) {
+                true
+            } else if (has_wayland || has_x11) && gtk3_clipboard_write(text) {
+                true
+            } else if (has_env("WSL_DISTRO_NAME") || has_env("WSL_INTEROP"))
+                && run_clipboard_writer("clip.exe", [], text) {
+                true
+            } else {
+                false
+            }
+        },
+        .Wasm => false,
+    }
+    if native_ok {
+        true
+    } else {
+        osc52_write_live(text)
+    }
+}
+
+priv fn clipboard_read_live() -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    match std.os.target() {
+        .MacOs => run_clipboard_reader("pbpaste", []),
+        .Windows => run_clipboard_reader("powershell.exe", ["-NoProfile", "-Command", "Get-Clipboard -Raw"]),
+        .Linux => {
+            let has_wayland = has_env("WAYLAND_DISPLAY")
+            let has_x11 = has_env("DISPLAY")
+            if has_wayland {
+                if run_clipboard_reader("wl-paste", ["--no-newline"]) is .Some(s) {
+                    return .Some(s)
+                }
+            }
+            if has_x11 {
+                if run_clipboard_reader("xclip", ["-selection", "clipboard", "-out"]) is .Some(s) {
+                    return .Some(s)
+                }
+                if run_clipboard_reader("xsel", ["--clipboard", "--output"]) is .Some(s) {
+                    return .Some(s)
+                }
+            }
+            if has_wayland || has_x11 {
+                if gtk3_clipboard_read() is .Some(s) {
+                    return .Some(s)
+                }
+            }
+            if has_x11 {
+                if tk_clipboard_read() is .Some(s) {
+                    return .Some(s)
+                }
+            }
+            if has_env("WSL_DISTRO_NAME") || has_env("WSL_INTEROP") {
+                return run_clipboard_reader("powershell.exe", ["-NoProfile", "-Command", "Get-Clipboard -Raw"])
+            }
+            .None
+        },
+        .Wasm => .None,
+    }
+}
+
+/// Production `Clipboard` layer using native OS/display-server tools with OSC 52 write fallback.
+pub layer ClipboardLive: Clipboard needs { std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    fn write(text: str) -> bool {
+        clipboard_write_live(text)
+    }
+    fn read() -> Option<str> {
+        clipboard_read_live()
+    }
+}

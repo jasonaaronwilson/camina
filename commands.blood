@@ -40,6 +40,8 @@ pub enum CommandId {
     OpenConfig,
     GitDiff,
     GitStatus,
+    ClipboardCopy,
+    ClipboardPaste,
     ExecuteExtendedCommand,
     KeyboardQuit,
     ForwardChar,
@@ -64,7 +66,7 @@ pub enum CommandId {
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(36u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(38u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -101,6 +103,8 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 33u32, title: "open-config", hint: "Open ~/.emax.json", shortcut: "", group: "Config" })
     cmds.push(tui.CommandSpec { id: 34u32, title: "git-diff", hint: "Show git diff in *git-diff* buffer", shortcut: "", group: "Git" })
     cmds.push(tui.CommandSpec { id: 35u32, title: "git-status", hint: "Show git status in *git-status* buffer", shortcut: "", group: "Git" })
+    cmds.push(tui.CommandSpec { id: 36u32, title: "clipboard-copy", hint: "Copy active region to system clipboard", shortcut: "", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 37u32, title: "clipboard-paste", hint: "Paste from system clipboard at point", shortcut: "", group: "Edit" })
     cmds
 }
 
@@ -143,6 +147,8 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         33u32 => .Some(.OpenConfig),
         34u32 => .Some(.GitDiff),
         35u32 => .Some(.GitStatus),
+        36u32 => .Some(.ClipboardCopy),
+        37u32 => .Some(.ClipboardPaste),
         _ => .None,
     }
 }
@@ -187,6 +193,8 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "open-config" => .Some(.OpenConfig),
         "git-diff" => .Some(.GitDiff),
         "git-status" => .Some(.GitStatus),
+        "clipboard-copy" => .Some(.ClipboardCopy),
+        "clipboard-paste" => .Some(.ClipboardPaste),
         "execute-extended-command" | "command-palette" => .Some(.ExecuteExtendedCommand),
         "keyboard-quit" => .Some(.KeyboardQuit),
         "forward-char" => .Some(.ForwardChar),

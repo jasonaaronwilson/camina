@@ -104,6 +104,7 @@ pub struct EditorState {
     pub theme_overrides: ThemeOverrides = ThemeOverrides.empty(),
     pub custom_bindings: Vec<CustomBinding> = [],
     priv last_git_cwd: Option<str> = .None,
+    priv last_clipboard_sent: Option<str> = .None,
 }
 
 priv const KEY_MOD_MASK: u8 = terminal.MOD_SHIFT | terminal.MOD_ALT | terminal.MOD_CTRL | terminal.MOD_SUPER | terminal.MOD_HYPER | terminal.MOD_META
@@ -1223,13 +1224,79 @@ priv fn cancel_all(mut s: EditorState) {
     s.set_status("Quit", false)
 }
 
-priv fn record_kill(mut s: EditorState, move text: str) {
+priv fn sync_kill_ring_to_clipboard(mut s: EditorState) -> bool needs { Clipboard } {
+    if s.kill_ring.len() == 0u64 { return false }
+    let ok = Clipboard.write(s.kill_ring)
+    if ok {
+        s.last_clipboard_sent = .Some(s.kill_ring.clone())
+    }
+    ok
+}
+
+priv fn set_kill_ring_and_copy(mut s: EditorState, move text: str, mark_kill: bool) -> bool needs { Clipboard } {
+    s.kill_ring = move text
+    s.last_was_kill = mark_kill
+    sync_kill_ring_to_clipboard(mut s)
+}
+
+priv fn record_kill(mut s: EditorState, move text: str) needs { Clipboard } {
     if s.last_was_kill {
         s.kill_ring.push(text)
     } else {
         s.kill_ring = move text
     }
     s.last_was_kill = true
+    let _ = sync_kill_ring_to_clipboard(mut s)
+}
+
+priv fn resolve_yank_text(mut s: EditorState) -> str needs { Clipboard } {
+    if Clipboard.read() is .Some(raw_clip) {
+        let clip = normalize_clipboard_in(raw_clip)
+        if clip.len() > 0u64 {
+            let external_changed = match s.last_clipboard_sent {
+                .Some(sent) => sent != clip,
+                .None => true,
+            }
+            if external_changed || s.kill_ring.len() == 0u64 {
+                s.kill_ring = clip.clone()
+                s.last_clipboard_sent = .Some(clip.clone())
+                return clip
+            }
+        }
+    }
+    s.kill_ring.clone()
+}
+
+/// Copies the active region into the kill ring and system clipboard (`M-x clipboard-copy`).
+pub fn EditorState.clipboard_copy_active(mut s: EditorState) needs { Clipboard } {
+    if s.buffers[s.active].copy_region() is .Some(k) {
+        let copied = set_kill_ring_and_copy(mut s, move k, false)
+        s.set_status(if copied { "Copied to clipboard" } else { "Copied to kill ring (clipboard unavailable)" }, false)
+    } else {
+        s.last_was_kill = false
+        s.set_status("No region active", false)
+    }
+}
+
+/// Pastes text from the system clipboard at point (`M-x clipboard-paste`).
+pub fn EditorState.clipboard_paste_active(mut s: EditorState) needs { Clipboard } {
+    let .Some(raw_clip) = Clipboard.read() else {
+        s.set_status("Clipboard empty or unavailable", true)
+        return
+    }
+    let clip = normalize_clipboard_in(raw_clip)
+    if clip.len() == 0u64 {
+        s.set_status("Clipboard is empty", false)
+        return
+    }
+    let _ = s.buffers[s.active].insert_text(clip)
+    s.kill_ring = clip.clone()
+    s.last_clipboard_sent = .Some(clip)
+    sync_other_pane_after_edit(mut s)
+    let (ew, eh) = s.editor_dims()
+    s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+    s.last_was_kill = false
+    s.set_status("Pasted from clipboard", false)
 }
 
 priv fn request_quit(mut s: EditorState) -> tui.Action {
@@ -1321,7 +1388,7 @@ pub fn EditorState.open_config_file(mut s: EditorState) needs { std.sys.Fs, Git 
 }
 
 /// Executes a command from the `M-x` palette or a custom keybinding.
-pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Action needs { std.sys.Fs, Git } {
+pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
     close_overlay(mut s)
     let (ew, eh) = s.editor_dims()
     let wm = s.width_method
@@ -1379,8 +1446,9 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             .Redraw
         },
         .Yank => {
-            if s.kill_ring.len() > 0u64 {
-                let _ = s.buffers[s.active].insert_text(s.kill_ring)
+            let txt = resolve_yank_text(mut s)
+            if txt.len() > 0u64 {
+                let _ = s.buffers[s.active].insert_text(txt)
                 sync_other_pane_after_edit(mut s)
                 s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
                 s.last_was_kill = false
@@ -1414,6 +1482,8 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .OpenConfig => { s.open_config_file(); .Redraw },
         .GitDiff => { s.show_git_diff(); .Redraw },
         .GitStatus => { s.show_git_status(); .Redraw },
+        .ClipboardCopy => { s.clipboard_copy_active(); .Redraw },
+        .ClipboardPaste => { s.clipboard_paste_active(); .Redraw },
         .ExecuteExtendedCommand => { s.open_command_palette(); .Redraw },
         .KeyboardQuit => { cancel_all(mut s); .Redraw },
         .ForwardChar => { s.buffers[s.active].move_forward_char(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
@@ -1429,8 +1499,7 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .SetMark => { s.buffers[s.active].set_mark(); s.last_was_kill = false; s.set_status("Mark set", false); .Redraw },
         .KillRegion => {
             if s.buffers[s.active].kill_region() is .Some(k) {
-                s.kill_ring = move k
-                s.last_was_kill = true
+                let _ = set_kill_ring_and_copy(mut s, move k, true)
                 sync_other_pane_after_edit(mut s)
                 s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
             } else {
@@ -1441,12 +1510,12 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         },
         .CopyRegion => {
             if s.buffers[s.active].copy_region() is .Some(k) {
-                s.kill_ring = move k
+                let _ = set_kill_ring_and_copy(mut s, move k, false)
                 s.set_status("Region copied", false)
             } else {
+                s.last_was_kill = false
                 s.set_status("No region active", false)
             }
-            s.last_was_kill = false
             .Redraw
         },
         .KillWord => {
@@ -1489,7 +1558,7 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
     }
 }
 
-priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action needs { std.sys.Fs, Git } {
+priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
     match s.overlay {
         .CommandPalette => {
             if match_pos >= s.palette_matches.len() { close_overlay(mut s); return .Redraw }
@@ -1599,7 +1668,7 @@ priv fn handle_confirm_key(mut s: EditorState, code: u32, key: u32, mods: u8, ki
     .Redraw
 }
 
-priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git } {
+priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
     if is_ctrl(code, key, mods, 'c') {
         s.set_status("Use C-x C-c to exit", false)
         return .Redraw
@@ -1607,6 +1676,10 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
     if is_ctrl(code, key, mods, 'g') {
         cancel_all(mut s)
         return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'y') && !(s.overlay is .ConfirmQuit | .ConfirmKillBuffer) {
+        let txt = resolve_yank_text(mut s)
+        return if txt.len() > 0u64 { handle_paste(mut s, txt) } else { .Redraw }
     }
     match s.overlay {
         .ConfirmQuit => return handle_confirm_key(mut s, code, key, mods, false),
@@ -1812,7 +1885,7 @@ priv fn handle_meta_g_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     .Redraw
 }
 
-priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action {
+priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { Clipboard } {
     if is_ctrl(code, key, mods, 'g') {
         cancel_all(mut s)
         return .Redraw
@@ -1908,21 +1981,21 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     } else if is_ctrl(code, key, mods, 'w') {
         if s.buffers[s.active].kill_region() is .Some(k) {
             is_kill = true
-            s.kill_ring = move k
-            s.last_was_kill = true
+            let _ = set_kill_ring_and_copy(mut s, move k, true)
         } else {
             s.set_status("No region active", false)
         }
     } else if is_alt(code, key, mods, 'w') {
         if s.buffers[s.active].copy_region() is .Some(k) {
-            s.kill_ring = move k
+            let _ = set_kill_ring_and_copy(mut s, move k, false)
             s.set_status("Region copied", false)
         } else {
             s.set_status("No region active", false)
         }
     } else if is_ctrl(code, key, mods, 'y') {
-        if s.kill_ring.len() > 0u64 {
-            let _ = s.buffers[s.active].insert_text(s.kill_ring)
+        let txt = resolve_yank_text(mut s)
+        if txt.len() > 0u64 {
+            let _ = s.buffers[s.active].insert_text(txt)
         }
     } else if is_ctrl(code, key, mods, 'o') {
         let _ = s.buffers[s.active].insert_open_line()
@@ -1957,7 +2030,7 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     .Redraw
 }
 
-priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git } {
+priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
     s.prefix = .None
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         s.set_status("Quit", false)
@@ -1973,7 +2046,7 @@ priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u3
     }
 }
 
-priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git } {
+priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
     match lookup_single_binding(s.custom_bindings, code, key, mods) {
         .Bound { cmd } => return s.execute_command(cmd),
         .Unbound => { s.set_status("Key unbound", false); return .Redraw },
@@ -1991,7 +2064,7 @@ priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8
 }
 
 /// Dispatches a single key press event (ignoring releases).
-pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, Git } {
+pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
     if kind == terminal.KEY_RELEASE { return .None }
     if !(s.overlay is .None) {
         return handle_overlay_key(mut s, code, key, mods)
@@ -2036,7 +2109,7 @@ pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mod
 }
 
 /// Handles a routed widget message from `view.blood`.
-pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.sys.Fs, Git } {
+pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
     match msg {
         .SwitchTab { idx } => {
             if s.overlay is .None {
@@ -2098,7 +2171,7 @@ priv fn position_active_caret_at_click(mut s: EditorState, rel_row: u64, c64: u6
 }
 
 /// Handles an unrouted `terminal.Event` from `tui.run`.
-pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, Git } {
+pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, Git, Clipboard } {
     match ev {
         .Key { code, mods, kind, key, .. } => s.handle_key_event(code, key, mods, kind),
         .Paste { span } => {

@@ -1909,3 +1909,73 @@ test "modeline aligns right of gutter avoids redundant names uses ~/ and elides 
     assert std.text.contains(long_row, "callback.blood")
     assert std.text.contains(long_row, "Ln 1, Col 1")
 }
+
+test "hl-line-mode highlights entire focused row in active pane toggles and obeys config" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled } {
+        std.sys.Fs.make_dir_all("home")?
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        s.buffers[0u64] = Buffer.new(1u64, "hl.txt", .None, "first line\nsecond line\nthird line\n")
+        s.set_config_path(.Some("home/.emax.json"))
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+
+        assert s.show_hl_line
+        let th = resolve_theme(s.theme_mode, s.theme_overrides, app.rt.view.color_depth())
+        let expected_base = terminal.unpack_color(th.base.raw())
+        let expected_hl = terminal.unpack_color(resolve_hl_line_bg(th, s.theme_overrides).raw())
+        assert expected_hl != expected_base
+
+        draw_and_audit(mut app, mut s, "hl-line-default")
+        // Row 1 is line 0 (tab bar is row 0): gutter (col 1), text (col 4), and past EOL (col 70)
+        assert terminal.cell_style(app.rt.grid, 1u64, 1u64).bg == expected_hl
+        assert terminal.cell_style(app.rt.grid, 4u64, 1u64).bg == expected_hl
+        assert terminal.cell_style(app.rt.grid, 70u64, 1u64).bg == expected_hl
+        assert terminal.cell_style(app.rt.grid, 4u64, 2u64).bg == expected_base
+        assert terminal.cell_style(app.rt.grid, 70u64, 2u64).bg == expected_base
+
+        // C-n moves highlight down to row 2 and clears row 1
+        let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
+        draw_and_audit(mut app, mut s, "hl-line-moved")
+        assert terminal.cell_style(app.rt.grid, 1u64, 1u64).bg == terminal.unpack_color(th.sunken.raw())
+        assert terminal.cell_style(app.rt.grid, 4u64, 1u64).bg == expected_base
+        assert terminal.cell_style(app.rt.grid, 70u64, 1u64).bg == expected_base
+        assert terminal.cell_style(app.rt.grid, 1u64, 2u64).bg == expected_hl
+        assert terminal.cell_style(app.rt.grid, 4u64, 2u64).bg == expected_hl
+        assert terminal.cell_style(app.rt.grid, 70u64, 2u64).bg == expected_hl
+
+        // Split window: active pane highlights its focused row, inactive pane stays base
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '2', 0u8)
+        let lay = s.split_layout()
+        assert lay.split
+        draw_and_audit(mut app, mut s, "hl-line-split")
+        assert terminal.cell_style(app.rt.grid, 70u64, lay.top_y + 1u64).bg == expected_hl
+        assert terminal.cell_style(app.rt.grid, 70u64, lay.bot_y + 1u64).bg == expected_base
+
+        // M-x hl-line-mode toggles highlight off
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        type_ascii(mut s, "hl-line-mode")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert !s.show_hl_line
+        draw_and_audit(mut app, mut s, "hl-line-off")
+        assert terminal.cell_style(app.rt.grid, 4u64, lay.top_y + 1u64).bg == expected_base
+        assert terminal.cell_style(app.rt.grid, 70u64, lay.top_y + 1u64).bg == expected_base
+
+        // Custom color override via ~/.emax.json
+        std.sys.write_text("home/.emax.json", "{\"hl_line\":true,\"colors\":{\"line_highlight\":\"#223344\"}}")?
+        assert s.load_config() is .None
+        assert s.show_hl_line
+        draw_and_audit(mut app, mut s, "hl-line-custom-color")
+        let custom_bg = terminal.Color.Rgb { r: 0x22u8, g: 0x33u8, b: 0x44u8 }
+        assert terminal.cell_style(app.rt.grid, 1u64, lay.top_y + 1u64).bg == custom_bg
+        assert terminal.cell_style(app.rt.grid, 70u64, lay.top_y + 1u64).bg == custom_bg
+
+        // Config hl_line: false disables it
+        std.sys.write_text("home/.emax.json", "{\"hl_line\":false}")?
+        assert s.load_config() is .None
+        assert !s.show_hl_line
+        draw_and_audit(mut app, mut s, "hl-line-config-off")
+        assert terminal.cell_style(app.rt.grid, 70u64, lay.top_y + 1u64).bg == expected_base
+    }
+}

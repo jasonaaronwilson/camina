@@ -93,6 +93,7 @@ pub struct EditorState {
     pub status_is_err: bool,
     pub show_line_numbers: bool = true,
     pub show_gutter_tilde: bool = false,
+    pub show_hl_line: bool = true,
     pub theme_mode: ui.tokens.Theme = .Dark,
     pub viewport_cols: u16 = 80u16,
     pub viewport_rows: u16 = 24u16,
@@ -1497,6 +1498,11 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .GitStatus => { s.show_git_status(); .Redraw },
         .ClipboardCopy => { s.clipboard_copy_active(); .Redraw },
         .ClipboardPaste => { s.clipboard_paste_active(); .Redraw },
+        .HlLineMode => {
+            s.show_hl_line = !s.show_hl_line
+            s.set_status(if s.show_hl_line { "Highlight line mode on" } else { "Highlight line mode off" }, false)
+            .Redraw
+        },
         .ExecuteExtendedCommand => { s.open_command_palette(); .Redraw },
         .KeyboardQuit => { cancel_all(mut s); .Redraw },
         .ForwardChar => { s.buffers[s.active].move_forward_char(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },

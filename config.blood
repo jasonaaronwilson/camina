@@ -85,6 +85,7 @@ pub struct ThemeOverrides {
     pub raised: Option<ColorSpec> = .None,
     pub overlay: Option<ColorSpec> = .None,
     pub selected: Option<ColorSpec> = .None,
+    pub line_highlight: Option<ColorSpec> = .None,
     pub border: Option<ColorSpec> = .None,
     pub border_focus: Option<ColorSpec> = .None,
     pub text: Option<ColorSpec> = .None,
@@ -363,6 +364,7 @@ pub fn apply_color_override(mut ov: ThemeOverrides, raw_key: str, spec: ColorSpe
         "raised" => { ov.raised = .Some(spec); true },
         "overlay" => { ov.overlay = .Some(spec); true },
         "selected" => { ov.selected = .Some(spec); true },
+        "line_highlight" | "hl_line" => { ov.line_highlight = .Some(spec); true },
         "border" => { ov.border = .Some(spec); true },
         "border_focus" => { ov.border_focus = .Some(spec); true },
         "text" => { ov.text = .Some(spec); true },
@@ -425,6 +427,30 @@ pub fn resolve_theme(base_mode: ui.tokens.Theme, ov: ThemeOverrides, depth: std.
         border_focus: apply_opt_color(ov.border_focus, depth, th.border_focus),
         depth,
         mode: base_mode,
+    }
+}
+
+/// Resolves the background color for `hl-line-mode` (subtle blend from `base` toward `raised`
+/// unless overridden by `colors.line_highlight` / `colors.hl_line`).
+pub fn resolve_hl_line_bg(th: tui.Theme, ov: ThemeOverrides) -> ui.tokens.PackedColor {
+    if ov.line_highlight is .Some(spec) {
+        return resolve_color_spec(spec, th.depth, th.base)
+    }
+    match th.depth {
+        .C16 | .Mono => th.base,
+        .Truecolor => match terminal.unpack_color(th.base.raw()) {
+            .Rgb { r: br, g: bg, b: bb } => match terminal.unpack_color(th.raised.raw()) {
+                .Rgb { r: rr, g: rg, b: rb } => {
+                    let r = ((br.to_u64() * 45u64 + rr.to_u64() * 55u64 + 50u64) / 100u64).to_u8()
+                    let g = ((bg.to_u64() * 45u64 + rg.to_u64() * 55u64 + 50u64) / 100u64).to_u8()
+                    let b = ((bb.to_u64() * 45u64 + rb.to_u64() * 55u64 + 50u64) / 100u64).to_u8()
+                    ui.tokens.PackedColor.from_raw(terminal.pack_color(terminal.rgb(r, g, b)))
+                },
+                _ => th.raised,
+            },
+            _ => th.raised,
+        },
+        .C256 => th.raised,
     }
 }
 
@@ -692,6 +718,7 @@ pub struct EmaxConfig {
     @std.Json(omit_empty) pub theme: Option<str> = .None,
     @std.Json(omit_empty) pub line_numbers: Option<bool> = .None,
     @std.Json(omit_empty) pub gutter_tilde: Option<bool> = .None,
+    @std.Json(omit_empty) pub hl_line: Option<bool> = .None,
     @std.Json(omit_empty) pub fill_column: Option<u64> = .None,
     @std.Json(omit_empty) pub colors: Option<Map<str, str>> = .None,
     @std.Json(omit_empty) pub keybindings: Option<Map<str, Option<str>>> = .None,
@@ -731,6 +758,7 @@ pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
     s.theme_overrides = ThemeOverrides.empty()
     s.show_line_numbers = true
     s.show_gutter_tilde = false
+    s.show_hl_line = true
     s.fill_column = 70u64
     s.custom_bindings.clear()
 
@@ -745,6 +773,9 @@ pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
     }
     if cfg.gutter_tilde is .Some(gt) {
         s.show_gutter_tilde = gt
+    }
+    if cfg.hl_line is .Some(hl) {
+        s.show_hl_line = hl
     }
     if cfg.fill_column is .Some(fc) {
         if fc >= 20u64 && fc <= 400u64 {

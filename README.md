@@ -66,7 +66,7 @@ blood test
 | `C-x Left` / `C-x Right` | Previous / next buffer |
 | `C-x 2` / `C-x 1` | Split top/bottom (max 2 panes) / Keep active pane |
 | `C-x o` / `C-x 0` | Switch pane / Close active pane |
-| `M-x` | Command palette (includes theme & line-number toggles) |
+| `M-x` | Command palette (includes theme, line-number, and `hl-line-mode` toggles) |
 | `C-s` / `C-r` | Incremental search forward / backward |
 | `M-g g` | Go to line |
 | `C-f` `C-b` `C-n` `C-p` | Move cursor (arrows, `M-f`/`M-b` word, `C-a`/`C-e` line, `C-v`/`M-v` page, `M-<`/`M->` buffer) |
@@ -89,9 +89,11 @@ Emax loads `~/.emax.json` automatically on startup if it exists. All fields are 
   "theme": "catppuccin-mocha",
   "line_numbers": true,
   "gutter_tilde": false,
+  "hl_line": true,
   "fill_column": 70,
   "colors": {
     "base": "#1e1e2e",
+    "line_highlight": "#2a2b3d",
     "accent": "ansi:214",
     "keyword": "#cba6f7"
   },

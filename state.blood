@@ -40,6 +40,7 @@ pub enum OverlayKind {
     CompilePrompt,
     GrepFindPrompt,
     ShellCommandPrompt,
+    RenameBuffer,
 }
 
 /// One entry in the `C-x C-f` fuzzy file picker directory listing.
@@ -1568,6 +1569,61 @@ pub fn EditorState.open_shell_command_prompt(mut s: EditorState) {
     s.prompt_input.clear()
 }
 
+/// Strips a trailing `<N>` uniqueness suffix (e.g. `*shell*<2>` -> `*shell*`) if non-empty prefix remains.
+priv fn strip_unique_suffix(name: str) -> str {
+    let bs: [u8] = name
+    let n = bs.len()
+    if n < 3u64 || bs[n - 1u64] != '>' {
+        return name.clone()
+    }
+    let i = n - 1u64
+    let saw_digit = false
+    loop {
+        if i == 0u64 { return name.clone() }
+        i -= 1u64
+        let b = bs[i]
+        if b >= '0' && b <= '9' {
+            saw_digit = true
+        } else if b == '<' && saw_digit && i > 0u64 {
+            return name[0..i].clone()
+        } else {
+            return name.clone()
+        }
+    }
+}
+
+/// Opens the `M-x rename-buffer` bottom minibuffer prompt.
+pub fn EditorState.open_rename_buffer_prompt(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .RenameBuffer
+    s.prompt_input.clear()
+}
+
+/// Renames the active buffer to `raw` (trimmed), rejecting empty or already-taken names.
+pub fn EditorState.rename_active_buffer(mut s: EditorState, raw: str) {
+    let name = raw.trim()
+    if name.len() == 0u64 {
+        s.set_status("Buffer name cannot be empty", true)
+        return
+    }
+    if find_buffer_by_name(s.buffers, name) is .Some(existing) {
+        if existing != s.active {
+            s.set_status("Buffer name '${name}' is in use", true)
+            return
+        }
+    }
+    s.buffers[s.active].name = name.clone()
+    s.set_status("Renamed buffer to ${name}", false)
+}
+
+/// Renames the active buffer to a new unique name (e.g. `*shell*` -> `*shell*<2>`).
+pub fn EditorState.rename_buffer_uniquely(mut s: EditorState) {
+    let base = strip_unique_suffix(s.buffers[s.active].name)
+    let new_name = unique_buffer_name(s.buffers, base, .None)
+    s.buffers[s.active].name = new_name.clone()
+    s.set_status("Renamed buffer to ${new_name}", false)
+}
+
 priv fn run_command_buffer(mut s: EditorState, buf_name: str, kind: BufferKind, cmd: str) needs { Subproc } {
     let cwd = active_buffer_dir(s)
     let hdr = match kind {
@@ -2015,6 +2071,8 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .Compile => { s.open_compile_prompt(); .Redraw },
         .GrepFind => { s.open_grep_find_prompt(); .Redraw },
         .ShellCommand => { s.open_shell_command_prompt(); .Redraw },
+        .RenameBuffer => { s.open_rename_buffer_prompt(); .Redraw },
+        .RenameUniquely => { s.rename_buffer_uniquely(); .Redraw },
         .ExecuteExtendedCommand => { s.open_command_palette(); .Redraw },
         .KeyboardQuit => { cancel_all(mut s); .Redraw },
         .ForwardChar => { s.buffers[s.active].move_forward_char(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
@@ -2421,6 +2479,19 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
                     if cmd.len() > 0u64 {
                         run_command_buffer(mut s, "*Shell Command Output*", .ShellCommand, cmd)
                     }
+                    return .Redraw
+                },
+                _ => return .Redraw,
+            }
+        },
+        .RenameBuffer => {
+            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+            match act {
+                .Cancel => { cancel_all(mut s); return .Redraw },
+                .Submit => {
+                    let name = s.prompt_input.text().trim()
+                    close_overlay(mut s)
+                    s.rename_active_buffer(name)
                     return .Redraw
                 },
                 _ => return .Redraw,

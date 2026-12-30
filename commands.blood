@@ -53,6 +53,8 @@ pub enum CommandId {
     Compile,
     GrepFind,
     ShellCommand,
+    RenameBuffer,
+    RenameUniquely,
     ExecuteExtendedCommand,
     KeyboardQuit,
     ForwardChar,
@@ -77,7 +79,7 @@ pub enum CommandId {
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(49u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(51u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -127,6 +129,8 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 46u32, title: "compile", hint: "Run compile command asynchronously", shortcut: "", group: "Tools" })
     cmds.push(tui.CommandSpec { id: 47u32, title: "grep-find", hint: "Run grep/find command asynchronously", shortcut: "", group: "Tools" })
     cmds.push(tui.CommandSpec { id: 48u32, title: "shell-command", hint: "Run shell command asynchronously", shortcut: "M-!", group: "Tools" })
+    cmds.push(tui.CommandSpec { id: 49u32, title: "rename-buffer", hint: "Rename the current buffer", shortcut: "", group: "Buffer" })
+    cmds.push(tui.CommandSpec { id: 50u32, title: "rename-uniquely", hint: "Rename buffer to a unique name", shortcut: "", group: "Buffer" })
     cmds
 }
 
@@ -182,6 +186,8 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         46u32 => .Some(.Compile),
         47u32 => .Some(.GrepFind),
         48u32 => .Some(.ShellCommand),
+        49u32 => .Some(.RenameBuffer),
+        50u32 => .Some(.RenameUniquely),
         _ => .None,
     }
 }
@@ -239,6 +245,8 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "compile" => .Some(.Compile),
         "grep-find" => .Some(.GrepFind),
         "shell-command" => .Some(.ShellCommand),
+        "rename-buffer" => .Some(.RenameBuffer),
+        "rename-uniquely" => .Some(.RenameUniquely),
         "execute-extended-command" | "command-palette" => .Some(.ExecuteExtendedCommand),
         "keyboard-quit" => .Some(.KeyboardQuit),
         "forward-char" => .Some(.ForwardChar),

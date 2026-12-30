@@ -1024,6 +1024,7 @@ priv fn draw_minibuffer(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme,
         .CompilePrompt => "Compile command: ",
         .GrepFindPrompt => "Run find (like this): ",
         .ShellCommandPrompt => "Shell command: ",
+        .RenameBuffer => "Rename buffer: ",
         .ISearch { forward, .. } => if forward { "I-search: " } else { "I-search backward: " },
         _ => "",
     }
@@ -1099,7 +1100,7 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
         }
         match s.overlay {
             .CommandPalette | .SwitchBuffer | .FindFile => draw_palette_modal(mut s, mut v, th, vw, vh),
-            .WriteFile | .GotoLine | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .ISearch { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
+            .WriteFile | .GotoLine | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .RenameBuffer | .ISearch { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
             .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmMakeDir => (),
         }
     }

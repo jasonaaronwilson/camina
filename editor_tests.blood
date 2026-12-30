@@ -2898,3 +2898,71 @@ test "live SubprocLive shell emits ANSI prompt and runs command" {
         assert got_out
     }
 }
+
+test "rename-buffer and rename-uniquely" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+        let s = EditorState.new()
+        assert command_from_name("rename-buffer") is .Some(.RenameBuffer)
+        assert command_from_name("rename-uniquely") is .Some(.RenameUniquely)
+        assert command_from_id(49u32) is .Some(.RenameBuffer)
+        assert command_from_id(50u32) is .Some(.RenameUniquely)
+
+        // M-x rename-buffer opens prompt, renames active buffer
+        assert s.execute_command(.RenameBuffer) is .Redraw
+        assert s.overlay is .RenameBuffer
+        type_ascii(mut s, "*shell*")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].name == "*shell*"
+
+        // Empty name is rejected
+        assert s.execute_command(.RenameBuffer) is .Redraw
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].name == "*shell*"
+        assert s.status_is_err
+
+        // Duplicate name belonging to another buffer is rejected
+        let _ = s.execute_command(.NewBuffer)
+        let other_name = s.buffers[s.active].name.clone()
+        assert s.execute_command(.RenameBuffer) is .Redraw
+        type_ascii(mut s, "*shell*")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].name == other_name
+        assert s.status_is_err
+
+        // Renaming to its own current name succeeds cleanly
+        assert s.execute_command(.RenameBuffer) is .Redraw
+        type_ascii(mut s, other_name)
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.buffers[s.active].name == other_name
+        assert !s.status_is_err
+
+        // C-g cancels rename prompt
+        assert s.execute_command(.RenameBuffer) is .Redraw
+        type_ascii(mut s, "cancelled")
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert s.buffers[s.active].name == other_name
+
+        // rename-uniquely appends <2>, then strips <N> to pick <3> when both exist
+        s.switch_to_index(0u64)
+        assert s.buffers[s.active].name == "*shell*"
+        assert s.execute_command(.RenameUniquely) is .Redraw
+        assert s.buffers[s.active].name == "*shell*<2>"
+
+        // Create a second *shell* buffer, rename it uniquely -> *shell*<3>
+        s.switch_to_index(1u64)
+        s.rename_active_buffer("*shell*")
+        assert s.execute_command(.RenameUniquely) is .Redraw
+        assert s.buffers[s.active].name == "*shell*<3>"
+
+        // Renaming a <2> buffer when *shell* is also taken gives *shell*<4>
+        s.switch_to_index(0u64)
+        assert s.buffers[s.active].name == "*shell*<2>"
+        let _ = s.execute_command(.NewBuffer)
+        s.rename_active_buffer("*shell*")
+        s.switch_to_index(0u64)
+        assert s.execute_command(.RenameUniquely) is .Redraw
+        assert s.buffers[s.active].name == "*shell*<4>"
+    }
+}

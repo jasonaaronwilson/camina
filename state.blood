@@ -1351,13 +1351,225 @@ priv fn sync_find_file_dir(mut s: EditorState) needs { std.sys.Fs } {
     }
 }
 
+/// Returns the longest common prefix of `a` and `b` on a UTF-8 character boundary.
+priv fn longest_common_prefix(a: str, b: str) -> str {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let max_n = std.num.min<u64>(ab.len(), bb.len())
+    let k = 0u64
+    while k < max_n && ab[k] == bb[k] {
+        k += 1u64
+    }
+    while k > 0u64 && !a.is_char_boundary(k) {
+        k -= 1u64
+    }
+    a[0u64..k].clone()
+}
+
+/// Splits `q` on ASCII spaces, omitting empty tokens.
+priv fn split_space_tokens(q: str) -> Vec<str> {
+    let bs: [u8] = q
+    let n = bs.len()
+    let out = Vec.with_capacity<str>(4u64)
+    let i = 0u64
+    while i < n {
+        while i < n && bs[i] == ' ' { i += 1u64 }
+        let start = i
+        while i < n && bs[i] != ' ' { i += 1u64 }
+        if i > start {
+            out.push(q[start..i].clone())
+        }
+    }
+    out
+}
+
+/// Matches `tok` inside `title` starting at byte offset `start`, preferring an exact contiguous
+/// substring match (case-insensitive) and otherwise falling back to an ordered fuzzy subsequence.
+/// Returns `(next_start, score)` so subsequent tokens cannot re-match the same span.
+priv fn match_token_advance(tok: str, title: str, start: u64) -> Option<(u64, i64)> {
+    let tb: [u8] = tok
+    let sb: [u8] = title
+    let tn = tb.len()
+    let sn = sb.len()
+    if tn == 0u64 { return .Some((start, 0i64)) }
+    if start + tn > sn { return .None }
+
+    // 1. Earliest contiguous case-insensitive substring match at >= start.
+    let limit = sn - tn + 1u64
+    for pos in start..limit {
+        let ok = for j in 0u64..tn {
+            if ascii_lower_byte(sb[pos + j]) != ascii_lower_byte(tb[j]) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            let word_bonus = if pos == 0u64 {
+                100i64
+            } else if sb[pos - 1u64] == '-' || sb[pos - 1u64] == '_' || sb[pos - 1u64] == ' ' {
+                40i64
+            } else {
+                0i64
+            }
+            return .Some((pos + tn, 50i64 + word_bonus - (pos - start).to_i64()))
+        }
+    }
+
+    // 2. Ordered greedy fuzzy subsequence match at >= start.
+    let si = start
+    let score = 0i64
+    let prev_match: Option<u64> = .None
+    for ti in 0u64..tn {
+        let want = ascii_lower_byte(tb[ti])
+        let found = false
+        while si < sn {
+            if ascii_lower_byte(sb[si]) == want {
+                if prev_match is .Some(pm) {
+                    if si == pm + 1u64 { score += 10i64 } else { score -= 1i64 }
+                } else if si == 0u64 {
+                    score += 20i64
+                } else if sb[si - 1u64] == '-' || sb[si - 1u64] == '_' {
+                    score += 15i64
+                }
+                prev_match = .Some(si)
+                si += 1u64
+                found = true
+                break
+            }
+            si += 1u64
+        }
+        if !found { return .None }
+    }
+    .Some((si, score))
+}
+
+/// Scores `title` against a space-separated multi-token query where every token must match
+/// sequentially and non-overlappingly.
+priv fn score_command_tokens(tokens: Vec<str>, title: str) -> Option<i64> {
+    let nt = tokens.len()
+    if nt == 0u64 { return .Some(0i64) }
+    let pos = 0u64
+    let total = 0i64
+    for i in 0u64..nt {
+        match match_token_advance(tokens[i], title, pos) {
+            .Some((next_pos, sc)) => {
+                pos = next_pos
+                total += sc
+            },
+            .None => return .None,
+        }
+    }
+    .Some(total)
+}
+
+priv fn lcp_of_command_matches(cmds: Vec<tui.CommandSpec>, matches: Vec<u64>, q: str) -> str {
+    let n = matches.len()
+    if n == 0u64 { return "" }
+    if q.len() > 0u64 && !std.text.contains(q, " ") {
+        let found_pfx = false
+        let pfx_lcp = ""
+        for i in 0u64..n {
+            let t = cmds[matches[i]].title
+            if t.starts_with(q) {
+                if !found_pfx {
+                    pfx_lcp = t.clone()
+                    found_pfx = true
+                } else {
+                    pfx_lcp = longest_common_prefix(pfx_lcp, t)
+                }
+            }
+        }
+        if found_pfx {
+            return pfx_lcp
+        }
+    }
+    let lcp = cmds[matches[0u64]].title.clone()
+    for i in 1u64..n {
+        lcp = longest_common_prefix(lcp, cmds[matches[i]].title)
+        if lcp.len() == 0u64 { break }
+    }
+    lcp
+}
+
+priv fn lcp_of_file_matches(entries: Vec<FileCandidate>, matches: Vec<u64>, name_q: str) -> str {
+    let n = matches.len()
+    if n == 0u64 { return "" }
+    if name_q.len() > 0u64 {
+        let found_pfx = false
+        let pfx_lcp = ""
+        for i in 0u64..n {
+            let nm = entries[matches[i]].name
+            if nm.starts_with(name_q) {
+                if !found_pfx {
+                    pfx_lcp = nm.clone()
+                    found_pfx = true
+                } else {
+                    pfx_lcp = longest_common_prefix(pfx_lcp, nm)
+                }
+            }
+        }
+        if found_pfx {
+            return pfx_lcp
+        }
+    }
+    let lcp = entries[matches[0u64]].name.clone()
+    for i in 1u64..n {
+        lcp = longest_common_prefix(lcp, entries[matches[i]].name)
+        if lcp.len() == 0u64 { break }
+    }
+    lcp
+}
+
+priv fn find_file_space_is_significant(entries: Vec<FileCandidate>, matches: Vec<u64>, name_q: str) -> bool {
+    if name_q.len() == 0u64 { return false }
+    let cand = "${name_q} "
+    for i in 0u64..matches.len() {
+        let nm = entries[matches[i]].name
+        if std.text.contains(nm, " ") && (tui.fuzzy_score(cand, nm) is .Some(_)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn switch_buffer_space_is_significant(buffers: Vec<Buffer>, matches: Vec<u64>, q: str) -> bool {
+    if q.len() == 0u64 { return false }
+    let cand = "${q} "
+    for i in 0u64..matches.len() {
+        let nm = buffers[matches[i]].name
+        if std.text.contains(nm, " ") && (tui.fuzzy_score(cand, nm) is .Some(_)) {
+            return true
+        }
+    }
+    false
+}
+
 /// Refreshes `s.palette_matches` for the active modal overlay (`CommandPalette`, `SwitchBuffer`,
 /// or `FindFile`).
 pub fn EditorState.refresh_matches(mut s: EditorState) {
     let q = s.prompt_input.text()
     match s.overlay {
         .CommandPalette => {
-            tui.filter_commands(s.palette_cmds, q, mut s.palette_matches)
+            if !std.text.contains(q, " ") {
+                tui.filter_commands(s.palette_cmds, q, mut s.palette_matches)
+            } else {
+                s.palette_matches.clear()
+                let tokens = split_space_tokens(q)
+                let n = s.palette_cmds.len()
+                if tokens.len() == 0u64 {
+                    for i in 0u64..n { s.palette_matches.push(i) }
+                } else {
+                    let scores = Vec.filled<i64>(n, 0i64)
+                    for i in 0u64..n {
+                        if score_command_tokens(tokens, s.palette_cmds[i].title) is .Some(sc) {
+                            scores[i] = sc
+                            s.palette_matches.push(i)
+                        }
+                    }
+                    sort_scored_indices(mut s.palette_matches, scores)
+                }
+            }
         },
         .SwitchBuffer => {
             s.palette_matches.clear()
@@ -2230,6 +2442,35 @@ priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action nee
     }
 }
 
+priv fn tab_complete_command_palette(mut s: EditorState, from_space: bool) -> bool {
+    let n = s.palette_matches.len()
+    if n == 0u64 { return true }
+    if n == 1u64 {
+        let title = s.palette_cmds[s.palette_matches[0u64]].title.clone()
+        s.prompt_input.set_text(move title)
+        s.palette_selected = 0u64
+        s.refresh_matches()
+        return true
+    }
+    let q = s.prompt_input.text()
+    let lcp = lcp_of_command_matches(s.palette_cmds, s.palette_matches, q)
+    if lcp.len() > q.len() && lcp.starts_with(q) {
+        s.prompt_input.set_text(move lcp)
+        s.palette_selected = 0u64
+        s.refresh_matches()
+        return true
+    }
+    if from_space && q.len() > 0u64 && !q.ends_with(" ") {
+        return false
+    }
+    let sel = if s.palette_selected < n { s.palette_selected } else { 0u64 }
+    let title = s.palette_cmds[s.palette_matches[sel]].title.clone()
+    s.prompt_input.set_text(move title)
+    s.palette_selected = 0u64
+    s.refresh_matches()
+    true
+}
+
 priv fn tab_complete_find_file(mut s: EditorState) needs { std.sys.Fs } {
     if shadow_user_path(s.prompt_input.text()) == "~" && (s.home_dir is .Some(_)) {
         load_file_dir(mut s, expand_user_path("~", s.home_dir))
@@ -2238,7 +2479,19 @@ priv fn tab_complete_find_file(mut s: EditorState) needs { std.sys.Fs } {
         s.refresh_matches()
         return
     }
-    if s.palette_matches.len() == 0u64 || s.palette_selected >= s.palette_matches.len() { return }
+    let n = s.palette_matches.len()
+    if n == 0u64 || s.palette_selected >= n { return }
+    if n > 1u64 {
+        let (_dp, name_q) = resolve_find_file_query(s.prompt_input.text(), s.home_dir)
+        let lcp = lcp_of_file_matches(s.file_entries, s.palette_matches, name_q)
+        if lcp.len() > name_q.len() && lcp.starts_with(name_q) {
+            let partial = join_dir_name(s.file_dir, lcp)
+            s.prompt_input.set_text(shorten_home_path(partial, s.home_dir))
+            s.palette_selected = 0u64
+            s.refresh_matches()
+            return
+        }
+    }
     let ei = s.palette_matches[s.palette_selected]
     let is_dir = s.file_entries[ei].is_dir
     let name = s.file_entries[ei].name.clone()
@@ -2383,6 +2636,28 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
             if code == terminal.KEY_TAB && (s.overlay is .SwitchBuffer) {
                 tab_complete_switch_buffer(mut s)
                 return .Redraw
+            }
+            if code == terminal.KEY_TAB && (s.overlay is .CommandPalette) {
+                let _ = tab_complete_command_palette(mut s, false)
+                return .Redraw
+            }
+            if code == ' ' && mod_bits(mods) == 0u8 {
+                if s.overlay is .FindFile {
+                    let (_dp, name_q) = resolve_find_file_query(s.prompt_input.text(), s.home_dir)
+                    if !find_file_space_is_significant(s.file_entries, s.palette_matches, name_q) {
+                        tab_complete_find_file(mut s)
+                        return .Redraw
+                    }
+                } else if s.overlay is .CommandPalette {
+                    if tab_complete_command_palette(mut s, true) {
+                        return .Redraw
+                    }
+                } else if s.overlay is .SwitchBuffer {
+                    if !switch_buffer_space_is_significant(s.buffers, s.palette_matches, s.prompt_input.text()) {
+                        tab_complete_switch_buffer(mut s)
+                        return .Redraw
+                    }
+                }
             }
             let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
             match act {

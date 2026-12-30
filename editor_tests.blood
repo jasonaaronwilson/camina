@@ -2966,3 +2966,84 @@ test "rename-buffer and rename-uniquely" {
         assert s.buffers[s.active].name == "*shell*<4>"
     }
 }
+
+test "space completion and multi-token command palette filtering" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+        std.sys.Fs.make_dir_all("/work")?
+        std.sys.write_text("/work/foo_alpha.txt", "a")?
+        std.sys.write_text("/work/foo_beta.txt", "b")?
+        std.sys.write_text("/work/my doc.txt", "c")?
+        std.sys.write_text("/work/notes.txt", "d")?
+
+        let s = EditorState.new()
+        s.set_cwd_dir(.Some("/work"))
+
+        // CommandPalette: Space completes LCP when matches share a longer prefix
+        let _ = s.execute_command(.ExecuteExtendedCommand)
+        assert s.overlay is .CommandPalette
+        type_ascii(mut s, "ren")
+        let _ = press_key(mut s, ' ', 0u8)
+        assert s.prompt_input.text() == "rename-"
+
+        // CommandPalette: Space completes unique match
+        type_ascii(mut s, "b")
+        let _ = press_key(mut s, ' ', 0u8)
+        assert s.prompt_input.text() == "rename-buffer"
+
+        // CommandPalette: "ne be" inserts space when diverging and narrows to new-buffer/next-buffer
+        s.prompt_input.clear()
+        s.refresh_matches()
+        type_ascii(mut s, "ne")
+        let _ = press_key(mut s, ' ', 0u8)
+        assert s.prompt_input.text() == "ne "
+        type_ascii(mut s, "be")
+        let has_new = false
+        let has_next = false
+        for i in 0u64..s.palette_matches.len() {
+            let t = s.palette_cmds[s.palette_matches[i]].title
+            if t == "new-buffer" { has_new = true }
+            if t == "next-buffer" { has_next = true }
+        }
+        assert has_new && has_next
+        // First two ranked results should be the prefix matches new-buffer / next-buffer
+        let t0 = s.palette_cmds[s.palette_matches[0u64]].title.clone()
+        let t1 = s.palette_cmds[s.palette_matches[1u64]].title
+        assert (t0 == "new-buffer" && t1 == "next-buffer") || (t0 == "next-buffer" && t1 == "new-buffer")
+        // Tab completes to the selected match
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8)
+        assert s.prompt_input.text() == t0
+
+        // "fi fi" matches find-file only (does not re-match "file" in write-file)
+        s.prompt_input.set_text("fi fi")
+        s.refresh_matches()
+        assert s.palette_matches.len() == 1u64
+        assert s.palette_cmds[s.palette_matches[0u64]].title == "find-file"
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+
+        // FindFile: Space completes LCP first, then full entry
+        let _ = s.execute_command(.FindFile)
+        assert s.overlay is .FindFile
+        type_ascii(mut s, "foo")
+        let _ = press_key(mut s, ' ', 0u8)
+        assert s.prompt_input.text() == "/work/foo_"
+        let sel_name = s.file_entries[s.palette_matches[s.palette_selected]].name.clone()
+        let _ = press_key(mut s, ' ', 0u8)
+        assert s.prompt_input.text() == "/work/${sel_name}"
+
+        // FindFile: Space is literal when a matching filename contains a space
+        s.prompt_input.set_text("/work/my")
+        s.refresh_matches()
+        let _ = press_key(mut s, ' ', 0u8)
+        assert s.prompt_input.text() == "/work/my "
+        type_ascii(mut s, "doc")
+        assert s.palette_matches.len() == 1u64
+        assert s.file_entries[s.palette_matches[0u64]].name == "my doc.txt"
+
+        // FindFile: Space completes unique entry with no spaces
+        s.prompt_input.set_text("/work/not")
+        s.refresh_matches()
+        let _ = press_key(mut s, ' ', 0u8)
+        assert s.prompt_input.text() == "/work/notes.txt"
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+    }
+}

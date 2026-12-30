@@ -489,7 +489,8 @@ test "natural exit protects dirty buffers and bare C-c does not force quit" {
         let q1 = press_key(mut s, 'c', terminal.MOD_CTRL)
         assert q1 is .Quit
 
-        // Dirty C-x C-c prompts ConfirmQuit; n cancels, y quits
+        // Dirty C-x C-c on a non-* buffer prompts ConfirmQuit; n cancels, y quits
+        s.rename_active_buffer("notes.txt")
         type_ascii(mut s, "dirty")
         let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
         let q2 = press_key(mut s, 'c', terminal.MOD_CTRL)
@@ -3045,5 +3046,24 @@ test "space completion and multi-token command palette filtering" {
         let _ = press_key(mut s, ' ', 0u8)
         assert s.prompt_input.text() == "/work/notes.txt"
         let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+    }
+}
+
+test "modified star buffers do not trigger quit confirmation" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+        let s = EditorState.new()
+        assert s.buffers[s.active].name.starts_with("*")
+        type_ascii(mut s, "scratch text")
+        assert s.buffers[s.active].is_dirty()
+        assert !s.has_dirty_buffer()
+        assert s.execute_command(.Quit) is .Quit
+
+        // Non-star buffer still triggers ConfirmQuit
+        let _ = s.execute_command(.NewBuffer)
+        s.rename_active_buffer("notes.txt")
+        type_ascii(mut s, "unsaved")
+        assert s.has_dirty_buffer()
+        assert s.execute_command(.Quit) is .Redraw
+        assert s.overlay is .ConfirmQuit
     }
 }

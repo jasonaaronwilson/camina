@@ -615,7 +615,9 @@ pub fn EditorState.delete_active_window(mut s: EditorState) {
 pub fn EditorState.has_dirty_buffer(s: EditorState) -> bool {
     let n = s.buffers.len()
     for i in 0..n {
-        if s.buffers[i].is_dirty() { return true }
+        if !s.buffers[i].name.starts_with("*") && s.buffers[i].is_dirty() {
+            return true
+        }
     }
     false
 }

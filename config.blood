@@ -335,6 +335,8 @@ pub fn resolve_slot_rgb(base_mode: ui.tokens.Theme, ov: ThemeOverrides, idx: u64
 pub struct CustomThemeEntry {
     pub name: str,
     pub base_theme: str,
+    pub source: str = "custom",
+    pub imported_at: Option<str> = .None,
     pub overrides: ThemeOverrides,
 }
 
@@ -342,7 +344,23 @@ pub struct CustomThemeEntry {
 @derive(std.Json)
 pub struct CustomThemeDef {
     @std.Json(omit_empty) pub base_theme: Option<str> = .None,
+    @std.Json(omit_empty) pub source: Option<str> = .None,
+    @std.Json(omit_empty) pub imported_at: Option<str> = .None,
     @std.Json(omit_empty) pub colors: Option<Map<str, str>> = .None,
+}
+
+/// Formats a theme origin string (`"built-in"`, `"custom"`, `"vsx:..."`, `"file:..."`) for display.
+pub fn format_theme_source(raw: str, home_dir: Option<str>) -> str {
+    let t = raw.trim()
+    if t.len() == 0u64 { return "custom" }
+    if t.starts_with("file:") {
+        let p = t[5u64..t.len()].clone()
+        return "file: ${shorten_home_path(p, home_dir)}"
+    }
+    if t.starts_with("vsx:") {
+        return "vsx: ${t[4u64..t.len()]}"
+    }
+    t.clone()
 }
 
 priv fn c_rgb(r: u8, g: u8, b: u8) -> Option<ColorSpec> {
@@ -1088,9 +1106,25 @@ pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
                         }
                     }
                 }
+                let src_str = match tdef.source {
+                    .Some(sv) => {
+                        let st = sv.trim()
+                        if st.len() > 0u64 { st.clone() } else { "custom" }
+                    },
+                    .None => "custom",
+                }
+                let imported_at_opt: Option<str> = match tdef.imported_at {
+                    .Some(ts) => {
+                        let tt = ts.trim()
+                        if tt.len() > 0u64 { .Some(tt.clone()) } else { .None }
+                    },
+                    .None => .None,
+                }
                 s.custom_themes.push(CustomThemeEntry {
                     name: tname.clone(),
                     base_theme: base_name,
+                    source: src_str,
+                    imported_at: imported_at_opt,
                     overrides: base_ov,
                 })
             }
@@ -1305,8 +1339,36 @@ pub fn EditorState.save_config_active_theme(s: EditorState, theme_name: str) -> 
     write_config_struct(p, cfg)
 }
 
-/// Persists a custom named theme into `cfg.themes[name]` and sets `cfg.theme = name`.
-pub fn EditorState.save_config_custom_theme(s: EditorState, name: str, base_theme: str, ov: ThemeOverrides) -> Option<str> needs { std.sys.Fs } {
+/// Checks whether a custom theme name already exists under `cfg.themes` in `s.config_path`.
+pub fn EditorState.config_has_custom_theme(s: EditorState, name: str) -> bool needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.config_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let .Some(p) = move p_opt else { return false }
+    let cfg = read_existing_config_or_empty(p)
+    let want = lower_str_ascii(name.trim())
+    if cfg.themes is .Some(tmap) {
+        let keys = tmap.keys_view()
+        for k in keys {
+            if lower_str_ascii(k.trim()) == want {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Persists a custom named theme into `cfg.themes[name]`, optionally making it `cfg.theme`.
+pub fn EditorState.save_config_custom_theme_opt(
+    s: EditorState,
+    name: str,
+    base_theme: str,
+    source: str,
+    imported_at: Option<str>,
+    ov: ThemeOverrides,
+    set_as_default: bool,
+) -> Option<str> needs { std.sys.Fs } {
     let p_opt: Option<str> = match s.config_path {
         .Some(p) => .Some(p.clone()),
         .None => .None,
@@ -1318,12 +1380,71 @@ pub fn EditorState.save_config_custom_theme(s: EditorState, name: str, base_them
         .None => Map.new<str, CustomThemeDef>(),
     }
     let cmap = theme_overrides_to_map(ov)
+    let src_opt: Option<str> = if source.trim().len() > 0u64 { .Some(source.trim().clone()) } else { .None }
+    let ts_opt: Option<str> = match imported_at {
+        .Some(ts) => {
+            let tt = ts.trim()
+            if tt.len() > 0u64 { .Some(tt.clone()) } else { .None }
+        },
+        .None => .None,
+    }
     tmap.insert(name.clone(), CustomThemeDef {
         base_theme: .Some(base_theme.clone()),
+        source: src_opt,
+        imported_at: ts_opt,
         colors: if cmap.len() > 0u64 { .Some(cmap) } else { .None },
     })
     cfg.themes = .Some(tmap)
-    cfg.theme = .Some(name.clone())
+    if set_as_default {
+        cfg.theme = .Some(name.clone())
+    }
+    write_config_struct(p, cfg)
+}
+
+/// Persists a custom named theme into `cfg.themes[name]` and sets `cfg.theme = name`.
+pub fn EditorState.save_config_custom_theme(s: EditorState, name: str, base_theme: str, source: str, ov: ThemeOverrides) -> Option<str> needs { std.sys.Fs } {
+    s.save_config_custom_theme_opt(name, base_theme, source, .None, ov, true)
+}
+
+/// Removes a custom named theme from `cfg.themes` in `s.config_path` if present.
+pub fn EditorState.delete_config_custom_theme(s: EditorState, name: str) -> Option<str> needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.config_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let .Some(p) = move p_opt else { return .None }
+    let exists = try {
+        std.sys.Fs.exists(p)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists { return .None }
+    let cfg = read_existing_config_or_empty(p)
+    let want = lower_str_ascii(name.trim())
+    let changed = false
+    if cfg.themes is .Some(tmap) {
+        let kept = Map.new<str, CustomThemeDef>()
+        let keys = tmap.keys_view()
+        for k in keys {
+            if lower_str_ascii(k.trim()) == want {
+                changed = true
+            } else if tmap.get_cloned(k) is .Some(v) {
+                kept.insert(k.clone(), move v)
+            }
+        }
+        if kept.len() > 0u64 {
+            cfg.themes = .Some(kept)
+        } else {
+            cfg.themes = .None
+        }
+    }
+    if cfg.theme is .Some(cur) {
+        if lower_str_ascii(cur.trim()) == want {
+            cfg.theme = .Some(s.active_theme_name.clone())
+            changed = true
+        }
+    }
+    if !changed { return .None }
     write_config_struct(p, cfg)
 }
 

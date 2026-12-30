@@ -140,7 +140,7 @@ pub fn EditorState.create_new_theme(mut s: EditorState, raw_name: str) needs { s
     upsert_custom_theme_mem(mut s, name, base_theme, ov)
     s.active_theme_name = name.clone()
     if s.config_path is .Some(_) {
-        if s.save_config_custom_theme(name, base_theme, ov) is .Some(err) {
+        if s.save_config_custom_theme(name, base_theme, "custom", ov) is .Some(err) {
             s.set_status(move err, true)
             return
         }
@@ -192,17 +192,64 @@ pub fn resolve_theme_by_name(s: EditorState, raw_name: str) -> (ui.tokens.Theme,
     (s.theme_mode, s.theme_overrides.clone())
 }
 
-priv fn apply_selected_theme_finish(mut s: EditorState, chosen: str, save_to_config: bool) needs { std.sys.Fs } {
+priv fn apply_selected_theme_finish(mut s: EditorState, chosen: str, save_to_config: bool, set_as_default: bool) needs { std.sys.Fs } {
     let _ = s.apply_theme_by_name(chosen)
     clear_theme_overlay(mut s)
     if save_to_config && (s.config_path is .Some(_)) {
-        match s.save_config_active_theme(chosen) {
+        let save_err: Option<str> = if find_custom_theme(s.custom_themes, chosen) is .Some(ci) {
+            let base = s.custom_themes[ci].base_theme.clone()
+            let src = s.custom_themes[ci].source.clone()
+            let ts = s.custom_themes[ci].imported_at.clone()
+            let ov = s.custom_themes[ci].overrides.clone()
+            s.save_config_custom_theme_opt(chosen, base, src, ts, ov, set_as_default)
+        } else if set_as_default {
+            s.save_config_active_theme(chosen)
+        } else {
+            .None
+        }
+        match save_err {
             .Some(err) => s.set_status(move err, true),
-            .None => s.set_status("Selected theme '${chosen}' (saved)", false),
+            .None => {
+                if set_as_default {
+                    s.set_status("Selected theme '${chosen}' (saved as default)", false)
+                } else {
+                    s.set_status("Saved theme '${chosen}' (default unchanged)", false)
+                }
+            },
         }
     } else {
         s.set_status("Selected theme '${chosen}'", false)
     }
+}
+
+priv fn delete_selected_custom_theme(mut s: EditorState) needs { std.sys.Fs } {
+    let names = all_theme_names(s)
+    if s.theme_list_selected >= names.len() { return }
+    let chosen = names[s.theme_list_selected].clone()
+    let .Some(ci) = find_custom_theme(s.custom_themes, chosen) else {
+        s.set_status("Cannot delete built-in theme '${chosen}'", true)
+        return
+    }
+    let _removed = try {
+        s.custom_themes.remove(ci)?
+        true
+    } catch {
+        std.NotFound { .. } => false,
+    }
+    if lower_str_ascii(s.active_theme_name) == lower_str_ascii(chosen) {
+        let _ = s.apply_theme_by_name("dark")
+    }
+    if s.config_path is .Some(_) {
+        let _ = s.delete_config_custom_theme(chosen)
+    }
+    let next_n = all_theme_names(s).len()
+    if next_n == 0u64 {
+        s.theme_list_selected = 0u64
+    } else if s.theme_list_selected >= next_n {
+        s.theme_list_selected = next_n - 1u64
+    }
+    s.theme_confirm_save = false
+    s.set_status("Removed theme '${chosen}'", false)
 }
 
 priv fn confirm_or_apply_selected_theme(mut s: EditorState) needs { std.sys.Fs } {
@@ -219,7 +266,7 @@ priv fn confirm_or_apply_selected_theme(mut s: EditorState) needs { std.sys.Fs }
             return
         }
     }
-    apply_selected_theme_finish(mut s, chosen, false)
+    apply_selected_theme_finish(mut s, chosen, false, false)
 }
 
 /// Handles keyboard events while `SelectTheme` modal is open.
@@ -238,11 +285,15 @@ pub fn handle_select_theme_key(mut s: EditorState, code: u32, key: u32, mods: u8
         }
         let chosen = names[s.theme_list_selected].clone()
         if (m == 0u8 && (code == 'y' || code == 'Y')) || (code == terminal.KEY_ENTER && m == 0u8) {
-            apply_selected_theme_finish(mut s, chosen, true)
+            apply_selected_theme_finish(mut s, chosen, true, true)
+            return .Redraw
+        }
+        if m == 0u8 && (code == 'k' || code == 'K' || code == 's' || code == 'S') {
+            apply_selected_theme_finish(mut s, chosen, true, false)
             return .Redraw
         }
         if m == 0u8 && (code == 'n' || code == 'N') {
-            apply_selected_theme_finish(mut s, chosen, false)
+            apply_selected_theme_finish(mut s, chosen, false, false)
             return .Redraw
         }
         return .Redraw
@@ -277,6 +328,14 @@ pub fn handle_select_theme_key(mut s: EditorState, code: u32, key: u32, mods: u8
         s.open_new_theme_prompt()
         return .Redraw
     }
+    if m == 0u8 && (code == 'i' || code == 'I') {
+        s.open_install_theme()
+        return .Redraw
+    }
+    if m == 0u8 && (code == 'd' || code == 'D') {
+        delete_selected_custom_theme(mut s)
+        return .Redraw
+    }
     .Redraw
 }
 
@@ -299,10 +358,20 @@ pub fn handle_theme_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.
                     let names = all_theme_names(s)
                     if s.theme_list_selected < names.len() {
                         let chosen = names[s.theme_list_selected].clone()
-                        apply_selected_theme_finish(mut s, chosen, true)
+                        apply_selected_theme_finish(mut s, chosen, true, true)
                     }
                 } else {
                     confirm_or_apply_selected_theme(mut s)
+                }
+            }
+            .Redraw
+        },
+        .ApplySelectedThemeSaveOnly => {
+            if s.overlay is .SelectTheme {
+                let names = all_theme_names(s)
+                if s.theme_list_selected < names.len() {
+                    let chosen = names[s.theme_list_selected].clone()
+                    apply_selected_theme_finish(mut s, chosen, true, false)
                 }
             }
             .Redraw
@@ -312,7 +381,7 @@ pub fn handle_theme_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.
                 let names = all_theme_names(s)
                 if s.theme_list_selected < names.len() {
                     let chosen = names[s.theme_list_selected].clone()
-                    apply_selected_theme_finish(mut s, chosen, false)
+                    apply_selected_theme_finish(mut s, chosen, false, false)
                 }
             }
             .Redraw
@@ -336,6 +405,12 @@ pub fn handle_theme_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.
                     let _ = s.apply_theme_by_name(chosen)
                     s.open_new_theme_prompt()
                 }
+            }
+            .Redraw
+        },
+        .DeleteSelectedTheme => {
+            if s.overlay is .SelectTheme {
+                delete_selected_custom_theme(mut s)
             }
             .Redraw
         },
@@ -408,10 +483,15 @@ priv fn save_draft_theme(mut s: EditorState) needs { std.sys.Fs } {
     let base = s.theme_draft_base.clone()
     let ov = s.theme_overrides
     if s.theme_draft_is_custom {
+        let (src, ts): (str, Option<str>) = if find_custom_theme(s.custom_themes, name) is .Some(ci) {
+            (s.custom_themes[ci].source.clone(), s.custom_themes[ci].imported_at.clone())
+        } else {
+            ("custom", .None)
+        }
         upsert_custom_theme_mem(mut s, name, base, ov)
         s.active_theme_name = name.clone()
         if s.config_path is .Some(_) {
-            match s.save_config_custom_theme(name, base, ov) {
+            match s.save_config_custom_theme_opt(name, base, src, ts, ov, true) {
                 .Some(err) => s.set_status(move err, true),
                 .None => s.set_status("Saved custom theme '${name}'", false),
             }
@@ -583,6 +663,13 @@ priv fn draw_theme_preview_box(mut v: tui.View<Msg>, th: tui.Theme, ov: ThemeOve
 
     v.text("Preview", foreground: th.title.foreground, bold: true)
     v.col(width: .Fill, height: .Hug, background: th.base, border: .Single, border_color: th.border) { mut v =>
+        // Tab bar preview
+        v.row(width: .Fill, height: .fixed(1u16), background: th.sunken, gap: 1u8, padding: .x(1u8)) { mut v =>
+            v.text(" preview.blood ", foreground: th.title.foreground, background: th.selected, bold: true)
+            v.text(" notes.md ", foreground: th.quiet.foreground, background: th.sunken)
+            v.spacer(.Fill, .fixed(1u16))
+            v.text("[blood] 1/2", foreground: th.faint.foreground)
+        }
         v.row(width: .Fill, height: .fixed(1u16), background: th.base, gap: 0u8) { mut v =>
             v.text(" 1 ", foreground: th.faint.foreground, background: th.sunken)
             v.text("/// Live theme preview", foreground: cm_fg, italic: true)
@@ -601,7 +688,7 @@ priv fn draw_theme_preview_box(mut v: tui.View<Msg>, th: tui.Theme, ov: ThemeOve
             v.text("{", foreground: op_fg)
         }
         v.row(width: .Fill, height: .fixed(1u16), background: hl_bg, gap: 0u8) { mut v =>
-            v.text(" 3+", foreground: add_fg, background: th.sunken)
+            v.text(" 3+", foreground: add_fg, background: hl_bg, bold: true)
             v.text("    let ", foreground: kw_fg, bold: true, background: hl_bg)
             v.text("msg ", foreground: th.text.foreground, background: hl_bg)
             v.text("= ", foreground: op_fg, background: hl_bg)
@@ -612,12 +699,14 @@ priv fn draw_theme_preview_box(mut v: tui.View<Msg>, th: tui.Theme, ov: ThemeOve
             v.text("    42u64", foreground: nm_fg)
             v.text(" // focused line above", foreground: cm_fg, italic: true)
         }
+        // Modeline preview
         v.row(width: .Fill, height: .fixed(1u16), background: th.raised, gap: 1u8, padding: .x(1u8)) { mut v =>
-            v.text("preview.blood", foreground: th.title.foreground, bold: true)
+            v.text("~/src/preview.blood", foreground: th.title.foreground, bold: true)
+            v.text("Ln 3, Col 5", foreground: th.quiet.foreground)
+            v.spacer(.Fill, .fixed(1u16))
             v.text("ok", foreground: th.ok.foreground)
             v.text("warn", foreground: th.warn.foreground)
             v.text("err", foreground: th.danger.foreground)
-            v.text("link", foreground: th.link.foreground)
         }
     }
 }
@@ -759,6 +848,23 @@ pub fn draw_select_theme_modal(s: EditorState, mut v: tui.View<Msg>, th: tui.The
                 }
             }
             v.col(width: .Fill, height: .Fill, background: th.overlay, clip: true) { mut v =>
+                if sel < total {
+                    let src_label = if is_custom_theme_index(sel) {
+                        match find_custom_theme(s.custom_themes, names[sel]) {
+                            .Some(ci) => {
+                                let base_s = format_theme_source(s.custom_themes[ci].source, s.home_dir)
+                                match s.custom_themes[ci].imported_at {
+                                    .Some(ts) => "${base_s} (${ts})",
+                                    .None => base_s,
+                                }
+                            },
+                            .None => "custom",
+                        }
+                    } else {
+                        "built-in"
+                    }
+                    v.text("Source: ${src_label}", foreground: th.faint.foreground)
+                }
                 draw_theme_preview_box(mut v, pv_th, pv_ov)
             }
         }
@@ -769,7 +875,13 @@ pub fn draw_select_theme_modal(s: EditorState, mut v: tui.View<Msg>, th: tui.The
                 v.text("Save '${chosen_lbl}' to ~/.emax.json?", foreground: th.warn.foreground, bold: true)
                 v.box_keyed("btn_yes", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
                     v.on_click(Msg.ApplySelectedTheme)
-                    v.text("y Save", foreground: th.ok.foreground, bold: true)
+                    v.text("y Default", foreground: th.ok.foreground, bold: true)
+                }
+                if is_custom_theme_index(sel) {
+                    v.box_keyed("btn_keep", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                        v.on_click(Msg.ApplySelectedThemeSaveOnly)
+                        v.text("k Save (not default)", foreground: th.link.foreground)
+                    }
                 }
                 v.box_keyed("btn_no", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
                     v.on_click(Msg.ApplySelectedThemeSessionOnly)
@@ -794,6 +906,16 @@ pub fn draw_select_theme_modal(s: EditorState, mut v: tui.View<Msg>, th: tui.The
                     v.on_click(Msg.NewThemeFromSelect)
                     v.text("n New", foreground: th.link.foreground)
                 }
+                v.box_keyed("btn_install", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                    v.on_click(Msg.OpenInstallTheme)
+                    v.text("i Install VS Code", foreground: th.warn.foreground)
+                }
+                if is_custom_theme_index(sel) {
+                    v.box_keyed("btn_delete", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                        v.on_click(Msg.DeleteSelectedTheme)
+                        v.text("d Delete", foreground: th.danger.foreground)
+                    }
+                }
                 v.box_keyed("btn_cancel", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
                     v.on_click(Msg.CancelThemeModal)
                     v.text("Esc Cancel", foreground: th.faint.foreground)
@@ -812,7 +934,14 @@ pub fn draw_customize_theme_modal(mut s: EditorState, mut v: tui.View<Msg>, th: 
     let sel = if s.theme_slot_selected >= total { total - 1u64 } else { s.theme_slot_selected }
     let win_start = if sel >= body_rows { sel + 1u64 - body_rows } else { 0u64 }
     let win_end = std.num.min<u64>(total, win_start + body_rows)
-    let kind_label = if s.theme_draft_is_custom { "custom" } else { "built-in" }
+    let kind_label = if s.theme_draft_is_custom {
+        match find_custom_theme(s.custom_themes, s.theme_draft_name) {
+            .Some(ci) => format_theme_source(s.custom_themes[ci].source, s.home_dir),
+            .None => "custom",
+        }
+    } else {
+        "built-in"
+    }
 
     v.overlay(
         "customize_theme",

@@ -18,6 +18,7 @@ pub service Subproc {
     fn close_stdin(buf_id: u64) from {};
     fn kill(buf_id: u64) from {};
     fn poll() -> Option<SubprocEvent> from {};
+    fn run_capture(program: str, args: Vec<str>) -> Option<str> from {};
 }
 
 /// Disabled `Subproc` layer used in headless tests that do not spawn processes.
@@ -28,6 +29,7 @@ pub layer SubprocDisabled: Subproc {
     fn close_stdin(_buf_id: u64) {}
     fn kill(_buf_id: u64) {}
     fn poll() -> Option<SubprocEvent> { .None }
+    fn run_capture(_program: str, _args: Vec<str>) -> Option<str> { .None }
 }
 
 priv struct SubprocSlot {
@@ -340,6 +342,22 @@ pub layer SubprocLive(hub: SubprocHub): Subproc needs { std.sys.Process, std.sys
     }
     fn poll() -> Option<SubprocEvent> {
         hub_pop_event(hub)
+    }
+    fn run_capture(program: str, args: Vec<str>) -> Option<str> {
+        let cmd = std.sys.command(program)
+        cmd.args = args.clone()
+        cmd.timeout_ns = 15_000_000_000u64
+        try {
+            let out = std.sys.Process.run_status(cmd)?
+            let std.sys.Output { status, stdout, timed_out, .. } = move out
+            let ok = match status {
+                .Code { code } => !timed_out && code == 0u8,
+                _ => false,
+            }
+            if ok { .Some(move stdout) } else { .None }
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
     }
 }
 

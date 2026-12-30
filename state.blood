@@ -13,15 +13,20 @@ pub enum Msg {
     JumpBufferDir { idx: u64 },
     SelectThemeRow { idx: u64 },
     ApplySelectedTheme,
+    ApplySelectedThemeSaveOnly,
     ApplySelectedThemeSessionOnly,
     CustomizeSelectedTheme,
     NewThemeFromSelect,
+    DeleteSelectedTheme,
     SelectThemeSlot { idx: u64 },
     StepThemeChannel { ch: u8, delta: i16 },
     OpenThemeHexEdit,
     ResetThemeSlot,
     SaveCustomTheme,
     CancelThemeModal,
+    OpenInstallTheme,
+    InstallVsxRow { idx: u64 },
+    SearchVsxNow,
     SubprocPoll,
 }
 
@@ -47,6 +52,7 @@ pub enum OverlayKind {
     ISearch { forward: bool, origin_caret: u64, origin_scroll: u64 },
     ConfirmKillBuffer,
     ConfirmQuit,
+    ConfirmSaveThemeOnQuit,
     ConfirmMakeDir,
     CompilePrompt,
     GrepFindPrompt,
@@ -55,6 +61,7 @@ pub enum OverlayKind {
     SelectTheme,
     NewThemePrompt,
     CustomizeTheme,
+    InstallTheme,
 }
 
 /// One entry in the `C-x C-f` fuzzy file picker directory listing.
@@ -155,6 +162,8 @@ pub struct EditorState {
     pub theme_draft_base: str = "dark",
     pub theme_draft_is_custom: bool = false,
     pub theme_confirm_save: bool = false,
+    pub vsx_results: Vec<VsxThemeResult> = [],
+    pub vsx_selected: u64 = 0u64,
     pub custom_bindings: Vec<CustomBinding> = [],
     priv last_git_cwd: Option<str> = .None,
     priv last_clipboard_sent: Option<str> = .None,
@@ -2080,14 +2089,33 @@ pub fn EditorState.clipboard_paste_active(mut s: EditorState) needs { Clipboard 
     s.set_status("Pasted from clipboard", false)
 }
 
-priv fn request_quit(mut s: EditorState) -> tui.Action {
+priv fn active_theme_needs_save_prompt(s: EditorState) -> bool needs { std.sys.Fs } {
+    if !(s.config_path is .Some(_)) { return false }
+    if find_custom_theme(s.custom_themes, s.active_theme_name) is .Some(_) {
+        return !s.config_has_custom_theme(s.active_theme_name)
+    }
+    false
+}
+
+priv fn finish_quit_or_theme_prompt(mut s: EditorState) -> tui.Action needs { std.sys.Fs } {
+    if active_theme_needs_save_prompt(s) {
+        s.prefix = .None
+        s.overlay = .ConfirmSaveThemeOnQuit
+        s.set_status("Theme '${s.active_theme_name}' not saved in ~/.emax.json: (s) save, (d) save as default, (q) quit, (c) cancel", false)
+        .Redraw
+    } else {
+        .Quit
+    }
+}
+
+priv fn request_quit(mut s: EditorState) -> tui.Action needs { std.sys.Fs } {
     if s.has_dirty_buffer() {
         s.prefix = .None
         s.overlay = .ConfirmQuit
         s.set_status("Modified buffers exist; exit anyway? (y/n)", false)
         .Redraw
     } else {
-        .Quit
+        finish_quit_or_theme_prompt(mut s)
     }
 }
 
@@ -2321,6 +2349,7 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .SelectTheme => { s.open_select_theme(); .Redraw },
         .NewTheme => { s.open_new_theme_prompt(); .Redraw },
         .CustomizeTheme => { s.open_customize_theme(); .Redraw },
+        .InstallTheme => { s.open_install_theme(); .Redraw },
         .ExecuteExtendedCommand => { s.open_command_palette(); .Redraw },
         .KeyboardQuit => { cancel_all(mut s); .Redraw },
         .ForwardChar => { s.buffers[s.active].move_forward_char(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
@@ -2552,7 +2581,7 @@ priv fn tab_complete_switch_buffer(mut s: EditorState) {
     s.refresh_matches()
 }
 
-priv fn handle_confirm_key(mut s: EditorState, code: u32, key: u32, mods: u8, kill_buf: bool) -> tui.Action needs { Subproc } {
+priv fn handle_confirm_key(mut s: EditorState, code: u32, key: u32, mods: u8, kill_buf: bool) -> tui.Action needs { std.sys.Fs, Subproc } {
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         cancel_all(mut s)
         return .Redraw
@@ -2564,7 +2593,7 @@ priv fn handle_confirm_key(mut s: EditorState, code: u32, key: u32, mods: u8, ki
             s.kill_active_buffer_force()
             return .Redraw
         } else {
-            return .Quit
+            return finish_quit_or_theme_prompt(mut s)
         }
     }
     if m == 0u8 && (code == 'n' || code == 'N') {
@@ -2644,6 +2673,49 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
     if s.overlay is .CustomizeTheme {
         return handle_customize_theme_key(mut s, code, key, mods)
     }
+    if s.overlay is .InstallTheme {
+        return handle_install_theme_key(mut s, code, key, mods)
+    }
+    if s.overlay is .ConfirmSaveThemeOnQuit {
+        if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+            cancel_all(mut s)
+            return .Redraw
+        }
+        let m = mod_bits(mods)
+        if m == 0u8 && (code == 'c' || code == 'C') {
+            cancel_all(mut s)
+            return .Redraw
+        }
+        if m == 0u8 && (code == 'q' || code == 'Q' || code == 'n' || code == 'N') {
+            close_overlay(mut s)
+            return .Quit
+        }
+        if m == 0u8 && (code == 's' || code == 'S' || code == 'y' || code == 'Y') {
+            if find_custom_theme(s.custom_themes, s.active_theme_name) is .Some(ci) {
+                let nm = s.custom_themes[ci].name.clone()
+                let base = s.custom_themes[ci].base_theme.clone()
+                let src = s.custom_themes[ci].source.clone()
+                let ts = s.custom_themes[ci].imported_at.clone()
+                let ov = s.custom_themes[ci].overrides.clone()
+                let _ = s.save_config_custom_theme_opt(nm, base, src, ts, ov, false)
+            }
+            close_overlay(mut s)
+            return .Quit
+        }
+        if m == 0u8 && (code == 'd' || code == 'D') {
+            if find_custom_theme(s.custom_themes, s.active_theme_name) is .Some(ci) {
+                let nm = s.custom_themes[ci].name.clone()
+                let base = s.custom_themes[ci].base_theme.clone()
+                let src = s.custom_themes[ci].source.clone()
+                let ts = s.custom_themes[ci].imported_at.clone()
+                let ov = s.custom_themes[ci].overrides.clone()
+                let _ = s.save_config_custom_theme_opt(nm, base, src, ts, ov, true)
+            }
+            close_overlay(mut s)
+            return .Quit
+        }
+        return .Redraw
+    }
     if is_ctrl(code, key, mods, 'g') {
         cancel_all(mut s)
         return .Redraw
@@ -2654,6 +2726,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
     }
     match s.overlay {
         .ConfirmQuit => return handle_confirm_key(mut s, code, key, mods, false),
+        .ConfirmSaveThemeOnQuit => return .Redraw,
         .ConfirmKillBuffer => return handle_confirm_key(mut s, code, key, mods, true),
         .ConfirmMakeDir => return handle_confirm_mkdir_key(mut s, code, key, mods),
         .CommandPalette | .SwitchBuffer | .FindFile => {
@@ -2884,6 +2957,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
             close_overlay(mut s)
             return handle_normal_dispatch(mut s, code, key, mods)
         },
+        .InstallTheme => return handle_install_theme_key(mut s, code, key, mods),
         .None => .Redraw,
     }
 }
@@ -3322,15 +3396,20 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
         },
         .SelectThemeRow { idx } => handle_theme_msg(mut s, .SelectThemeRow { idx }),
         .ApplySelectedTheme => handle_theme_msg(mut s, .ApplySelectedTheme),
+        .ApplySelectedThemeSaveOnly => handle_theme_msg(mut s, .ApplySelectedThemeSaveOnly),
         .ApplySelectedThemeSessionOnly => handle_theme_msg(mut s, .ApplySelectedThemeSessionOnly),
         .CustomizeSelectedTheme => handle_theme_msg(mut s, .CustomizeSelectedTheme),
         .NewThemeFromSelect => handle_theme_msg(mut s, .NewThemeFromSelect),
+        .DeleteSelectedTheme => handle_theme_msg(mut s, .DeleteSelectedTheme),
         .SelectThemeSlot { idx } => handle_theme_msg(mut s, .SelectThemeSlot { idx }),
         .StepThemeChannel { ch, delta } => handle_theme_msg(mut s, .StepThemeChannel { ch, delta }),
         .OpenThemeHexEdit => handle_theme_msg(mut s, .OpenThemeHexEdit),
         .ResetThemeSlot => handle_theme_msg(mut s, .ResetThemeSlot),
         .SaveCustomTheme => handle_theme_msg(mut s, .SaveCustomTheme),
         .CancelThemeModal => handle_theme_msg(mut s, .CancelThemeModal),
+        .OpenInstallTheme => { s.open_install_theme(); .Redraw },
+        .InstallVsxRow { idx } => handle_install_theme_msg(mut s, .InstallVsxRow { idx }),
+        .SearchVsxNow => handle_install_theme_msg(mut s, .SearchVsxNow),
         .SubprocPoll => {
             if s.drain_subproc_events() { .Redraw } else { .None }
         },

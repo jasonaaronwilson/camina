@@ -58,7 +58,7 @@ priv fn draw_tab_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
         for i in 0..n {
             let is_active = i == s.active
             let bg = if is_active { th.selected } else { th.sunken }
-            let fg = if is_active { th.accent.foreground } else { th.quiet.foreground }
+            let fg = if is_active { th.title.foreground } else { th.quiet.foreground }
             let suf = if s.buffers[i].is_dirty() { "*" } else { "" }
             v.indexed(i) { mut v =>
                 v.box_keyed("tab", background: bg, hover_background: th.raised, padding: .x(1u8)) { mut v =>
@@ -147,7 +147,7 @@ priv fn draw_gutter(
                     let is_hl = is_cur && is_active
                     let row_bg = if is_hl { hl_bg } else { th.sunken }
                     let fg = if is_cur {
-                        if is_active { th.accent.foreground } else { th.quiet.foreground }
+                        if is_active { th.title.foreground } else { th.quiet.foreground }
                     } else {
                         th.faint.foreground
                     }
@@ -1103,8 +1103,9 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
             .CommandPalette | .SwitchBuffer | .FindFile => draw_palette_modal(mut s, mut v, th, vw, vh),
             .SelectTheme => draw_select_theme_modal(s, mut v, th, vw, vh),
             .CustomizeTheme => draw_customize_theme_modal(mut s, mut v, th, vw, vh),
+            .InstallTheme => draw_install_theme_modal(mut s, mut v, th, vw, vh),
             .WriteFile | .GotoLine | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .RenameBuffer | .NewThemePrompt | .ISearch { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
-            .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmMakeDir => (),
+            .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmSaveThemeOnQuit | .ConfirmMakeDir => (),
         }
     }
 }

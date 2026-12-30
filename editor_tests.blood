@@ -2754,6 +2754,7 @@ priv layer MemSubproc(slot: std.sync.Shared<std.sync.Mutex<FakeSubprocState>>): 
             }
         }
     }
+    fn run_capture(_program: str, _args: Vec<str>) -> Option<str> { .None }
 }
 
 test "ANSI SGR coloring, simple line edits, and split escape sequences" {
@@ -3182,5 +3183,151 @@ test "select-theme new-theme and customize-theme with multiple custom themes and
         assert s3.active_theme_name == "sunset"
         assert s3.custom_themes.len() == 3u64
         assert s3.theme_overrides.base is .Some(.Rgb { r: 0x22u8, g: 0x34u8, b: 0x56u8 })
+    }
+}
+
+test "VS Code theme JSONC parser, Open VSX search parser, and install-theme local import" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+        assert command_from_name("install-theme") is .Some(.InstallTheme)
+        assert command_from_id(54u32) is .Some(.InstallTheme)
+
+        // strip_jsonc preserves strings with // while removing comments and trailing commas
+        let stripped = strip_jsonc("{\n  // comment\n  \"url\": \"https://example.com\", /* block */\n}")
+        assert std.text.contains(stripped, "https://example.com")
+        assert !std.text.contains(stripped, "// comment")
+        assert !std.text.contains(stripped, "block")
+
+        // parse_vscode_hex supports #RRGGBBAA
+        assert parse_vscode_hex("#282a36ff") is .Some(.Rgb { r: 0x28u8, g: 0x2au8, b: 0x36u8 })
+
+        // Parse full VS Code JSONC theme with colors + tokenColors (string & array scopes)
+        let sample = "{\n  // Dracula-inspired\n  \"name\": \"My Dracula\",\n  \"type\": \"dark\",\n  \"colors\": {\n    \"editor.background\": \"#282a36ff\",\n    \"editor.foreground\": \"#f8f8f2\",\n    \"editor.lineHighlightBackground\": \"#44475a80\",\n    \"focusBorder\": \"#bd93f9\",\n  },\n  \"tokenColors\": [\n    { \"scope\": [\"comment\", \"punctuation.definition.comment\"], \"settings\": { \"foreground\": \"#6272a4\" } },\n    { \"scope\": \"keyword\", \"settings\": { \"foreground\": \"#ff79c6\" } },\n    { \"scope\": \"string\", \"settings\": { \"foreground\": \"#f1fa8c\", }, },\n  ],\n}"
+        let .Some(entry) = parse_vscode_theme_json(sample, "fallback") else {
+            assert false
+            return
+        }
+        assert entry.name == "My Dracula"
+        assert entry.base_theme == "dark"
+        assert entry.overrides.base is .Some(.Rgb { r: 0x28u8, g: 0x2au8, b: 0x36u8 })
+        assert entry.overrides.text is .Some(.Rgb { r: 0xf8u8, g: 0xf8u8, b: 0xf2u8 })
+        // #44475a80 is alpha-composited over editor.background #282a36
+        assert entry.overrides.line_highlight is .Some(.Rgb { r: 0x36u8, g: 0x39u8, b: 0x48u8 })
+        assert entry.overrides.comment is .Some(.Rgb { r: 0x62u8, g: 0x72u8, b: 0xa4u8 })
+        assert entry.overrides.keyword is .Some(.Rgb { r: 0xffu8, g: 0x79u8, b: 0xc6u8 })
+        assert entry.overrides.string is .Some(.Rgb { r: 0xf1u8, g: 0xfau8, b: 0x8cu8 })
+
+        // Parse VSIX package.json contributes.themes
+        let pkg = "{\"contributes\":{\"themes\":[{\"label\":\"Dracula\",\"path\":\"./themes/dracula.json\"}]}}"
+        let defs = parse_vsix_package_themes(pkg)
+        assert defs.len() == 1u64
+        let (lbl, rel) = defs[0u64]
+        assert lbl == "Dracula"
+        assert rel == "./themes/dracula.json"
+
+        // Parse Open VSX search JSON response
+        let vsx_json = "{\"extensions\":[{\"namespace\":\"dracula-theme\",\"name\":\"theme-dracula\",\"displayName\":\"Dracula Official\",\"version\":\"2.25.1\",\"files\":{\"download\":\"https://open-vsx.org/api/dracula-theme/theme-dracula/2.25.1/file/dracula.vsix\"}}]}"
+        let results = parse_vsx_search_response(vsx_json)
+        assert results.len() == 1u64
+        assert results[0u64].namespace_name == "dracula-theme"
+        assert results[0u64].display_name == "Dracula Official"
+        assert url_encode_query("tokyo night") == "tokyo+night"
+
+        // Local .jsonc import via M-x install-theme persists to ~/.emax.json
+        std.sys.Fs.make_dir_all("/home/u/themes")?
+        std.sys.write_text("/home/u/themes/drac.jsonc", sample)?
+        std.sys.write_text("/home/u/.emax.json", "{}")?
+
+        let s = EditorState.new()
+        s.set_config_path(.Some("/home/u/.emax.json"))
+        s.vsx_results = results
+        let app = tui.TestApp.new<Msg>(100u16, 26u16)
+        assert s.execute_command(.InstallTheme) is .Redraw
+        assert s.overlay is .InstallTheme
+        draw_and_audit(mut app, mut s, "install-theme")
+        assert app.contains("Install VS Code Theme")
+        assert app.contains("Dracula Official")
+
+        s.prompt_input.set_text("/home/u/themes/drac.jsonc")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        // Returns to select-theme preview without overwriting active theme or ~/.emax.json yet
+        assert s.overlay is .SelectTheme
+        assert s.active_theme_name == "dark"
+        let all_t = all_theme_names(s)
+        assert all_t[s.theme_list_selected] == "My Dracula"
+
+        // Confirming with Enter -> 'y' saves both theme definition and default theme to ~/.emax.json
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.theme_confirm_save
+        let _ = press_key(mut s, 'y', 0u8)
+        assert s.overlay is .None
+        assert s.active_theme_name == "My Dracula"
+
+        let s2 = EditorState.new()
+        s2.set_config_path(.Some("/home/u/.emax.json"))
+        assert s2.load_config() is .None
+        assert s2.active_theme_name == "My Dracula"
+        assert s2.theme_overrides.keyword is .Some(.Rgb { r: 0xffu8, g: 0x79u8, b: 0xc6u8 })
+        assert s2.custom_themes[0u64].source == "file:/home/u/themes/drac.jsonc"
+        assert format_theme_source("vsx:dracula-theme.theme-dracula", .None) == "vsx: dracula-theme.theme-dracula"
+        assert format_theme_source("file:/home/u/themes/drac.jsonc", .Some("/home/u")) == "file: ~/themes/drac.jsonc"
+        assert format_theme_source("", .None) == "custom"
+
+        // Deleting a custom theme from select-theme removes it from memory and ~/.emax.json
+        assert s2.execute_command(.SelectTheme) is .Redraw
+        let _ = press_key(mut s2, 'd', 0u8)
+        assert s2.custom_themes.len() == 0u64
+        let s3 = EditorState.new()
+        s3.set_config_path(.Some("/home/u/.emax.json"))
+        assert s3.load_config() is .None
+        assert s3.custom_themes.len() == 0u64
+
+        // Save-without-default ('k'), imported_at round-trip, and quit ordering (files first, then theme)
+        std.sys.write_text("/home/u/.emax.json", "{\"theme\":\"dark\",\"themes\":{}}")?
+        let s4 = EditorState.new()
+        s4.set_config_path(.Some("/home/u/.emax.json"))
+        assert s4.load_config() is .None
+        s4.custom_themes.push(CustomThemeEntry {
+            name: "Unsaved Theme",
+            base_theme: "dark",
+            source: "vsx:acme.unsaved",
+            imported_at: .Some("2026-12-30T16:50:00Z"),
+            overrides: ThemeOverrides.empty(),
+        })
+        let _ = s4.apply_theme_by_name("Unsaved Theme")
+        // Verify preview renders tab bar + modeline + timestamp
+        assert s4.execute_command(.SelectTheme) is .Redraw
+        draw_and_audit(mut app, mut s4, "select-theme-meta")
+        assert app.contains("notes.md")
+        assert app.contains("Ln 3, Col 5")
+        assert app.contains("2026-12-30T16:50:00Z")
+        let _ = press_key(mut s4, 'g', terminal.MOD_CTRL)
+
+        // Modified non-* buffer + unsaved theme: ConfirmQuit appears FIRST, then ConfirmSaveThemeOnQuit
+        let _ = s4.execute_command(.NewBuffer)
+        s4.rename_active_buffer("dirty.txt")
+        type_ascii(mut s4, "unsaved file edit")
+        assert s4.execute_command(.Quit) is .Redraw
+        assert s4.overlay is .ConfirmQuit
+        let q_next = press_key(mut s4, 'y', 0u8)
+        assert q_next is .Redraw
+        assert s4.overlay is .ConfirmSaveThemeOnQuit
+        // Pressing 's' saves theme definition WITHOUT changing default "theme" ("dark") and exits
+        let q_done = press_key(mut s4, 's', 0u8)
+        assert q_done is .Quit
+        let s5 = EditorState.new()
+        s5.set_config_path(.Some("/home/u/.emax.json"))
+        assert s5.load_config() is .None
+        assert s5.active_theme_name == "dark"
+        assert s5.custom_themes.len() == 1u64
+        assert s5.custom_themes[0u64].imported_at is .Some("2026-12-30T16:50:00Z")
+
+        // Low-contrast imported tab bar / gutter colors are automatically lifted
+        let dim = "{\"name\":\"Dim\",\"type\":\"dark\",\"colors\":{\"editor.background\":\"#101018\",\"activityBar.background\":\"#101018\",\"descriptionForeground\":\"#15151d\",\"disabledForeground\":\"#14141c\",\"editor.selectionBackground\":\"#204080\",\"button.background\":\"#224488\"}}"
+        let .Some(dim_entry) = parse_vscode_theme_json(dim, "dim") else {
+            assert false
+            return
+        }
+        assert dim_entry.overrides.quiet is .Some(.Rgb { r: qr, g: qg, b: qb }) && (qr > 0x40u8 || qg > 0x40u8 || qb > 0x40u8)
+        assert dim_entry.overrides.faint is .Some(.Rgb { r: fr, g: fg, b: fb }) && (fr > 0x35u8 || fg > 0x35u8 || fb > 0x35u8)
     }
 }

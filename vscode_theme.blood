@@ -1,0 +1,1019 @@
+/// VS Code theme importer and Open VSX marketplace browser (`M-x install-theme`).
+/// Supports searching Open VSX, downloading `.vsix` theme extensions via `curl` + `unzip`,
+/// importing local `.json`/`.jsonc`/`.vsix` theme files, stripping JSONC comments/trailing
+/// commas, and mapping VS Code `colors` and `tokenColors` onto `emax`'s 28 theme slots.
+namespace emax
+
+/// One search result returned from the Open VSX Themes API.
+pub struct VsxThemeResult {
+    pub namespace_name: str,
+    pub ext_name: str,
+    pub display_name: str,
+    pub version: str,
+    pub download_url: str,
+}
+
+/// Strips `//` line comments, `/* ... */` block comments, and trailing commas before `}`/`]`
+/// while preserving string literals intact.
+pub fn strip_jsonc(raw: str) -> str {
+    let bs: [u8] = raw
+    let n = bs.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i = 0u64
+    let in_str = false
+    let esc = false
+    while i < n {
+        let b = bs[i]
+        if in_str {
+            out.push_byte(b)
+            if esc {
+                esc = false
+            } else if b == '\\' {
+                esc = true
+            } else if b == '"' {
+                in_str = false
+            }
+            i += 1u64
+        } else if b == '"' {
+            in_str = true
+            out.push_byte(b)
+            i += 1u64
+        } else if b == '/' && i + 1u64 < n && bs[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && bs[i] != '\n' {
+                i += 1u64
+            }
+        } else if b == '/' && i + 1u64 < n && bs[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(bs[i] == '*' && bs[i + 1u64] == '/') {
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+        } else if b == ',' {
+            let j = i + 1u64
+            while j < n && (bs[j] == ' ' || bs[j] == '\t' || bs[j] == '\n' || bs[j] == '\r') {
+                j += 1u64
+            }
+            if j < n && (bs[j] == '}' || bs[j] == ']') {
+                i += 1u64
+            } else {
+                out.push_byte(b)
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn parse_rgba(raw: str) -> Option<(u8, u8, u8, u8)> {
+    let t = raw.trim()
+    let bs: [u8] = t
+    if bs.len() == 0u64 || bs[0u64] != '#' { return .None }
+    if bs.len() == 4u64 {
+        let .Some(r) = hex_val(bs[1u64]) else { return .None }
+        let .Some(g) = hex_val(bs[2u64]) else { return .None }
+        let .Some(b) = hex_val(bs[3u64]) else { return .None }
+        return .Some((r * 17u8, g * 17u8, b * 17u8, 255u8))
+    }
+    if bs.len() == 5u64 {
+        let .Some(r) = hex_val(bs[1u64]) else { return .None }
+        let .Some(g) = hex_val(bs[2u64]) else { return .None }
+        let .Some(b) = hex_val(bs[3u64]) else { return .None }
+        let .Some(a) = hex_val(bs[4u64]) else { return .None }
+        return .Some((r * 17u8, g * 17u8, b * 17u8, a * 17u8))
+    }
+    if bs.len() == 7u64 {
+        let .Some(r0) = hex_val(bs[1u64]) else { return .None }
+        let .Some(r1) = hex_val(bs[2u64]) else { return .None }
+        let .Some(g0) = hex_val(bs[3u64]) else { return .None }
+        let .Some(g1) = hex_val(bs[4u64]) else { return .None }
+        let .Some(b0) = hex_val(bs[5u64]) else { return .None }
+        let .Some(b1) = hex_val(bs[6u64]) else { return .None }
+        return .Some((r0 * 16u8 + r1, g0 * 16u8 + g1, b0 * 16u8 + b1, 255u8))
+    }
+    if bs.len() == 9u64 {
+        let .Some(r0) = hex_val(bs[1u64]) else { return .None }
+        let .Some(r1) = hex_val(bs[2u64]) else { return .None }
+        let .Some(g0) = hex_val(bs[3u64]) else { return .None }
+        let .Some(g1) = hex_val(bs[4u64]) else { return .None }
+        let .Some(b0) = hex_val(bs[5u64]) else { return .None }
+        let .Some(b1) = hex_val(bs[6u64]) else { return .None }
+        let .Some(a0) = hex_val(bs[7u64]) else { return .None }
+        let .Some(a1) = hex_val(bs[8u64]) else { return .None }
+        return .Some((r0 * 16u8 + r1, g0 * 16u8 + g1, b0 * 16u8 + b1, a0 * 16u8 + a1))
+    }
+    .None
+}
+
+priv fn blend_rgb(fg: (u8, u8, u8), bg: (u8, u8, u8), alpha: u8) -> (u8, u8, u8) {
+    let a = alpha.to_u64()
+    let ia = 255u64 - a
+    let r = (fg.0.to_u64() * a + bg.0.to_u64() * ia + 127u64) / 255u64
+    let g = (fg.1.to_u64() * a + bg.1.to_u64() * ia + 127u64) / 255u64
+    let b = (fg.2.to_u64() * a + bg.2.to_u64() * ia + 127u64) / 255u64
+    (r.to_u8(), g.to_u8(), b.to_u8())
+}
+
+/// Perceived luminance in `0..=255` (Rec. 601 integer approximation).
+priv fn rgb_luma(c: (u8, u8, u8)) -> u64 {
+    (c.0.to_u64() * 299u64 + c.1.to_u64() * 587u64 + c.2.to_u64() * 114u64) / 1000u64
+}
+
+priv fn luma_diff(a: (u8, u8, u8), b: (u8, u8, u8)) -> u64 {
+    let la = rgb_luma(a)
+    let lb = rgb_luma(b)
+    if la >= lb { la - lb } else { lb - la }
+}
+
+priv fn ensure_min_contrast(fg: (u8, u8, u8), bg: (u8, u8, u8), target_fg: (u8, u8, u8), min_diff: u64) -> (u8, u8, u8) {
+    if luma_diff(fg, bg) >= min_diff { return fg }
+    let steps = 4u64
+    for s in 1u64..(steps + 1u64) {
+        let alpha = ((s * 255u64) / steps).to_u8()
+        let cand = blend_rgb(target_fg, fg, alpha)
+        if luma_diff(cand, bg) >= min_diff { return cand }
+    }
+    target_fg
+}
+
+/// Parses a VS Code hex color (`#RGB`, `#RRGGBB`, or `#RRGGBBAA` ignoring alpha).
+pub fn parse_vscode_hex(raw: str) -> Option<ColorSpec> {
+    let .Some((r, g, b, _a)) = parse_rgba(raw) else { return .None }
+    .Some(.Rgb { r, g, b })
+}
+
+/// Parses a VS Code hex color compositing `#RGBA`/`#RRGGBBAA` over `bg`.
+priv fn parse_vscode_hex_over(raw: str, bg: (u8, u8, u8)) -> Option<ColorSpec> {
+    let .Some((r, g, b, a)) = parse_rgba(raw) else { return .None }
+    if a == 255u8 {
+        .Some(.Rgb { r, g, b })
+    } else {
+        let (br, bgc, bb) = blend_rgb((r, g, b), bg, a)
+        .Some(.Rgb { r: br, g: bgc, b: bb })
+    }
+}
+
+/// Ensures tab bar (`sunken` / `selected`) and gutter (`sunken` / `faint`) stay readable
+/// for imported VS Code themes.
+priv fn ensure_imported_contrast(mut ov: ThemeOverrides, base_theme: str) {
+    let mode = if base_theme == "light" { ui.tokens.Theme.Light } else { ui.tokens.Theme.Dark }
+    let base_rgb = resolve_slot_rgb(mode, ov, 0u64)
+    let sunken_rgb = resolve_slot_rgb(mode, ov, 2u64)
+    let selected_rgb = resolve_slot_rgb(mode, ov, 4u64)
+    let hl_rgb = resolve_slot_rgb(mode, ov, 5u64)
+    let text_rgb = resolve_slot_rgb(mode, ov, 8u64)
+    let title_rgb = resolve_slot_rgb(mode, ov, 9u64)
+    let quiet_rgb = resolve_slot_rgb(mode, ov, 10u64)
+    let faint_rgb = resolve_slot_rgb(mode, ov, 11u64)
+    let accent_rgb = resolve_slot_rgb(mode, ov, 12u64)
+
+    // Ensure main text is crisp on base and line_highlight.
+    let ideal_ink = if rgb_luma(base_rgb) < 128u64 { (0xf0u8, 0xf2u8, 0xf5u8) } else { (0x18u8, 0x1au8, 0x20u8) }
+    let safe_text0 = ensure_min_contrast(text_rgb, base_rgb, ideal_ink, 110u64)
+    let hl_ideal = if rgb_luma(hl_rgb) < 128u64 { (0xf0u8, 0xf2u8, 0xf5u8) } else { (0x18u8, 0x1au8, 0x20u8) }
+    let safe_text = ensure_min_contrast(safe_text0, hl_rgb, hl_ideal, 95u64)
+    if safe_text != text_rgb {
+        set_color_override(mut ov, 8u64, .Some(.Rgb { r: safe_text.0, g: safe_text.1, b: safe_text.2 }))
+    }
+
+    // Active tab / active gutter line number (`title`) readable on selected, sunken, and line_highlight.
+    let sel_ideal = if rgb_luma(selected_rgb) < 128u64 { (0xf8u8, 0xfau8, 0xfcu8) } else { (0x11u8, 0x13u8, 0x18u8) }
+    let safe_title0 = ensure_min_contrast(title_rgb, selected_rgb, sel_ideal, 105u64)
+    let safe_title1 = ensure_min_contrast(safe_title0, sunken_rgb, safe_text, 95u64)
+    let safe_title2 = ensure_min_contrast(safe_title1, hl_rgb, hl_ideal, 95u64)
+    if safe_title2 != title_rgb {
+        set_color_override(mut ov, 9u64, .Some(.Rgb { r: safe_title2.0, g: safe_title2.1, b: safe_title2.2 }))
+    }
+
+    // Inactive tabs (`quiet`) readable on `sunken` tab bar.
+    let sunk_ideal = if rgb_luma(sunken_rgb) < 128u64 { (0xd8u8, 0xdcu8, 0xe4u8) } else { (0x24u8, 0x29u8, 0x2fu8) }
+    let safe_quiet = ensure_min_contrast(quiet_rgb, sunken_rgb, sunk_ideal, 80u64)
+    if safe_quiet != quiet_rgb {
+        set_color_override(mut ov, 10u64, .Some(.Rgb { r: safe_quiet.0, g: safe_quiet.1, b: safe_quiet.2 }))
+    }
+
+    // Gutter line numbers (`faint`) readable on `sunken` gutter.
+    let safe_faint = ensure_min_contrast(faint_rgb, sunken_rgb, safe_quiet, 62u64)
+    if safe_faint != faint_rgb {
+        set_color_override(mut ov, 11u64, .Some(.Rgb { r: safe_faint.0, g: safe_faint.1, b: safe_faint.2 }))
+    }
+
+    // Accent readable on both base and selected.
+    let safe_accent = ensure_min_contrast(accent_rgb, selected_rgb, sel_ideal, 75u64)
+    if safe_accent != accent_rgb {
+        set_color_override(mut ov, 12u64, .Some(.Rgb { r: safe_accent.0, g: safe_accent.1, b: safe_accent.2 }))
+    }
+}
+
+priv fn skip_ws(bs: [u8], pos: u64) -> u64 {
+    let n = bs.len()
+    let i = pos
+    while i < n && (bs[i] == ' ' || bs[i] == '\t' || bs[i] == '\n' || bs[i] == '\r') {
+        i += 1u64
+    }
+    i
+}
+
+priv fn json_read_string(s: str, bs: [u8], pos: u64) -> Option<(str, u64)> {
+    let n = bs.len()
+    if pos >= n || bs[pos] != '"' { return .None }
+    let i = pos + 1u64
+    let buf = std.bytes.Bytes.with_capacity(24u64)
+    while i < n {
+        let b = bs[i]
+        if b == '\\' && i + 1u64 < n {
+            let nx = bs[i + 1u64]
+            if nx == 'n' { buf.push_byte('\n') }
+            else if nx == 't' { buf.push_byte('\t') }
+            else if nx == 'r' { buf.push_byte('\r') }
+            else { buf.push_byte(nx) }
+            i += 2u64
+        } else if b == '"' {
+            return .Some((std.bytes.Bytes.into_str_lossy(move buf), i + 1u64))
+        } else {
+            buf.push_byte(b)
+            i += 1u64
+        }
+    }
+    let _ = s
+    .None
+}
+
+priv fn json_skip_value(bs: [u8], pos: u64) -> u64 {
+    let n = bs.len()
+    let i = skip_ws(bs, pos)
+    if i >= n { return n }
+    let b = bs[i]
+    if b == '"' {
+        i += 1u64
+        while i < n {
+            if bs[i] == '\\' && i + 1u64 < n { i += 2u64 }
+            else if bs[i] == '"' { return i + 1u64 }
+            else { i += 1u64 }
+        }
+        return n
+    }
+    if b == '{' || b == '[' {
+        let depth = 1u64
+        i += 1u64
+        while i < n && depth > 0u64 {
+            let c = bs[i]
+            if c == '"' {
+                i += 1u64
+                while i < n {
+                    if bs[i] == '\\' && i + 1u64 < n { i += 2u64 }
+                    else if bs[i] == '"' { i += 1u64; break }
+                    else { i += 1u64 }
+                }
+            } else if c == '{' || c == '[' {
+                depth += 1u64
+                i += 1u64
+            } else if c == '}' || c == ']' {
+                depth -= 1u64
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        return i
+    }
+    while i < n && bs[i] != ',' && bs[i] != '}' && bs[i] != ']' && bs[i] != '\n' && bs[i] != '\r' {
+        i += 1u64
+    }
+    i
+}
+
+priv fn vscode_ui_slot(key: str) -> Option<u64> {
+    match key {
+        "editor.background" => .Some(0u64),
+        "sideBar.background" | "statusBar.background" | "tab.inactiveBackground" => .Some(1u64),
+        "activityBar.background" | "editorGroupHeader.tabsBackground" => .Some(2u64),
+        "editorWidget.background" | "quickInput.background" | "menu.background" => .Some(3u64),
+        "editor.selectionBackground" | "list.activeSelectionBackground" => .Some(4u64),
+        "editor.lineHighlightBackground" => .Some(5u64),
+        "editorWidget.border" | "panel.border" | "sideBar.border" => .Some(6u64),
+        "focusBorder" => .Some(7u64),
+        "editor.foreground" | "foreground" => .Some(8u64),
+        "tab.activeForeground" | "titleBar.activeForeground" => .Some(9u64),
+        "descriptionForeground" | "editorLineNumber.foreground" => .Some(10u64),
+        "disabledForeground" | "editorCodeLens.foreground" => .Some(11u64),
+        "button.background" | "badge.background" | "textLink.foreground" => .Some(12u64),
+        "textLink.activeForeground" => .Some(13u64),
+        "terminal.ansiGreen" | "gitDecoration.addedResourceForeground" => .Some(14u64),
+        "editorWarning.foreground" | "terminal.ansiYellow" => .Some(15u64),
+        "editorError.foreground" | "terminal.ansiRed" => .Some(16u64),
+        "editorGutter.addedBackground" => .Some(25u64),
+        "editorGutter.deletedBackground" | "gitDecoration.deletedResourceForeground" => .Some(26u64),
+        "editorInfo.foreground" | "terminal.ansiCyan" => .Some(27u64),
+        _ => .None,
+    }
+}
+
+priv fn vscode_scope_slot(raw_scope: str) -> Option<u64> {
+    let sc = lower_str_ascii(raw_scope.trim())
+    if sc.starts_with("comment") { return .Some(20u64) }
+    if sc == "keyword" || sc == "keyword.control" || sc.starts_with("storage.type") || sc.starts_with("storage.modifier") {
+        return .Some(17u64)
+    }
+    if sc.starts_with("keyword.operator") || sc.starts_with("punctuation") { return .Some(24u64) }
+    if sc.starts_with("entity.name.type") || sc.starts_with("support.type") || sc.starts_with("entity.name.class") {
+        return .Some(18u64)
+    }
+    if sc.starts_with("string") { return .Some(19u64) }
+    if sc.starts_with("constant.numeric") || sc.starts_with("constant.language") { return .Some(21u64) }
+    if sc.starts_with("entity.name.function") || sc.starts_with("support.function") { return .Some(22u64) }
+    if sc.starts_with("variable.other.property") || sc.starts_with("support.type.property-name") || sc.starts_with("entity.name.tag") {
+        return .Some(23u64)
+    }
+    if sc.starts_with("markup.inserted") { return .Some(25u64) }
+    if sc.starts_with("markup.deleted") { return .Some(26u64) }
+    .None
+}
+
+priv fn parse_vscode_colors_obj(s: str, bs: [u8], pos: u64, base_theme: str, mut ov: ThemeOverrides) -> u64 {
+    let n = bs.len()
+    let i = skip_ws(bs, pos)
+    if i >= n || bs[i] != '{' { return json_skip_value(bs, i) }
+    i += 1u64
+    let raw_pairs = Vec.with_capacity<(str, str)>(32u64)
+    let bg_rgb: (u8, u8, u8) = if base_theme == "light" { (0xffu8, 0xffu8, 0xffu8) } else { (0x1eu8, 0x1eu8, 0x24u8) }
+    while i < n {
+        i = skip_ws(bs, i)
+        if i >= n || bs[i] == '}' {
+            if i < n { i += 1u64 }
+            break
+        }
+        if bs[i] == ',' { i += 1u64; continue }
+        let .Some((key, after_k)) = json_read_string(s, bs, i) else { break }
+        i = skip_ws(bs, after_k)
+        if i < n && bs[i] == ':' { i += 1u64 }
+        i = skip_ws(bs, i)
+        if i < n && bs[i] == '"' {
+            if json_read_string(s, bs, i) is .Some((val, after_v)) {
+                if key == "editor.background" {
+                    if parse_rgba(val) is .Some((r, g, b, _a)) {
+                        bg_rgb = (r, g, b)
+                    }
+                }
+                if vscode_ui_slot(key) is .Some(_) {
+                    raw_pairs.push((key, val))
+                }
+                i = after_v
+            } else {
+                break
+            }
+        } else {
+            i = json_skip_value(bs, i)
+        }
+    }
+    for pi in 0u64..raw_pairs.len() {
+        let (key, val) = raw_pairs[pi]
+        if vscode_ui_slot(key) is .Some(slot_idx) {
+            if parse_vscode_hex_over(val, bg_rgb) is .Some(spec) {
+                let is_primary = key == "editor.background" || key == "editor.foreground" || key == "editor.lineHighlightBackground" || key == "editor.selectionBackground" || key == "focusBorder"
+                if is_primary || (get_color_override(ov, slot_idx) is .None) {
+                    set_color_override(mut ov, slot_idx, .Some(spec))
+                }
+            }
+        }
+    }
+    i
+}
+
+priv fn parse_vscode_token_colors(s: str, bs: [u8], pos: u64, mut ov: ThemeOverrides) -> u64 {
+    let n = bs.len()
+    let i = skip_ws(bs, pos)
+    if i >= n || bs[i] != '[' { return json_skip_value(bs, i) }
+    i += 1u64
+    while i < n {
+        i = skip_ws(bs, i)
+        if i >= n || bs[i] == ']' { return if i < n { i + 1u64 } else { n } }
+        if bs[i] == ',' { i += 1u64; continue }
+        if bs[i] != '{' { i = json_skip_value(bs, i); continue }
+        i += 1u64
+        let scopes = Vec.with_capacity<str>(4u64)
+        let fg_hex: Option<str> = .None
+        while i < n {
+            i = skip_ws(bs, i)
+            if i >= n || bs[i] == '}' { if i < n { i += 1u64 }; break }
+            if bs[i] == ',' { i += 1u64; continue }
+            let .Some((k, ak)) = json_read_string(s, bs, i) else { break }
+            i = skip_ws(bs, ak)
+            if i < n && bs[i] == ':' { i += 1u64 }
+            i = skip_ws(bs, i)
+            if k == "scope" {
+                if i < n && bs[i] == '"' {
+                    if json_read_string(s, bs, i) is .Some((sc, asc)) {
+                        scopes.push(sc)
+                        i = asc
+                    } else { break }
+                } else if i < n && bs[i] == '[' {
+                    i += 1u64
+                    while i < n {
+                        i = skip_ws(bs, i)
+                        if i >= n || bs[i] == ']' { if i < n { i += 1u64 }; break }
+                        if bs[i] == ',' { i += 1u64; continue }
+                        if json_read_string(s, bs, i) is .Some((sc, asc)) {
+                            scopes.push(sc)
+                            i = asc
+                        } else {
+                            i = json_skip_value(bs, i)
+                        }
+                    }
+                } else {
+                    i = json_skip_value(bs, i)
+                }
+            } else if k == "settings" && i < n && bs[i] == '{' {
+                i += 1u64
+                while i < n {
+                    i = skip_ws(bs, i)
+                    if i >= n || bs[i] == '}' { if i < n { i += 1u64 }; break }
+                    if bs[i] == ',' { i += 1u64; continue }
+                    let .Some((sk, ask)) = json_read_string(s, bs, i) else { break }
+                    i = skip_ws(bs, ask)
+                    if i < n && bs[i] == ':' { i += 1u64 }
+                    i = skip_ws(bs, i)
+                    if sk == "foreground" && i < n && bs[i] == '"' {
+                        if json_read_string(s, bs, i) is .Some((fv, afv)) {
+                            fg_hex = .Some(fv)
+                            i = afv
+                        } else { break }
+                    } else {
+                        i = json_skip_value(bs, i)
+                    }
+                }
+            } else {
+                i = json_skip_value(bs, i)
+            }
+        }
+        if fg_hex is .Some(hx) {
+            if parse_vscode_hex(hx) is .Some(spec) {
+                for si in 0u64..scopes.len() {
+                    let raw_sc = scopes[si]
+                    // Handle comma-separated scope strings like "comment, string.quoted".
+                    let sb: [u8] = raw_sc
+                    let st = 0u64
+                    while st <= sb.len() {
+                        let end = st
+                        while end < sb.len() && sb[end] != ',' { end += 1u64 }
+                        let part = raw_sc[st..end]
+                        if vscode_scope_slot(part) is .Some(slot_idx) {
+                            if get_color_override(ov, slot_idx) is .None {
+                                set_color_override(mut ov, slot_idx, .Some(spec))
+                            }
+                        }
+                        if end >= sb.len() { break }
+                        st = end + 1u64
+                    }
+                }
+            }
+        }
+    }
+    i
+}
+
+/// Parses a VS Code theme JSON/JSONC document into an `emax` `CustomThemeEntry`.
+pub fn parse_vscode_theme_json(raw: str, fallback_name: str) -> Option<CustomThemeEntry> {
+    let clean = strip_jsonc(raw)
+    let bs: [u8] = clean
+    let n = bs.len()
+    let i = skip_ws(bs, 0u64)
+    if i >= n || bs[i] != '{' { return .None }
+    i += 1u64
+    let theme_name = fallback_name.trim().clone()
+    let base_theme = "dark"
+    let ov = ThemeOverrides.empty()
+    let saw_any_section = false
+
+    while i < n {
+        i = skip_ws(bs, i)
+        if i >= n || bs[i] == '}' { break }
+        if bs[i] == ',' { i += 1u64; continue }
+        let .Some((k, ak)) = json_read_string(clean, bs, i) else { break }
+        i = skip_ws(bs, ak)
+        if i < n && bs[i] == ':' { i += 1u64 }
+        i = skip_ws(bs, i)
+        if k == "name" && i < n && bs[i] == '"' {
+            if json_read_string(clean, bs, i) is .Some((nm, anm)) {
+                if nm.trim().len() > 0u64 { theme_name = nm.trim().clone() }
+                i = anm
+            } else { break }
+        } else if k == "type" && i < n && bs[i] == '"' {
+            if json_read_string(clean, bs, i) is .Some((ty, aty)) {
+                let low = lower_str_ascii(ty.trim())
+                if low == "light" || low == "hclight" { base_theme = "light" } else { base_theme = "dark" }
+                i = aty
+            } else { break }
+        } else if k == "colors" {
+            saw_any_section = true
+            i = parse_vscode_colors_obj(clean, bs, i, base_theme, mut ov)
+        } else if k == "tokenColors" {
+            saw_any_section = true
+            i = parse_vscode_token_colors(clean, bs, i, mut ov)
+        } else {
+            i = json_skip_value(bs, i)
+        }
+    }
+    if !saw_any_section { return .None }
+    ensure_imported_contrast(mut ov, base_theme)
+    if theme_name.len() == 0u64 { theme_name = "vscode-theme" }
+    .Some(CustomThemeEntry { name: theme_name, base_theme, overrides: ov })
+}
+
+/// Parses `contributes.themes` from a VS Code extension `package.json`, returning `(label, path)`.
+pub fn parse_vsix_package_themes(raw: str) -> Vec<(str, str)> {
+    let out = Vec.with_capacity<(str, str)>(4u64)
+    let clean = strip_jsonc(raw)
+    let bs: [u8] = clean
+    let n = bs.len()
+    let i = skip_ws(bs, 0u64)
+    if i >= n || bs[i] != '{' { return out }
+    i += 1u64
+    while i < n {
+        i = skip_ws(bs, i)
+        if i >= n || bs[i] == '}' { break }
+        if bs[i] == ',' { i += 1u64; continue }
+        let .Some((k, ak)) = json_read_string(clean, bs, i) else { break }
+        i = skip_ws(bs, ak)
+        if i < n && bs[i] == ':' { i += 1u64 }
+        i = skip_ws(bs, i)
+        if k == "contributes" && i < n && bs[i] == '{' {
+            i += 1u64
+            while i < n {
+                i = skip_ws(bs, i)
+                if i >= n || bs[i] == '}' { if i < n { i += 1u64 }; break }
+                if bs[i] == ',' { i += 1u64; continue }
+                let .Some((ck, ack)) = json_read_string(clean, bs, i) else { break }
+                i = skip_ws(bs, ack)
+                if i < n && bs[i] == ':' { i += 1u64 }
+                i = skip_ws(bs, i)
+                if ck == "themes" && i < n && bs[i] == '[' {
+                    i += 1u64
+                    while i < n {
+                        i = skip_ws(bs, i)
+                        if i >= n || bs[i] == ']' { if i < n { i += 1u64 }; break }
+                        if bs[i] == ',' { i += 1u64; continue }
+                        if bs[i] != '{' { i = json_skip_value(bs, i); continue }
+                        i += 1u64
+                        let lbl = ""
+                        let pth = ""
+                        while i < n {
+                            i = skip_ws(bs, i)
+                            if i >= n || bs[i] == '}' { if i < n { i += 1u64 }; break }
+                            if bs[i] == ',' { i += 1u64; continue }
+                            let .Some((tk, atk)) = json_read_string(clean, bs, i) else { break }
+                            i = skip_ws(bs, atk)
+                            if i < n && bs[i] == ':' { i += 1u64 }
+                            i = skip_ws(bs, i)
+                            if tk == "label" && i < n && bs[i] == '"' {
+                                if json_read_string(clean, bs, i) is .Some((lv, alv)) { lbl = lv; i = alv } else { break }
+                            } else if tk == "path" && i < n && bs[i] == '"' {
+                                if json_read_string(clean, bs, i) is .Some((pv, apv)) { pth = pv; i = apv } else { break }
+                            } else {
+                                i = json_skip_value(bs, i)
+                            }
+                        }
+                        if pth.len() > 0u64 {
+                            out.push((lbl, pth))
+                        }
+                    }
+                } else {
+                    i = json_skip_value(bs, i)
+                }
+            }
+        } else {
+            i = json_skip_value(bs, i)
+        }
+    }
+    out
+}
+
+/// Parses an Open VSX `/api/-/search` JSON response into `VsxThemeResult` entries.
+pub fn parse_vsx_search_response(raw: str) -> Vec<VsxThemeResult> {
+    let out = Vec.with_capacity<VsxThemeResult>(16u64)
+    let bs: [u8] = raw
+    let n = bs.len()
+    let i = skip_ws(bs, 0u64)
+    if i >= n || bs[i] != '{' { return out }
+    i += 1u64
+    while i < n {
+        i = skip_ws(bs, i)
+        if i >= n || bs[i] == '}' { break }
+        if bs[i] == ',' { i += 1u64; continue }
+        let .Some((k, ak)) = json_read_string(raw, bs, i) else { break }
+        i = skip_ws(bs, ak)
+        if i < n && bs[i] == ':' { i += 1u64 }
+        i = skip_ws(bs, i)
+        if k == "extensions" && i < n && bs[i] == '[' {
+            i += 1u64
+            while i < n {
+                i = skip_ws(bs, i)
+                if i >= n || bs[i] == ']' { if i < n { i += 1u64 }; break }
+                if bs[i] == ',' { i += 1u64; continue }
+                if bs[i] != '{' { i = json_skip_value(bs, i); continue }
+                i += 1u64
+                let ns = ""
+                let nm = ""
+                let disp = ""
+                let ver = ""
+                let dl = ""
+                while i < n {
+                    i = skip_ws(bs, i)
+                    if i >= n || bs[i] == '}' { if i < n { i += 1u64 }; break }
+                    if bs[i] == ',' { i += 1u64; continue }
+                    let .Some((ek, aek)) = json_read_string(raw, bs, i) else { break }
+                    i = skip_ws(bs, aek)
+                    if i < n && bs[i] == ':' { i += 1u64 }
+                    i = skip_ws(bs, i)
+                    if ek == "namespace" && i < n && bs[i] == '"' {
+                        if json_read_string(raw, bs, i) is .Some((v, av)) { ns = v; i = av } else { break }
+                    } else if ek == "name" && i < n && bs[i] == '"' {
+                        if json_read_string(raw, bs, i) is .Some((v, av)) { nm = v; i = av } else { break }
+                    } else if ek == "displayName" && i < n && bs[i] == '"' {
+                        if json_read_string(raw, bs, i) is .Some((v, av)) { disp = v; i = av } else { break }
+                    } else if ek == "version" && i < n && bs[i] == '"' {
+                        if json_read_string(raw, bs, i) is .Some((v, av)) { ver = v; i = av } else { break }
+                    } else if ek == "files" && i < n && bs[i] == '{' {
+                        i += 1u64
+                        while i < n {
+                            i = skip_ws(bs, i)
+                            if i >= n || bs[i] == '}' { if i < n { i += 1u64 }; break }
+                            if bs[i] == ',' { i += 1u64; continue }
+                            let .Some((fk, afk)) = json_read_string(raw, bs, i) else { break }
+                            i = skip_ws(bs, afk)
+                            if i < n && bs[i] == ':' { i += 1u64 }
+                            i = skip_ws(bs, i)
+                            if fk == "download" && i < n && bs[i] == '"' {
+                                if json_read_string(raw, bs, i) is .Some((v, av)) { dl = v; i = av } else { break }
+                            } else {
+                                i = json_skip_value(bs, i)
+                            }
+                        }
+                    } else {
+                        i = json_skip_value(bs, i)
+                    }
+                }
+                if ns.len() > 0u64 && nm.len() > 0u64 && dl.len() > 0u64 {
+                    let final_disp = if disp.len() > 0u64 { disp } else { nm.clone() }
+                    out.push(VsxThemeResult {
+                        namespace_name: ns,
+                        ext_name: nm,
+                        display_name: final_disp,
+                        version: ver,
+                        download_url: dl,
+                    })
+                }
+            }
+        } else {
+            i = json_skip_value(bs, i)
+        }
+    }
+    out
+}
+
+priv fn hex_upper(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'A' + (v - 10u8) }
+}
+
+/// Percent-encodes a search query string for Open VSX API URLs.
+pub fn url_encode_query(q: str) -> str {
+    let bs: [u8] = q
+    let out = std.bytes.Bytes.with_capacity(bs.len() * 2u64)
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        let is_unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.'
+        if is_unreserved {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper(b >> 4u8))
+            out.push_byte(hex_upper(b & 0x0fu8))
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+priv fn normalize_vsix_member_path(rel: str) -> str {
+    let t = rel.trim()
+    let s = if t.starts_with("./") { t[2u64..t.len()].clone() } else { t.clone() }
+    "extension/${s}"
+}
+
+priv fn current_iso_timestamp() -> Option<str> needs { Subproc } {
+    let args = Vec.with_capacity<str>(2u64)
+    args.push("-u")
+    args.push("+%Y-%m-%dT%H:%M:%SZ")
+    match Subproc.run_capture("date", args) {
+        .Some(raw) => {
+            let t = raw.trim()
+            if t.len() > 0u64 { .Some(t.clone()) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
+priv fn extract_themes_from_vsix(vsix_path: str, fallback_name: str, source: str) -> Vec<CustomThemeEntry> needs { Subproc } {
+    let out = Vec.with_capacity<CustomThemeEntry>(4u64)
+    let pkg_args = Vec.with_capacity<str>(3u64)
+    pkg_args.push("-p")
+    pkg_args.push(vsix_path.clone())
+    pkg_args.push("extension/package.json")
+    let .Some(pkg_json) = Subproc.run_capture("unzip", pkg_args) else { return out }
+    let ts = current_iso_timestamp()
+    let defs = parse_vsix_package_themes(pkg_json)
+    for i in 0u64..defs.len() {
+        let (lbl, rel_path) = defs[i]
+        let member = normalize_vsix_member_path(rel_path)
+        let args = Vec.with_capacity<str>(3u64)
+        args.push("-p")
+        args.push(vsix_path.clone())
+        args.push(member)
+        if Subproc.run_capture("unzip", args) is .Some(theme_json) {
+            let nm = if lbl.trim().len() > 0u64 { lbl.trim() } else { fallback_name }
+            if parse_vscode_theme_json(theme_json, nm) is .Some(entry) {
+                let tagged = CustomThemeEntry {
+                    name: entry.name,
+                    base_theme: entry.base_theme,
+                    source: source.clone(),
+                    imported_at: ts.clone(),
+                    overrides: entry.overrides,
+                }
+                out.push(move tagged)
+            }
+        }
+    }
+    out
+}
+
+/// Searches Open VSX for VS Code themes matching `query`.
+pub fn search_open_vsx(query: str) -> Vec<VsxThemeResult> needs { Subproc } {
+    let enc = url_encode_query(query.trim())
+    let url = "https://open-vsx.org/api/-/search?category=Themes&size=15&query=${enc}"
+    let args = Vec.with_capacity<str>(5u64)
+    args.push("-fsSL")
+    args.push("--max-time")
+    args.push("15")
+    args.push(url)
+    match Subproc.run_capture("curl", args) {
+        .Some(body) => parse_vsx_search_response(body),
+        .None => [],
+    }
+}
+
+/// Downloads an Open VSX `.vsix` package and extracts its VS Code themes.
+pub fn fetch_vsx_themes(res: VsxThemeResult) -> Vec<CustomThemeEntry> needs { Subproc, std.sys.Fs } {
+    let tmp_path = "/tmp/emax-theme-import.vsix"
+    let args = Vec.with_capacity<str>(6u64)
+    args.push("-fsSL")
+    args.push("--max-time")
+    args.push("20")
+    args.push("-o")
+    args.push(tmp_path.clone())
+    args.push(res.download_url.clone())
+    if Subproc.run_capture("curl", args) is .None {
+        return []
+    }
+    let src = "vsx:${res.namespace_name}.${res.ext_name}"
+    let themes = extract_themes_from_vsix(tmp_path, res.display_name, src)
+    let _ = try {
+        std.sys.Fs.remove(tmp_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    themes
+}
+
+/// Opens the `M-x install-theme` modal.
+pub fn EditorState.open_install_theme(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .InstallTheme
+    s.prompt_input.clear()
+    s.vsx_selected = 0u64
+}
+
+priv fn save_imported_themes(mut s: EditorState, themes: Vec<CustomThemeEntry>) {
+    if themes.len() == 0u64 {
+        s.set_status("No compatible VS Code themes found", true)
+        return
+    }
+    let first_name = themes[0u64].name.clone()
+    let count = themes.len()
+    for i in 0u64..count {
+        let nm = themes[i].name.clone()
+        let base = themes[i].base_theme.clone()
+        let src = themes[i].source.clone()
+        let ts = themes[i].imported_at.clone()
+        let ov = themes[i].overrides.clone()
+        if find_custom_theme(s.custom_themes, nm) is .Some(ci) {
+            s.custom_themes[ci].base_theme = base
+            s.custom_themes[ci].source = src
+            s.custom_themes[ci].imported_at = ts
+            s.custom_themes[ci].overrides = ov
+        } else {
+            s.custom_themes.push(CustomThemeEntry {
+                name: nm,
+                base_theme: base,
+                source: src,
+                imported_at: ts,
+                overrides: ov,
+            })
+        }
+    }
+    // Return to select-theme preview with the first imported theme highlighted,
+    // without overwriting the active theme or ~/.emax.json until the user confirms.
+    s.open_select_theme()
+    let all_names = all_theme_names(s)
+    for i in 0u64..all_names.len() {
+        if lower_str_ascii(all_names[i]) == lower_str_ascii(first_name) {
+            s.theme_list_selected = i
+            break
+        }
+    }
+    s.set_status("Loaded ${count} VS Code theme(s) — Enter to apply/save, d to delete", false)
+}
+
+priv fn install_selected_vsx(mut s: EditorState) needs { Subproc, std.sys.Fs } {
+    if s.vsx_selected >= s.vsx_results.len() { return }
+    let r = s.vsx_results[s.vsx_selected]
+    let res = VsxThemeResult {
+        namespace_name: r.namespace_name.clone(),
+        ext_name: r.ext_name.clone(),
+        display_name: r.display_name.clone(),
+        version: r.version.clone(),
+        download_url: r.download_url.clone(),
+    }
+    let themes = fetch_vsx_themes(res)
+    save_imported_themes(mut s, themes)
+}
+
+priv fn submit_install_theme_query(mut s: EditorState) needs { Subproc, std.sys.Fs } {
+    let q = s.prompt_input.text().trim()
+    if q.len() == 0u64 {
+        install_selected_vsx(mut s)
+        return
+    }
+    // Local file import shortcut: path starting with `/` or `~/`.
+    if q.starts_with("/") || q.starts_with("~/") {
+        let path = normalize_user_path(q, s.home_dir)
+        let file_src = "file:${path}"
+        let themes: Vec<CustomThemeEntry> = if lower_str_ascii(path).ends_with(".vsix") {
+            extract_themes_from_vsix(path, basename_of(path), file_src)
+        } else {
+            let txt = try {
+                std.sys.Fs.read_text(path)?
+            } catch {
+                std.Malformed { .. } => { s.set_status("Cannot read ${path}: invalid UTF-8", true); return },
+                std.sys.IoError { kind, .. } => { s.set_status("Cannot read ${path}: ${io_error_label(kind)}", true); return },
+            }
+            match parse_vscode_theme_json(txt, basename_of(path)) {
+                .Some(e) => {
+                    let v = Vec.with_capacity<CustomThemeEntry>(1u64)
+                    v.push(CustomThemeEntry {
+                        name: e.name,
+                        base_theme: e.base_theme,
+                        source: file_src,
+                        imported_at: current_iso_timestamp(),
+                        overrides: e.overrides,
+                    })
+                    v
+                },
+                .None => [],
+            }
+        }
+        save_imported_themes(mut s, themes)
+        return
+    }
+    s.vsx_results = search_open_vsx(q)
+    s.vsx_selected = 0u64
+    if s.vsx_results.len() == 0u64 {
+        s.set_status("No Open VSX themes found for '${q}'", true)
+    } else {
+        s.set_status("Found ${s.vsx_results.len()} theme(s) on Open VSX", false)
+    }
+}
+
+/// Handles keyboard events while `InstallTheme` modal is open.
+pub fn handle_install_theme_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { Subproc, std.sys.Fs } {
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        s.overlay = .None
+        s.prefix = .None
+        s.prompt_input.clear()
+        s.set_status("Theme install canceled", false)
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'n') || (code == terminal.KEY_DOWN && mod_bits(mods) == 0u8) {
+        let n = s.vsx_results.len()
+        if n > 0u64 { s.vsx_selected = (s.vsx_selected + 1u64) % n }
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'p') || (code == terminal.KEY_UP && mod_bits(mods) == 0u8) {
+        let n = s.vsx_results.len()
+        if n > 0u64 { s.vsx_selected = (s.vsx_selected + n - 1u64) % n }
+        return .Redraw
+    }
+    let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+    match act {
+        .Cancel => {
+            s.overlay = .None
+            s.prefix = .None
+            s.prompt_input.clear()
+            .Redraw
+        },
+        .Submit => {
+            submit_install_theme_query(mut s)
+            .Redraw
+        },
+        _ => .Redraw,
+    }
+}
+
+/// Handles click messages inside the `InstallTheme` modal.
+pub fn handle_install_theme_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { Subproc, std.sys.Fs } {
+    match msg {
+        .InstallVsxRow { idx } => {
+            if (s.overlay is .InstallTheme) && idx < s.vsx_results.len() {
+                s.vsx_selected = idx
+                install_selected_vsx(mut s)
+            }
+            .Redraw
+        },
+        .SearchVsxNow => {
+            if s.overlay is .InstallTheme {
+                submit_install_theme_query(mut s)
+            }
+            .Redraw
+        },
+        _ => .Redraw,
+    }
+}
+
+/// Renders the `M-x install-theme` modal for searching Open VSX or importing local VS Code themes.
+pub fn draw_install_theme_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16) {
+    let modal_w: u16 = std.num.min<u16>(88u16, if vw > 4u16 { vw - 4u16 } else { vw })
+    let max_rows: u64 = std.num.max<u64>(6u64, std.num.min<u64>(14u64, if vh > 9u16 { (vh - 9u16).to_u64() } else { 6u64 }))
+    let total = s.vsx_results.len()
+    let sel = if total == 0u64 { 0u64 } else if s.vsx_selected >= total { total - 1u64 } else { s.vsx_selected }
+    let win_start = if sel >= max_rows { sel + 1u64 - max_rows } else { 0u64 }
+    let win_end = std.num.min<u64>(total, win_start + max_rows)
+
+    v.overlay(
+        "install_theme",
+        width: .fixed(modal_w),
+        height: .Hug,
+        anchor: .TopCenter,
+        offset_y: if vh > 10u16 { 2i16 } else { 0i16 },
+        background: th.overlay,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .x(1u8),
+        backdrop: true,
+        trap_focus: true,
+    ) { mut v =>
+        v.on_backdrop_click(Msg.DismissOverlay)
+        v.text("Install VS Code Theme (Open VSX or local .json/.vsix)", foreground: th.title.foreground, bold: true)
+        v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+            v.text("> ", foreground: th.accent.foreground, bold: true)
+            tui.text_input_themed(mut v, "vsx_query_input", mut s.prompt_input, "Search Open VSX (e.g. dracula) or /path/theme.json...", .{ width: .Fill, background: th.overlay })
+            v.box_keyed("btn_search", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.SearchVsxNow)
+                v.text("Search", foreground: th.accent.foreground, bold: true)
+            }
+        }
+        v.divider(foreground: th.border, border: .Single)
+        if total == 0u64 {
+            v.text("Type a query and press Enter to search Open VSX, or enter a local file path.", foreground: th.faint.foreground)
+        } else {
+            v.col(width: .Fill, height: .fixed(max_rows.to_u16()), background: th.overlay, clip: true) { mut v =>
+                for i in win_start..win_end {
+                    let is_sel = i == sel
+                    let bg = if is_sel { th.selected } else { th.overlay }
+                    let fg = if is_sel { th.title.foreground } else { th.text.foreground }
+                    let r = s.vsx_results[i]
+                    let suf = "  ${r.namespace_name}.${r.ext_name}"
+                    v.indexed(i) { mut v =>
+                        v.row_keyed("vsx_row", width: .Fill, height: .fixed(1u16), background: bg, hover_background: th.raised, gap: 0u8) { mut v =>
+                            v.on_click(Msg.InstallVsxRow { idx: i })
+                            v.text(if is_sel { "> " } else { "  " }, foreground: th.accent.foreground, bold: is_sel)
+                            v.text_with_suffix(r.display_name, suf, foreground: fg, bold: is_sel)
+                        }
+                    }
+                }
+            }
+        }
+        v.divider(foreground: th.border, border: .Single)
+        v.text("Enter search/import  Click row to install  C-n/C-p move  C-g cancel", foreground: th.faint.foreground)
+    }
+}

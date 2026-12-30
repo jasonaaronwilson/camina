@@ -115,6 +115,236 @@ pub fn ThemeOverrides.empty() -> ThemeOverrides {
     ThemeOverrides {}
 }
 
+/// Canonical list of built-in theme preset names shown in `M-x select-theme`.
+pub fn builtin_theme_names() -> Vec<str> {
+    let out = Vec.with_capacity<str>(8u64)
+    out.push("dark")
+    out.push("light")
+    out.push("catppuccin-mocha")
+    out.push("gruvbox-dark")
+    out.push("nord")
+    out.push("solarized-dark")
+    out.push("solarized-light")
+    out.push("tokyo-night")
+    out
+}
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+/// Formats an RGB triple as `#rrggbb`.
+pub fn format_rgb_hex(r: u8, g: u8, b: u8) -> str {
+    let buf = std.bytes.Bytes.with_capacity(7u64)
+    buf.push_byte('#')
+    buf.push_byte(hex_digit_lower(r >> 4u8))
+    buf.push_byte(hex_digit_lower(r & 0x0fu8))
+    buf.push_byte(hex_digit_lower(g >> 4u8))
+    buf.push_byte(hex_digit_lower(g & 0x0fu8))
+    buf.push_byte(hex_digit_lower(b >> 4u8))
+    buf.push_byte(hex_digit_lower(b & 0x0fu8))
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+/// Serializes a `ColorSpec` back into its `~/.emax.json` string representation.
+pub fn color_spec_to_str(spec: ColorSpec) -> str {
+    match spec {
+        .Default => "default",
+        .Rgb { r, g, b } => format_rgb_hex(r, g, b),
+        .Palette { idx } => "ansi:${idx}",
+    }
+}
+
+/// Number of customizable color slots in `ThemeOverrides`.
+pub fn theme_slot_count() -> u64 {
+    28u64
+}
+
+/// Returns the JSON key name for color slot index `0..28`.
+pub fn theme_slot_key(idx: u64) -> str {
+    match idx {
+        0u64 => "base",
+        1u64 => "raised",
+        2u64 => "sunken",
+        3u64 => "overlay",
+        4u64 => "selected",
+        5u64 => "line_highlight",
+        6u64 => "border",
+        7u64 => "border_focus",
+        8u64 => "text",
+        9u64 => "title",
+        10u64 => "quiet",
+        11u64 => "faint",
+        12u64 => "accent",
+        13u64 => "link",
+        14u64 => "ok",
+        15u64 => "warn",
+        16u64 => "danger",
+        17u64 => "keyword",
+        18u64 => "type",
+        19u64 => "string",
+        20u64 => "comment",
+        21u64 => "number",
+        22u64 => "function",
+        23u64 => "property",
+        24u64 => "operator",
+        25u64 => "addition",
+        26u64 => "deletion",
+        27u64 => "info",
+        _ => "base",
+    }
+}
+
+/// Returns a short display group label for color slot index `0..28`.
+pub fn theme_slot_group(idx: u64) -> str {
+    if idx <= 7u64 { "UI" }
+    else if idx <= 16u64 { "Ink" }
+    else { "Syntax" }
+}
+
+/// Reads the optional override for color slot index `0..28`.
+pub fn get_color_override(ov: ThemeOverrides, idx: u64) -> Option<ColorSpec> {
+    match idx {
+        0u64 => ov.base,
+        1u64 => ov.raised,
+        2u64 => ov.sunken,
+        3u64 => ov.overlay,
+        4u64 => ov.selected,
+        5u64 => ov.line_highlight,
+        6u64 => ov.border,
+        7u64 => ov.border_focus,
+        8u64 => ov.text,
+        9u64 => ov.title,
+        10u64 => ov.quiet,
+        11u64 => ov.faint,
+        12u64 => ov.accent,
+        13u64 => ov.link,
+        14u64 => ov.ok,
+        15u64 => ov.warn,
+        16u64 => ov.danger,
+        17u64 => ov.keyword,
+        18u64 => ov.type_tok,
+        19u64 => ov.string,
+        20u64 => ov.comment,
+        21u64 => ov.number,
+        22u64 => ov.function,
+        23u64 => ov.property,
+        24u64 => ov.operator,
+        25u64 => ov.addition,
+        26u64 => ov.deletion,
+        27u64 => ov.info,
+        _ => .None,
+    }
+}
+
+/// Sets or clears the override for color slot index `0..28`.
+pub fn set_color_override(mut ov: ThemeOverrides, idx: u64, spec: Option<ColorSpec>) {
+    match idx {
+        0u64 => { ov.base = spec },
+        1u64 => { ov.raised = spec },
+        2u64 => { ov.sunken = spec },
+        3u64 => { ov.overlay = spec },
+        4u64 => { ov.selected = spec },
+        5u64 => { ov.line_highlight = spec },
+        6u64 => { ov.border = spec },
+        7u64 => { ov.border_focus = spec },
+        8u64 => { ov.text = spec },
+        9u64 => { ov.title = spec },
+        10u64 => { ov.quiet = spec },
+        11u64 => { ov.faint = spec },
+        12u64 => { ov.accent = spec },
+        13u64 => { ov.link = spec },
+        14u64 => { ov.ok = spec },
+        15u64 => { ov.warn = spec },
+        16u64 => { ov.danger = spec },
+        17u64 => { ov.keyword = spec },
+        18u64 => { ov.type_tok = spec },
+        19u64 => { ov.string = spec },
+        20u64 => { ov.comment = spec },
+        21u64 => { ov.number = spec },
+        22u64 => { ov.function = spec },
+        23u64 => { ov.property = spec },
+        24u64 => { ov.operator = spec },
+        25u64 => { ov.addition = spec },
+        26u64 => { ov.deletion = spec },
+        27u64 => { ov.info = spec },
+        _ => (),
+    }
+}
+
+/// Converts all populated fields of `ov` into a JSON-ready `Map<str, str>`.
+pub fn theme_overrides_to_map(ov: ThemeOverrides) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    for i in 0u64..theme_slot_count() {
+        if get_color_override(ov, i) is .Some(spec) {
+            m.insert(theme_slot_key(i), color_spec_to_str(spec))
+        }
+    }
+    m
+}
+
+priv fn unpack_rgb_or_default(c: ui.tokens.PackedColor, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
+    match terminal.unpack_color(c.raw()) {
+        .Rgb { r, g, b } => (r, g, b),
+        _ => fallback,
+    }
+}
+
+/// Resolves the effective `(r, g, b)` displayed for color slot `idx` under `(base_mode, ov)`.
+pub fn resolve_slot_rgb(base_mode: ui.tokens.Theme, ov: ThemeOverrides, idx: u64) -> (u8, u8, u8) {
+    if get_color_override(ov, idx) is .Some(spec) {
+        if spec is .Rgb { r, g, b } {
+            return (r, g, b)
+        }
+    }
+    let th = resolve_theme(base_mode, ov, .Truecolor)
+    let is_light = base_mode is .Light
+    match idx {
+        0u64 => unpack_rgb_or_default(th.base, if is_light { (0xffu8, 0xffu8, 0xffu8) } else { (0x1eu8, 0x1eu8, 0x24u8) }),
+        1u64 => unpack_rgb_or_default(th.raised, if is_light { (0xf0u8, 0xf0u8, 0xf0u8) } else { (0x2au8, 0x2au8, 0x34u8) }),
+        2u64 => unpack_rgb_or_default(th.sunken, if is_light { (0xe4u8, 0xe4u8, 0xe4u8) } else { (0x14u8, 0x14u8, 0x18u8) }),
+        3u64 => unpack_rgb_or_default(th.overlay, if is_light { (0xf8u8, 0xf8u8, 0xf8u8) } else { (0x26u8, 0x26u8, 0x30u8) }),
+        4u64 => unpack_rgb_or_default(th.selected, if is_light { (0xd0u8, 0xe0u8, 0xf8u8) } else { (0x3au8, 0x46u8, 0x62u8) }),
+        5u64 => unpack_rgb_or_default(resolve_hl_line_bg(th, ov), if is_light { (0xf4u8, 0xf4u8, 0xf6u8) } else { (0x26u8, 0x28u8, 0x32u8) }),
+        6u64 => unpack_rgb_or_default(th.border, if is_light { (0xb8u8, 0xb8u8, 0xc0u8) } else { (0x48u8, 0x48u8, 0x58u8) }),
+        7u64 => unpack_rgb_or_default(th.border_focus, if is_light { (0x25u8, 0x63u8, 0xebu8) } else { (0x60u8, 0xa5u8, 0xfau8) }),
+        8u64 => unpack_rgb_or_default(th.text.foreground, if is_light { (0x1fu8, 0x29u8, 0x37u8) } else { (0xe5u8, 0xe7u8, 0xebu8) }),
+        9u64 => unpack_rgb_or_default(th.title.foreground, if is_light { (0x11u8, 0x18u8, 0x27u8) } else { (0xf8u8, 0xfau8, 0xfcu8) }),
+        10u64 => unpack_rgb_or_default(th.quiet.foreground, if is_light { (0x4bu8, 0x55u8, 0x63u8) } else { (0x9cu8, 0xa3u8, 0xafu8) }),
+        11u64 => unpack_rgb_or_default(th.faint.foreground, if is_light { (0x9cu8, 0xa3u8, 0xafu8) } else { (0x6bu8, 0x72u8, 0x80u8) }),
+        12u64 => unpack_rgb_or_default(th.accent.foreground, if is_light { (0x25u8, 0x63u8, 0xebu8) } else { (0x60u8, 0xa5u8, 0xfau8) }),
+        13u64 => unpack_rgb_or_default(th.link.foreground, if is_light { (0x02u8, 0x84u8, 0xc7u8) } else { (0x38u8, 0xbdu8, 0xf8u8) }),
+        14u64 => unpack_rgb_or_default(th.ok.foreground, if is_light { (0x16u8, 0xa3u8, 0x4au8) } else { (0x4au8, 0xdeu8, 0x80u8) }),
+        15u64 => unpack_rgb_or_default(th.warn.foreground, if is_light { (0xd9u8, 0x77u8, 0x06u8) } else { (0xfbu8, 0xbfu8, 0x24u8) }),
+        16u64 => unpack_rgb_or_default(th.danger.foreground, if is_light { (0xdcu8, 0x26u8, 0x26u8) } else { (0xf8u8, 0x71u8, 0x71u8) }),
+        17u64 => unpack_rgb_or_default(th.accent.foreground, (0xc0u8, 0x84u8, 0xfcu8)),
+        18u64 => unpack_rgb_or_default(th.warn.foreground, (0xfbu8, 0xbfu8, 0x24u8)),
+        19u64 => unpack_rgb_or_default(th.ok.foreground, (0x86u8, 0xefu8, 0xacu8)),
+        20u64 => unpack_rgb_or_default(th.faint.foreground, (0x6bu8, 0x72u8, 0x80u8)),
+        21u64 => unpack_rgb_or_default(th.warn.foreground, (0xfdu8, 0xbau8, 0x74u8)),
+        22u64 => unpack_rgb_or_default(th.link.foreground, (0x60u8, 0xa5u8, 0xfau8)),
+        23u64 => unpack_rgb_or_default(th.text.foreground, (0x7du8, 0xd3u8, 0xfcu8)),
+        24u64 => unpack_rgb_or_default(th.quiet.foreground, (0x94u8, 0xa3u8, 0xb8u8)),
+        25u64 => unpack_rgb_or_default(th.ok.foreground, (0x4au8, 0xdeu8, 0x80u8)),
+        26u64 => unpack_rgb_or_default(th.danger.foreground, (0xf8u8, 0x71u8, 0x71u8)),
+        _ => unpack_rgb_or_default(th.link.foreground, (0x38u8, 0xbdu8, 0xf8u8)),
+    }
+}
+
+/// In-memory representation of a user-defined named theme from `themes` in `~/.emax.json`.
+pub struct CustomThemeEntry {
+    pub name: str,
+    pub base_theme: str,
+    pub overrides: ThemeOverrides,
+}
+
+/// One user-defined named theme stored under `themes` in `~/.emax.json`.
+@derive(std.Json)
+pub struct CustomThemeDef {
+    @std.Json(omit_empty) pub base_theme: Option<str> = .None,
+    @std.Json(omit_empty) pub colors: Option<Map<str, str>> = .None,
+}
+
 priv fn c_rgb(r: u8, g: u8, b: u8) -> Option<ColorSpec> {
     .Some(.Rgb { r, g, b })
 }
@@ -721,6 +951,7 @@ pub struct EmaxConfig {
     @std.Json(omit_empty) pub hl_line: Option<bool> = .None,
     @std.Json(omit_empty) pub fill_column: Option<u64> = .None,
     @std.Json(omit_empty) pub colors: Option<Map<str, str>> = .None,
+    @std.Json(omit_empty) pub themes: Option<Map<str, CustomThemeDef>> = .None,
     @std.Json(omit_empty) pub keybindings: Option<Map<str, Option<str>>> = .None,
 }
 
@@ -815,6 +1046,8 @@ pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
     }
     s.theme_mode = .Dark
     s.theme_overrides = ThemeOverrides.empty()
+    s.active_theme_name = "dark"
+    s.custom_themes.clear()
     s.show_line_numbers = true
     s.show_gutter_tilde = false
     s.show_hl_line = true
@@ -822,8 +1055,66 @@ pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
     s.custom_bindings.clear()
 
     let first_warn: Option<str> = .None
+    if cfg.themes is .Some(tmap) {
+        let tkeys = tmap.keys_view()
+        for tname_raw in tkeys {
+            let tname = tname_raw.trim()
+            if tname.len() == 0u64 { continue }
+            if tmap.get_view(tname_raw) is .Some(tdef) {
+                let base_name = match tdef.base_theme {
+                    .Some(bn) => {
+                        let bt = bn.trim()
+                        if bt.len() > 0u64 { bt.clone() } else { "dark" }
+                    },
+                    .None => "dark",
+                }
+                let base_ov = ThemeOverrides.empty()
+                let _base_mode = ui.tokens.Theme.Dark
+                if !apply_theme_preset(base_name, mut _base_mode, mut base_ov) {
+                    note_warn(mut first_warn, "Unknown base_theme '${base_name}' for theme '${tname}'")
+                }
+                if tdef.colors is .Some(tcmap) {
+                    let ckeys = tcmap.keys_view()
+                    for ck in ckeys {
+                        if tcmap.get_view(ck) is .Some(cv) {
+                            match parse_color_spec(cv) {
+                                .Some(spec) => {
+                                    if !apply_color_override(mut base_ov, ck, spec) {
+                                        note_warn(mut first_warn, "Unknown color key: ${ck}")
+                                    }
+                                },
+                                .None => note_warn(mut first_warn, "Invalid color '${cv}' for '${ck}'"),
+                            }
+                        }
+                    }
+                }
+                s.custom_themes.push(CustomThemeEntry {
+                    name: tname.clone(),
+                    base_theme: base_name,
+                    overrides: base_ov,
+                })
+            }
+        }
+        // Keep custom themes in deterministic alphabetical order.
+        let cn = s.custom_themes.len()
+        for i in 1u64..cn {
+            let j = i
+            while j > 0u64 && str_cmp_ci(s.custom_themes[j - 1u64].name, s.custom_themes[j].name) > 0i32 {
+                s.custom_themes.swap(j - 1u64, j)
+                j -= 1u64
+            }
+        }
+    }
     if cfg.theme is .Some(tname) {
-        if !apply_theme_preset(tname, mut s.theme_mode, mut s.theme_overrides) {
+        let clean = tname.trim()
+        if apply_theme_preset(clean, mut s.theme_mode, mut s.theme_overrides) {
+            s.active_theme_name = lower_str_ascii(clean)
+        } else if find_custom_theme(s.custom_themes, clean) is .Some(ci) {
+            let base_name = s.custom_themes[ci].base_theme
+            let _ = apply_theme_preset(base_name, mut s.theme_mode, mut s.theme_overrides)
+            s.theme_overrides = s.custom_themes[ci].overrides.clone()
+            s.active_theme_name = s.custom_themes[ci].name.clone()
+        } else {
             note_warn(mut first_warn, "Unknown theme: ${tname}")
         }
     }
@@ -932,4 +1223,106 @@ pub fn EditorState.load_config(mut s: EditorState) -> Option<str> needs { std.sy
         return .Some(move read_err)
     }
     apply_config_json(mut s, content)
+}
+
+/// Finds a custom theme index by name (case-insensitive).
+pub fn find_custom_theme(themes: Vec<CustomThemeEntry>, raw_name: str) -> Option<u64> {
+    let want = lower_str_ascii(raw_name.trim())
+    for i in 0u64..themes.len() {
+        if lower_str_ascii(themes[i].name) == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn read_existing_config_or_empty(path: str) -> EmaxConfig needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !exists {
+        return EmaxConfig {}
+    }
+    let content = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.Malformed { .. } => return EmaxConfig {},
+        std.sys.IoError { .. } => return EmaxConfig {},
+    }
+    try {
+        std.json.decode<EmaxConfig>(content)?
+    } catch {
+        std.json.Bad { .. } => EmaxConfig {},
+    }
+}
+
+priv fn write_config_struct(path: str, cfg: EmaxConfig) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.json.encode<EmaxConfig>(cfg)
+    let pretty = try {
+        std.json.format_pretty(raw)?
+    } catch {
+        std.json.Bad { .. } => raw,
+    }
+    let out = if pretty.ends_with("\n") { pretty } else { "${pretty}\n" }
+    let write_err = ""
+    let ok = try {
+        std.sys.write_text(path, out)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            write_err = "Cannot write ${path}: ${io_error_label(kind)}"
+            false
+        },
+    }
+    if ok { .None } else { .Some(move write_err) }
+}
+
+/// Persists `cfg.theme = theme_name` in `s.config_path`, preserving all other fields.
+pub fn EditorState.save_config_active_theme(s: EditorState, theme_name: str) -> Option<str> needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.config_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let .Some(p) = move p_opt else { return .Some("No config path configured") }
+    let cfg = read_existing_config_or_empty(p)
+    cfg.theme = .Some(theme_name.clone())
+    write_config_struct(p, cfg)
+}
+
+/// Persists a custom named theme into `cfg.themes[name]` and sets `cfg.theme = name`.
+pub fn EditorState.save_config_custom_theme(s: EditorState, name: str, base_theme: str, ov: ThemeOverrides) -> Option<str> needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.config_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let .Some(p) = move p_opt else { return .Some("No config path configured") }
+    let cfg = read_existing_config_or_empty(p)
+    let tmap = match move cfg.themes {
+        .Some(m) => m,
+        .None => Map.new<str, CustomThemeDef>(),
+    }
+    let cmap = theme_overrides_to_map(ov)
+    tmap.insert(name.clone(), CustomThemeDef {
+        base_theme: .Some(base_theme.clone()),
+        colors: if cmap.len() > 0u64 { .Some(cmap) } else { .None },
+    })
+    cfg.themes = .Some(tmap)
+    cfg.theme = .Some(name.clone())
+    write_config_struct(p, cfg)
+}
+
+/// Persists `ov` into top-level `cfg.colors` for built-in theme customization.
+pub fn EditorState.save_config_colors(s: EditorState, theme_name: str, ov: ThemeOverrides) -> Option<str> needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.config_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let .Some(p) = move p_opt else { return .Some("No config path configured") }
+    let cfg = read_existing_config_or_empty(p)
+    cfg.theme = .Some(theme_name.clone())
+    let cmap = theme_overrides_to_map(ov)
+    cfg.colors = if cmap.len() > 0u64 { .Some(cmap) } else { .None }
+    write_config_struct(p, cfg)
 }

@@ -11,6 +11,16 @@ pub enum Msg {
     DismissOverlay,
     OpenParentEntry { idx: u64 },
     JumpBufferDir { idx: u64 },
+    SelectThemeRow { idx: u64 },
+    ApplySelectedTheme,
+    CustomizeSelectedTheme,
+    NewThemeFromSelect,
+    SelectThemeSlot { idx: u64 },
+    StepThemeChannel { ch: u8, delta: i16 },
+    OpenThemeHexEdit,
+    ResetThemeSlot,
+    SaveCustomTheme,
+    CancelThemeModal,
     SubprocPoll,
 }
 
@@ -41,6 +51,9 @@ pub enum OverlayKind {
     GrepFindPrompt,
     ShellCommandPrompt,
     RenameBuffer,
+    SelectTheme,
+    NewThemePrompt,
+    CustomizeTheme,
 }
 
 /// One entry in the `C-x C-f` fuzzy file picker directory listing.
@@ -124,6 +137,22 @@ pub struct EditorState {
     pub config_path: Option<str> = .None,
     pub home_dir: Option<str> = .None,
     pub theme_overrides: ThemeOverrides = ThemeOverrides.empty(),
+    pub active_theme_name: str = "dark",
+    pub custom_themes: Vec<CustomThemeEntry> = [],
+    pub theme_saved_name: str = "dark",
+    pub theme_saved_mode: ui.tokens.Theme = .Dark,
+    pub theme_saved_overrides: ThemeOverrides = ThemeOverrides.empty(),
+    pub theme_list_selected: u64 = 0u64,
+    pub theme_slot_selected: u64 = 0u64,
+    pub theme_picker_open: bool = false,
+    pub theme_picker_channel: u8 = 0u8,
+    pub theme_picker_r: u8 = 0u8,
+    pub theme_picker_g: u8 = 0u8,
+    pub theme_picker_b: u8 = 0u8,
+    pub theme_hex_editing: bool = false,
+    pub theme_draft_name: str = "",
+    pub theme_draft_base: str = "dark",
+    pub theme_draft_is_custom: bool = false,
     pub custom_bindings: Vec<CustomBinding> = [],
     priv last_git_cwd: Option<str> = .None,
     priv last_clipboard_sent: Option<str> = .None,
@@ -2287,6 +2316,9 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         .ShellCommand => { s.open_shell_command_prompt(); .Redraw },
         .RenameBuffer => { s.open_rename_buffer_prompt(); .Redraw },
         .RenameUniquely => { s.rename_buffer_uniquely(); .Redraw },
+        .SelectTheme => { s.open_select_theme(); .Redraw },
+        .NewTheme => { s.open_new_theme_prompt(); .Redraw },
+        .CustomizeTheme => { s.open_customize_theme(); .Redraw },
         .ExecuteExtendedCommand => { s.open_command_palette(); .Redraw },
         .KeyboardQuit => { cancel_all(mut s); .Redraw },
         .ForwardChar => { s.buffers[s.active].move_forward_char(); s.last_was_kill = false; s.buffers[s.active].ensure_cursor_visible(ew, eh, wm); .Redraw },
@@ -2604,6 +2636,12 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
         s.set_status("Use C-x C-c to exit", false)
         return .Redraw
     }
+    if s.overlay is .SelectTheme {
+        return handle_select_theme_key(mut s, code, key, mods)
+    }
+    if s.overlay is .CustomizeTheme {
+        return handle_customize_theme_key(mut s, code, key, mods)
+    }
     if is_ctrl(code, key, mods, 'g') {
         cancel_all(mut s)
         return .Redraw
@@ -2774,6 +2812,21 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
                 _ => return .Redraw,
             }
         },
+        .NewThemePrompt => {
+            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+            match act {
+                .Cancel => { cancel_all(mut s); return .Redraw },
+                .Submit => {
+                    let name = s.prompt_input.text().trim()
+                    close_overlay(mut s)
+                    s.create_new_theme(name)
+                    return .Redraw
+                },
+                _ => return .Redraw,
+            }
+        },
+        .SelectTheme => return handle_select_theme_key(mut s, code, key, mods),
+        .CustomizeTheme => return handle_customize_theme_key(mut s, code, key, mods),
         .ISearch { forward, origin_caret, origin_scroll } => {
             if is_ctrl(code, key, mods, 's') {
                 let start = match s.search_match {
@@ -3265,6 +3318,16 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
             }
             .Redraw
         },
+        .SelectThemeRow { idx } => handle_theme_msg(mut s, .SelectThemeRow { idx }),
+        .ApplySelectedTheme => handle_theme_msg(mut s, .ApplySelectedTheme),
+        .CustomizeSelectedTheme => handle_theme_msg(mut s, .CustomizeSelectedTheme),
+        .NewThemeFromSelect => handle_theme_msg(mut s, .NewThemeFromSelect),
+        .SelectThemeSlot { idx } => handle_theme_msg(mut s, .SelectThemeSlot { idx }),
+        .StepThemeChannel { ch, delta } => handle_theme_msg(mut s, .StepThemeChannel { ch, delta }),
+        .OpenThemeHexEdit => handle_theme_msg(mut s, .OpenThemeHexEdit),
+        .ResetThemeSlot => handle_theme_msg(mut s, .ResetThemeSlot),
+        .SaveCustomTheme => handle_theme_msg(mut s, .SaveCustomTheme),
+        .CancelThemeModal => handle_theme_msg(mut s, .CancelThemeModal),
         .SubprocPoll => {
             if s.drain_subproc_events() { .Redraw } else { .None }
         },

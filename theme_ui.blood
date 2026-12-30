@@ -1,0 +1,804 @@
+/// Interactive theme selector (`M-x select-theme`), creator (`M-x new-theme`),
+/// and live color-picker customizer (`M-x customize-theme`) with preview pane.
+namespace emax
+
+/// Returns all selectable theme names: built-in presets followed by user custom themes.
+pub fn all_theme_names(s: EditorState) -> Vec<str> {
+    let out = builtin_theme_names()
+    for i in 0u64..s.custom_themes.len() {
+        out.push(s.custom_themes[i].name.clone())
+    }
+    out
+}
+
+priv fn is_custom_theme_index(idx: u64) -> bool {
+    idx >= builtin_theme_names().len()
+}
+
+/// Applies either a built-in preset or a custom theme by name onto `s`.
+pub fn EditorState.apply_theme_by_name(mut s: EditorState, raw_name: str) -> bool {
+    let clean = raw_name.trim()
+    if apply_theme_preset(clean, mut s.theme_mode, mut s.theme_overrides) {
+        s.active_theme_name = lower_str_ascii(clean)
+        return true
+    }
+    if find_custom_theme(s.custom_themes, clean) is .Some(ci) {
+        let base_name = s.custom_themes[ci].base_theme
+        let _ = apply_theme_preset(base_name, mut s.theme_mode, mut s.theme_overrides)
+        s.theme_overrides = s.custom_themes[ci].overrides.clone()
+        s.active_theme_name = s.custom_themes[ci].name.clone()
+        return true
+    }
+    false
+}
+
+priv fn snapshot_active_theme(mut s: EditorState) {
+    s.theme_saved_name = s.active_theme_name.clone()
+    s.theme_saved_mode = s.theme_mode
+    s.theme_saved_overrides = s.theme_overrides.clone()
+}
+
+priv fn restore_saved_theme(mut s: EditorState) {
+    s.active_theme_name = s.theme_saved_name.clone()
+    s.theme_mode = s.theme_saved_mode
+    s.theme_overrides = s.theme_saved_overrides.clone()
+}
+
+priv fn clear_theme_overlay(mut s: EditorState) {
+    s.overlay = .None
+    s.prefix = .None
+    s.prompt_input.clear()
+    s.theme_picker_open = false
+    s.theme_hex_editing = false
+}
+
+priv fn load_picker_from_slot(mut s: EditorState, slot_idx: u64) {
+    let (r, g, b) = resolve_slot_rgb(s.theme_mode, s.theme_overrides, slot_idx)
+    s.theme_picker_r = r
+    s.theme_picker_g = g
+    s.theme_picker_b = b
+}
+
+priv fn apply_picker_rgb_to_slot(mut s: EditorState) {
+    let spec = ColorSpec.Rgb {
+        r: s.theme_picker_r,
+        g: s.theme_picker_g,
+        b: s.theme_picker_b,
+    }
+    set_color_override(mut s.theme_overrides, s.theme_slot_selected, .Some(spec))
+}
+
+priv fn step_u8_clamp(v: u8, delta: i16) -> u8 {
+    let n = v.to_i16() + delta
+    if n < 0i16 { 0u8 } else if n > 255i16 { 255u8 } else { n.to_u8() }
+}
+
+priv fn upsert_custom_theme_mem(mut s: EditorState, name: str, base_theme: str, ov: ThemeOverrides) {
+    if find_custom_theme(s.custom_themes, name) is .Some(ci) {
+        s.custom_themes[ci].base_theme = base_theme.clone()
+        s.custom_themes[ci].overrides = ov.clone()
+    } else {
+        s.custom_themes.push(CustomThemeEntry {
+            name: name.clone(),
+            base_theme: base_theme.clone(),
+            overrides: ov.clone(),
+        })
+    }
+}
+
+/// Opens `M-x select-theme` with live theme preview.
+pub fn EditorState.open_select_theme(mut s: EditorState) {
+    snapshot_active_theme(mut s)
+    let names = all_theme_names(s)
+    let want = lower_str_ascii(s.active_theme_name)
+    s.theme_list_selected = 0u64
+    for i in 0u64..names.len() {
+        if lower_str_ascii(names[i]) == want {
+            s.theme_list_selected = i
+            break
+        }
+    }
+    s.prefix = .None
+    s.overlay = .SelectTheme
+}
+
+/// Opens the `M-x new-theme` minibuffer prompt.
+pub fn EditorState.open_new_theme_prompt(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .NewThemePrompt
+    s.prompt_input.clear()
+}
+
+/// Creates a new custom named theme cloned from the currently active theme, saves it to
+/// `~/.emax.json` (if configured), and opens `M-x customize-theme` on it.
+pub fn EditorState.create_new_theme(mut s: EditorState, raw_name: str) needs { std.sys.Fs } {
+    let name = raw_name.trim()
+    if name.len() == 0u64 {
+        s.set_status("Theme name cannot be empty", true)
+        return
+    }
+    if is_valid_theme_preset(name) {
+        s.set_status("Cannot overwrite built-in theme '${name}'", true)
+        return
+    }
+    if find_custom_theme(s.custom_themes, name) is .Some(_) {
+        s.set_status("Theme '${name}' already exists", true)
+        return
+    }
+    let base_theme = if find_custom_theme(s.custom_themes, s.active_theme_name) is .Some(ci) {
+        s.custom_themes[ci].base_theme.clone()
+    } else if is_valid_theme_preset(s.active_theme_name) {
+        lower_str_ascii(s.active_theme_name)
+    } else if s.theme_mode is .Light {
+        "light"
+    } else {
+        "dark"
+    }
+    let ov = s.theme_overrides
+    upsert_custom_theme_mem(mut s, name, base_theme, ov)
+    s.active_theme_name = name.clone()
+    if s.config_path is .Some(_) {
+        if s.save_config_custom_theme(name, base_theme, ov) is .Some(err) {
+            s.set_status(move err, true)
+            return
+        }
+    }
+    s.open_customize_theme()
+    s.set_status("Created theme '${name}' — customize colors and press s to save", false)
+}
+
+/// Opens `M-x customize-theme` for the currently active theme.
+pub fn EditorState.open_customize_theme(mut s: EditorState) {
+    snapshot_active_theme(mut s)
+    s.theme_draft_name = s.active_theme_name.clone()
+    if find_custom_theme(s.custom_themes, s.active_theme_name) is .Some(ci) {
+        s.theme_draft_base = s.custom_themes[ci].base_theme.clone()
+        s.theme_draft_is_custom = true
+    } else {
+        s.theme_draft_base = if is_valid_theme_preset(s.active_theme_name) {
+            lower_str_ascii(s.active_theme_name)
+        } else if s.theme_mode is .Light {
+            "light"
+        } else {
+            "dark"
+        }
+        s.theme_draft_is_custom = false
+    }
+    s.theme_slot_selected = 0u64
+    s.theme_picker_open = false
+    s.theme_picker_channel = 0u8
+    s.theme_hex_editing = false
+    s.prompt_input.clear()
+    load_picker_from_slot(mut s, 0u64)
+    s.prefix = .None
+    s.overlay = .CustomizeTheme
+}
+
+/// Resolves `(base_mode, overrides)` for a built-in or custom theme without mutating `s`.
+pub fn resolve_theme_by_name(s: EditorState, raw_name: str) -> (ui.tokens.Theme, ThemeOverrides) {
+    let clean = raw_name.trim()
+    let mode = s.theme_mode
+    let ov = ThemeOverrides.empty()
+    if apply_theme_preset(clean, mut mode, mut ov) {
+        return (mode, ov)
+    }
+    if find_custom_theme(s.custom_themes, clean) is .Some(ci) {
+        let base_name = s.custom_themes[ci].base_theme
+        let _ = apply_theme_preset(base_name, mut mode, mut ov)
+        return (mode, s.custom_themes[ci].overrides.clone())
+    }
+    (s.theme_mode, s.theme_overrides.clone())
+}
+
+/// Handles keyboard events while `SelectTheme` modal is open.
+pub fn handle_select_theme_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    let m = mod_bits(mods)
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        restore_saved_theme(mut s)
+        clear_theme_overlay(mut s)
+        s.set_status("Theme selection canceled", false)
+        return .Redraw
+    }
+    let names = all_theme_names(s)
+    let n = names.len()
+    if n == 0u64 {
+        clear_theme_overlay(mut s)
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'n') || (code == terminal.KEY_DOWN && m == 0u8) || (code == 'j' && m == 0u8) {
+        s.theme_list_selected = (s.theme_list_selected + 1u64) % n
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'p') || (code == terminal.KEY_UP && m == 0u8) || (code == 'k' && m == 0u8) {
+        s.theme_list_selected = (s.theme_list_selected + n - 1u64) % n
+        return .Redraw
+    }
+    if (code == terminal.KEY_ENTER || is_ctrl(code, key, mods, 'j')) && m <= terminal.MOD_CTRL {
+        let chosen = names[s.theme_list_selected].clone()
+        let _ = s.apply_theme_by_name(chosen)
+        clear_theme_overlay(mut s)
+        if s.config_path is .Some(_) {
+            match s.save_config_active_theme(chosen) {
+                .Some(err) => s.set_status(move err, true),
+                .None => s.set_status("Selected theme '${chosen}' (saved)", false),
+            }
+        } else {
+            s.set_status("Selected theme '${chosen}'", false)
+        }
+        return .Redraw
+    }
+    if m == 0u8 && (code == 'c' || code == 'C') {
+        let chosen = names[s.theme_list_selected].clone()
+        let _ = s.apply_theme_by_name(chosen)
+        s.open_customize_theme()
+        return .Redraw
+    }
+    if m == 0u8 && (code == 'n' || code == 'N') {
+        let chosen = names[s.theme_list_selected].clone()
+        let _ = s.apply_theme_by_name(chosen)
+        s.open_new_theme_prompt()
+        return .Redraw
+    }
+    .Redraw
+}
+
+/// Dispatches mouse-click messages emitted by `select-theme` and `customize-theme`.
+pub fn handle_theme_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.sys.Fs } {
+    match msg {
+        .SelectThemeRow { idx } => {
+            if s.overlay is .SelectTheme {
+                let names = all_theme_names(s)
+                if idx < names.len() {
+                    s.theme_list_selected = idx
+                }
+            }
+            .Redraw
+        },
+        .ApplySelectedTheme => {
+            if s.overlay is .SelectTheme {
+                let names = all_theme_names(s)
+                if s.theme_list_selected < names.len() {
+                    let chosen = names[s.theme_list_selected].clone()
+                    let _ = s.apply_theme_by_name(chosen)
+                    clear_theme_overlay(mut s)
+                    if s.config_path is .Some(_) {
+                        match s.save_config_active_theme(chosen) {
+                            .Some(err) => s.set_status(move err, true),
+                            .None => s.set_status("Selected theme '${chosen}' (saved)", false),
+                        }
+                    } else {
+                        s.set_status("Selected theme '${chosen}'", false)
+                    }
+                }
+            }
+            .Redraw
+        },
+        .CustomizeSelectedTheme => {
+            if s.overlay is .SelectTheme {
+                let names = all_theme_names(s)
+                if s.theme_list_selected < names.len() {
+                    let chosen = names[s.theme_list_selected].clone()
+                    let _ = s.apply_theme_by_name(chosen)
+                    s.open_customize_theme()
+                }
+            }
+            .Redraw
+        },
+        .NewThemeFromSelect => {
+            if s.overlay is .SelectTheme {
+                let names = all_theme_names(s)
+                if s.theme_list_selected < names.len() {
+                    let chosen = names[s.theme_list_selected].clone()
+                    let _ = s.apply_theme_by_name(chosen)
+                    s.open_new_theme_prompt()
+                }
+            }
+            .Redraw
+        },
+        .SelectThemeSlot { idx } => {
+            if (s.overlay is .CustomizeTheme) && idx < theme_slot_count() {
+                s.theme_slot_selected = idx
+                s.theme_hex_editing = false
+                s.prompt_input.clear()
+                load_picker_from_slot(mut s, idx)
+                s.theme_picker_open = true
+            }
+            .Redraw
+        },
+        .StepThemeChannel { ch, delta } => {
+            if s.overlay is .CustomizeTheme {
+                s.theme_picker_open = true
+                s.theme_hex_editing = false
+                s.theme_picker_channel = ch
+                match ch {
+                    0u8 => { s.theme_picker_r = step_u8_clamp(s.theme_picker_r, delta) },
+                    1u8 => { s.theme_picker_g = step_u8_clamp(s.theme_picker_g, delta) },
+                    _ => { s.theme_picker_b = step_u8_clamp(s.theme_picker_b, delta) },
+                }
+                apply_picker_rgb_to_slot(mut s)
+            }
+            .Redraw
+        },
+        .OpenThemeHexEdit => {
+            if s.overlay is .CustomizeTheme {
+                s.theme_picker_open = true
+                s.theme_hex_editing = true
+                s.prompt_input.set_text(format_rgb_hex(s.theme_picker_r, s.theme_picker_g, s.theme_picker_b))
+            }
+            .Redraw
+        },
+        .ResetThemeSlot => {
+            if s.overlay is .CustomizeTheme {
+                s.theme_hex_editing = false
+                s.prompt_input.clear()
+                set_color_override(mut s.theme_overrides, s.theme_slot_selected, .None)
+                load_picker_from_slot(mut s, s.theme_slot_selected)
+                s.set_status("Reset ${theme_slot_key(s.theme_slot_selected)} to base theme default", false)
+            }
+            .Redraw
+        },
+        .SaveCustomTheme => {
+            if s.overlay is .CustomizeTheme {
+                save_draft_theme(mut s)
+            }
+            .Redraw
+        },
+        .CancelThemeModal => {
+            if s.overlay is .SelectTheme | .CustomizeTheme {
+                restore_saved_theme(mut s)
+                clear_theme_overlay(mut s)
+                s.set_status("Canceled", false)
+            }
+            .Redraw
+        },
+        _ => .Redraw,
+    }
+}
+
+priv fn save_draft_theme(mut s: EditorState) needs { std.sys.Fs } {
+    let name = s.theme_draft_name.clone()
+    let base = s.theme_draft_base.clone()
+    let ov = s.theme_overrides
+    if s.theme_draft_is_custom {
+        upsert_custom_theme_mem(mut s, name, base, ov)
+        s.active_theme_name = name.clone()
+        if s.config_path is .Some(_) {
+            match s.save_config_custom_theme(name, base, ov) {
+                .Some(err) => s.set_status(move err, true),
+                .None => s.set_status("Saved custom theme '${name}'", false),
+            }
+        } else {
+            s.set_status("Updated theme '${name}' (no config path)", false)
+        }
+    } else {
+        if s.config_path is .Some(_) {
+            match s.save_config_colors(name, ov) {
+                .Some(err) => s.set_status(move err, true),
+                .None => s.set_status("Saved color overrides for '${name}'", false),
+            }
+        } else {
+            s.set_status("Applied color overrides (no config path)", false)
+        }
+    }
+    snapshot_active_theme(mut s)
+    clear_theme_overlay(mut s)
+}
+
+/// Handles keyboard events while `CustomizeTheme` modal is open.
+pub fn handle_customize_theme_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    let m = mod_bits(mods)
+
+    // Inline hex input mode inside the color picker.
+    if s.theme_hex_editing {
+        if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+            s.theme_hex_editing = false
+            s.prompt_input.clear()
+            return .Redraw
+        }
+        let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+        match act {
+            .Cancel => {
+                s.theme_hex_editing = false
+                s.prompt_input.clear()
+                return .Redraw
+            },
+            .Submit => {
+                let raw = s.prompt_input.text().trim()
+                s.theme_hex_editing = false
+                s.prompt_input.clear()
+                let normalized = if raw.starts_with("#") { raw } else { "#${raw}" }
+                match parse_color_spec(normalized) {
+                    .Some(.Rgb { r, g, b }) => {
+                        s.theme_picker_r = r
+                        s.theme_picker_g = g
+                        s.theme_picker_b = b
+                        apply_picker_rgb_to_slot(mut s)
+                        s.set_status("Set ${theme_slot_key(s.theme_slot_selected)} to ${format_rgb_hex(r, g, b)}", false)
+                    },
+                    _ => s.set_status("Invalid hex color: ${raw}", true),
+                }
+                return .Redraw
+            },
+            _ => return .Redraw,
+        }
+    }
+
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        if s.theme_picker_open {
+            s.theme_picker_open = false
+            return .Redraw
+        }
+        restore_saved_theme(mut s)
+        clear_theme_overlay(mut s)
+        s.set_status("Theme customization canceled", false)
+        return .Redraw
+    }
+
+    if is_ctrl(code, key, mods, 's') || (m == 0u8 && (code == 's' || code == 'S')) {
+        save_draft_theme(mut s)
+        return .Redraw
+    }
+
+    if m == 0u8 && code == '#' {
+        s.theme_picker_open = true
+        s.theme_hex_editing = true
+        s.prompt_input.set_text(format_rgb_hex(s.theme_picker_r, s.theme_picker_g, s.theme_picker_b))
+        return .Redraw
+    }
+
+    if m == 0u8 && (code == 'r' || code == 'R' || code == ' ') {
+        set_color_override(mut s.theme_overrides, s.theme_slot_selected, .None)
+        load_picker_from_slot(mut s, s.theme_slot_selected)
+        s.set_status("Reset ${theme_slot_key(s.theme_slot_selected)} to base theme default", false)
+        return .Redraw
+    }
+
+    if s.theme_picker_open {
+        if code == terminal.KEY_TAB || code == terminal.KEY_DOWN || (m == 0u8 && code == 'j') || is_ctrl(code, key, mods, 'n') {
+            s.theme_picker_channel = (s.theme_picker_channel + 1u8) % 3u8
+            return .Redraw
+        }
+        if code == terminal.KEY_UP || (m == 0u8 && code == 'k') || is_ctrl(code, key, mods, 'p') {
+            s.theme_picker_channel = (s.theme_picker_channel + 2u8) % 3u8
+            return .Redraw
+        }
+        let delta: i16 = if code == terminal.KEY_RIGHT {
+            if (m & terminal.MOD_SHIFT) != 0u8 { 16i16 } else { 1i16 }
+        } else if code == terminal.KEY_LEFT {
+            if (m & terminal.MOD_SHIFT) != 0u8 { -16i16 } else { -1i16 }
+        } else if m == 0u8 && code == 'l' {
+            16i16
+        } else if m == 0u8 && code == 'h' {
+            -16i16
+        } else {
+            0i16
+        }
+        if delta != 0i16 {
+            match s.theme_picker_channel {
+                0u8 => { s.theme_picker_r = step_u8_clamp(s.theme_picker_r, delta) },
+                1u8 => { s.theme_picker_g = step_u8_clamp(s.theme_picker_g, delta) },
+                _ => { s.theme_picker_b = step_u8_clamp(s.theme_picker_b, delta) },
+            }
+            apply_picker_rgb_to_slot(mut s)
+            return .Redraw
+        }
+        if code == terminal.KEY_ENTER {
+            apply_picker_rgb_to_slot(mut s)
+            s.theme_picker_open = false
+            return .Redraw
+        }
+        return .Redraw
+    }
+
+    // Slot list navigation mode.
+    let n = theme_slot_count()
+    if is_ctrl(code, key, mods, 'n') || (code == terminal.KEY_DOWN && m == 0u8) || (code == 'j' && m == 0u8) {
+        s.theme_slot_selected = (s.theme_slot_selected + 1u64) % n
+        load_picker_from_slot(mut s, s.theme_slot_selected)
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'p') || (code == terminal.KEY_UP && m == 0u8) || (code == 'k' && m == 0u8) {
+        s.theme_slot_selected = (s.theme_slot_selected + n - 1u64) % n
+        load_picker_from_slot(mut s, s.theme_slot_selected)
+        return .Redraw
+    }
+    if code == terminal.KEY_ENTER || code == terminal.KEY_TAB || (m == 0u8 && (code == 'e' || code == 'E')) {
+        load_picker_from_slot(mut s, s.theme_slot_selected)
+        s.theme_picker_open = true
+        return .Redraw
+    }
+    .Redraw
+}
+
+priv fn pack_rgb(r: u8, g: u8, b: u8) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.from_raw(terminal.pack_color(terminal.rgb(r, g, b)))
+}
+
+priv fn slot_preview_fg(th: tui.Theme, ov: ThemeOverrides, tone: syntax.Tone, fallback: ui.tokens.PackedColor) -> ui.tokens.PackedColor {
+    match resolve_syntax_override(tone, ov, th.depth) {
+        .Some(st) => st.foreground,
+        .None => fallback,
+    }
+}
+
+priv fn draw_theme_preview_box(mut v: tui.View<Msg>, th: tui.Theme, ov: ThemeOverrides) {
+    let kw_fg = slot_preview_fg(th, ov, .Keyword, th.accent.foreground)
+    let ty_fg = slot_preview_fg(th, ov, .Type, th.warn.foreground)
+    let fn_fg = slot_preview_fg(th, ov, .Function, th.link.foreground)
+    let st_fg = slot_preview_fg(th, ov, .StringLit, th.ok.foreground)
+    let cm_fg = slot_preview_fg(th, ov, .Comment, th.faint.foreground)
+    let nm_fg = slot_preview_fg(th, ov, .Number, th.warn.foreground)
+    let op_fg = slot_preview_fg(th, ov, .Operator, th.quiet.foreground)
+    let add_fg = slot_preview_fg(th, ov, .Addition, th.ok.foreground)
+    let del_fg = slot_preview_fg(th, ov, .Deletion, th.danger.foreground)
+    let hl_bg = resolve_hl_line_bg(th, ov)
+
+    v.text("Preview", foreground: th.title.foreground, bold: true)
+    v.col(width: .Fill, height: .Hug, background: th.base, border: .Single, border_color: th.border) { mut v =>
+        v.row(width: .Fill, height: .fixed(1u16), background: th.base, gap: 0u8) { mut v =>
+            v.text(" 1 ", foreground: th.faint.foreground, background: th.sunken)
+            v.text("/// Live theme preview", foreground: cm_fg, italic: true)
+        }
+        v.row(width: .Fill, height: .fixed(1u16), background: th.base, gap: 0u8) { mut v =>
+            v.text(" 2 ", foreground: th.faint.foreground, background: th.sunken)
+            v.text("pub fn ", foreground: kw_fg, bold: true)
+            v.text("greet", foreground: fn_fg)
+            v.text("(", foreground: op_fg)
+            v.text("name", foreground: th.text.foreground)
+            v.text(": ", foreground: op_fg)
+            v.text("str", foreground: ty_fg)
+            v.text(") ", foreground: op_fg)
+            v.text("->", foreground: op_fg)
+            v.text(" u64 ", foreground: ty_fg)
+            v.text("{", foreground: op_fg)
+        }
+        v.row(width: .Fill, height: .fixed(1u16), background: hl_bg, gap: 0u8) { mut v =>
+            v.text(" 3+", foreground: add_fg, background: th.sunken)
+            v.text("    let ", foreground: kw_fg, bold: true, background: hl_bg)
+            v.text("msg ", foreground: th.text.foreground, background: hl_bg)
+            v.text("= ", foreground: op_fg, background: hl_bg)
+            v.text("\"hello\"", foreground: st_fg, background: hl_bg)
+        }
+        v.row(width: .Fill, height: .fixed(1u16), background: th.base, gap: 0u8) { mut v =>
+            v.text(" 4-", foreground: del_fg, background: th.sunken)
+            v.text("    42u64", foreground: nm_fg)
+            v.text(" // focused line above", foreground: cm_fg, italic: true)
+        }
+        v.row(width: .Fill, height: .fixed(1u16), background: th.raised, gap: 1u8, padding: .x(1u8)) { mut v =>
+            v.text("preview.blood", foreground: th.title.foreground, bold: true)
+            v.text("ok", foreground: th.ok.foreground)
+            v.text("warn", foreground: th.warn.foreground)
+            v.text("err", foreground: th.danger.foreground)
+            v.text("link", foreground: th.link.foreground)
+        }
+    }
+}
+
+priv fn picker_bar_str(val: u8, width: u64) -> str {
+    let filled = (val.to_u64() * width + 127u64) / 255u64
+    let buf = std.bytes.Bytes.with_capacity(width * 3u64)
+    for i in 0u64..width {
+        if i < filled {
+            buf.push_byte('#')
+        } else {
+            buf.push_byte('-')
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move buf)
+}
+
+priv fn draw_channel_row(mut v: tui.View<Msg>, th: tui.Theme, label: str, ch: u8, val: u8, active: bool, ch_color: ui.tokens.PackedColor) {
+    let row_bg = if active { th.selected } else { th.overlay }
+    let fg = if active { th.title.foreground } else { th.quiet.foreground }
+    let bar = picker_bar_str(val, 16u64)
+    v.indexed(ch.to_u64()) { mut v =>
+        v.row(width: .Fill, height: .fixed(1u16), background: row_bg, gap: 1u8) { mut v =>
+            v.text(label, foreground: fg, bold: active)
+            v.box_keyed("dec16", background: th.raised, hover_background: th.selected, padding: .x(0u8)) { mut v =>
+                v.on_click(Msg.StepThemeChannel { ch, delta: -16i16 })
+                v.text("<<", foreground: th.text.foreground)
+            }
+            v.box_keyed("dec1", background: th.raised, hover_background: th.selected, padding: .x(0u8)) { mut v =>
+                v.on_click(Msg.StepThemeChannel { ch, delta: -1i16 })
+                v.text("-", foreground: th.text.foreground)
+            }
+            v.box_keyed("bar", background: row_bg, hover_background: th.raised, padding: .x(0u8)) { mut v =>
+                v.on_click(Msg.StepThemeChannel { ch, delta: 0i16 })
+                v.text(bar, foreground: ch_color)
+            }
+            v.box_keyed("inc1", background: th.raised, hover_background: th.selected, padding: .x(0u8)) { mut v =>
+                v.on_click(Msg.StepThemeChannel { ch, delta: 1i16 })
+                v.text("+", foreground: th.text.foreground)
+            }
+            v.box_keyed("inc16", background: th.raised, hover_background: th.selected, padding: .x(0u8)) { mut v =>
+                v.on_click(Msg.StepThemeChannel { ch, delta: 16i16 })
+                v.text(">>", foreground: th.text.foreground)
+            }
+            v.text("${val}", foreground: fg)
+        }
+    }
+}
+
+priv fn draw_color_picker(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
+    let slot_name = theme_slot_key(s.theme_slot_selected)
+    let r = s.theme_picker_r
+    let g = s.theme_picker_g
+    let b = s.theme_picker_b
+    let swatch = pack_rgb(r, g, b)
+    let hex_str = format_rgb_hex(r, g, b)
+    let is_ov = get_color_override(s.theme_overrides, s.theme_slot_selected) is .Some(_)
+    let border_col = if s.theme_picker_open { th.border_focus } else { th.border }
+
+    v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+        v.text("Color Picker: ${slot_name}", foreground: th.title.foreground, bold: true)
+        v.text(if is_ov { "[override]" } else { "[inherited]" }, foreground: th.faint.foreground)
+    }
+    v.col(width: .Fill, height: .Hug, background: th.overlay, border: .Single, border_color: border_col, padding: .x(1u8)) { mut v =>
+        v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+            v.text("      ", background: swatch)
+            v.text(hex_str, foreground: th.text.foreground, bold: true)
+            v.box_keyed("btn_hex", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.OpenThemeHexEdit)
+                v.text("# Hex", foreground: th.accent.foreground)
+            }
+            v.box_keyed("btn_reset", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.ResetThemeSlot)
+                v.text("Reset", foreground: th.warn.foreground)
+            }
+        }
+        if s.theme_hex_editing {
+            v.row(width: .Fill, height: .fixed(1u16), gap: 0u8) { mut v =>
+                v.text("Hex: ", foreground: th.accent.foreground, bold: true)
+                tui.text_input_themed(mut v, "theme_hex_input", mut s.prompt_input, "#rrggbb", .{ width: .Fill, background: th.overlay })
+            }
+        } else {
+            draw_channel_row(mut v, th, "R", 0u8, r, s.theme_picker_open && s.theme_picker_channel == 0u8, pack_rgb(r, 40u8, 40u8))
+            draw_channel_row(mut v, th, "G", 1u8, g, s.theme_picker_open && s.theme_picker_channel == 1u8, pack_rgb(40u8, g, 40u8))
+            draw_channel_row(mut v, th, "B", 2u8, b, s.theme_picker_open && s.theme_picker_channel == 2u8, pack_rgb(60u8, 120u8, b))
+        }
+    }
+}
+
+/// Renders the `M-x select-theme` modal with theme list on the left and live preview on the right.
+/// Only the preview pane uses the highlighted theme; the editor behind stays on the active theme.
+pub fn draw_select_theme_modal(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16) {
+    let names = all_theme_names(s)
+    let total = names.len()
+    let modal_w: u16 = std.num.min<u16>(96u16, if vw > 4u16 { vw - 4u16 } else { vw })
+    let list_w: u16 = std.num.min<u16>(30u16, if modal_w > 34u16 { 28u16 } else { modal_w / 2u16 })
+    let max_rows: u64 = std.num.max<u64>(6u64, std.num.min<u64>(14u64, if vh > 8u16 { (vh - 8u16).to_u64() } else { 6u64 }))
+    let sel = if total == 0u64 { 0u64 } else if s.theme_list_selected >= total { total - 1u64 } else { s.theme_list_selected }
+    let win_start = if sel >= max_rows { sel + 1u64 - max_rows } else { 0u64 }
+    let win_end = std.num.min<u64>(total, win_start + max_rows)
+
+    let (pv_mode, pv_ov) = if sel < total {
+        resolve_theme_by_name(s, names[sel])
+    } else {
+        (s.theme_mode, s.theme_overrides.clone())
+    }
+    let pv_th = resolve_theme(pv_mode, pv_ov, th.depth)
+
+    v.overlay(
+        "select_theme",
+        width: .fixed(modal_w),
+        height: .Hug,
+        anchor: .TopCenter,
+        offset_y: if vh > 10u16 { 2i16 } else { 0i16 },
+        background: th.overlay,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .x(1u8),
+        backdrop: true,
+        trap_focus: true,
+    ) { mut v =>
+        v.on_backdrop_click(Msg.CancelThemeModal)
+        v.text("Select Theme (M-x select-theme)", foreground: th.title.foreground, bold: true)
+        v.divider(foreground: th.border, border: .Single)
+        v.row(width: .Fill, height: .fixed(max_rows.to_u16()), gap: 1u8) { mut v =>
+            v.col(width: .fixed(list_w), height: .Fill, background: th.overlay, clip: true) { mut v =>
+                for i in win_start..win_end {
+                    let is_sel = i == sel
+                    let bg = if is_sel { th.selected } else { th.overlay }
+                    let fg = if is_sel { th.title.foreground } else { th.text.foreground }
+                    let tag = if is_custom_theme_index(i) { " *" } else { "" }
+                    v.indexed(i) { mut v =>
+                        v.row_keyed("th_row", width: .Fill, height: .fixed(1u16), background: bg, hover_background: th.raised, gap: 0u8) { mut v =>
+                            v.on_click(Msg.SelectThemeRow { idx: i })
+                            v.text(if is_sel { "> " } else { "  " }, foreground: th.accent.foreground, bold: is_sel)
+                            v.text_with_suffix(names[i], tag, foreground: fg, bold: is_sel)
+                        }
+                    }
+                }
+            }
+            v.col(width: .Fill, height: .Fill, background: th.overlay, clip: true) { mut v =>
+                draw_theme_preview_box(mut v, pv_th, pv_ov)
+            }
+        }
+        v.divider(foreground: th.border, border: .Single)
+        v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+            v.box_keyed("btn_apply", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.ApplySelectedTheme)
+                v.text("Enter Apply", foreground: th.ok.foreground, bold: true)
+            }
+            v.box_keyed("btn_cust", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.CustomizeSelectedTheme)
+                v.text("c Customize", foreground: th.accent.foreground)
+            }
+            v.box_keyed("btn_new", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.NewThemeFromSelect)
+                v.text("n New", foreground: th.link.foreground)
+            }
+            v.box_keyed("btn_cancel", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.CancelThemeModal)
+                v.text("Esc Cancel", foreground: th.faint.foreground)
+            }
+        }
+    }
+}
+
+/// Renders the `M-x customize-theme` modal with slot list, live preview, and RGB/hex color picker.
+pub fn draw_customize_theme_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16) {
+    let modal_w: u16 = std.num.min<u16>(104u16, if vw > 4u16 { vw - 4u16 } else { vw })
+    let list_w: u16 = std.num.min<u16>(32u16, if modal_w > 40u16 { 30u16 } else { modal_w / 2u16 })
+    let body_rows: u64 = std.num.max<u64>(12u64, std.num.min<u64>(18u64, if vh > 7u16 { (vh - 7u16).to_u64() } else { 12u64 }))
+    let total = theme_slot_count()
+    let sel = if s.theme_slot_selected >= total { total - 1u64 } else { s.theme_slot_selected }
+    let win_start = if sel >= body_rows { sel + 1u64 - body_rows } else { 0u64 }
+    let win_end = std.num.min<u64>(total, win_start + body_rows)
+    let kind_label = if s.theme_draft_is_custom { "custom" } else { "built-in" }
+
+    v.overlay(
+        "customize_theme",
+        width: .fixed(modal_w),
+        height: .Hug,
+        anchor: .TopCenter,
+        offset_y: if vh > 14u16 { 1i16 } else { 0i16 },
+        background: th.overlay,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .x(1u8),
+        backdrop: true,
+        trap_focus: true,
+    ) { mut v =>
+        v.on_backdrop_click(Msg.CancelThemeModal)
+        v.text("Customize Theme: ${s.theme_draft_name} (${kind_label})", foreground: th.title.foreground, bold: true)
+        v.divider(foreground: th.border, border: .Single)
+        v.row(width: .Fill, height: .fixed(body_rows.to_u16()), gap: 1u8) { mut v =>
+            v.col(width: .fixed(list_w), height: .Fill, background: th.overlay, clip: true) { mut v =>
+                for i in win_start..win_end {
+                    let is_sel = i == sel
+                    let bg = if is_sel { th.selected } else { th.overlay }
+                    let fg = if is_sel { th.title.foreground } else { th.text.foreground }
+                    let (r, g, b) = resolve_slot_rgb(s.theme_mode, s.theme_overrides, i)
+                    let sw = pack_rgb(r, g, b)
+                    let key_name = theme_slot_key(i)
+                    let mark = if get_color_override(s.theme_overrides, i) is .Some(_) { "*" } else { " " }
+                    v.indexed(i) { mut v =>
+                        v.row_keyed("slot_row", width: .Fill, height: .fixed(1u16), background: bg, hover_background: th.raised, gap: 1u8) { mut v =>
+                            v.on_click(Msg.SelectThemeSlot { idx: i })
+                            v.text("  ", background: sw)
+                            v.text(mark, foreground: th.accent.foreground)
+                            v.text(key_name, foreground: fg, bold: is_sel)
+                        }
+                    }
+                }
+            }
+            v.col(width: .Fill, height: .Fill, background: th.overlay, clip: true, gap: 1u8) { mut v =>
+                draw_theme_preview_box(mut v, th, s.theme_overrides)
+                draw_color_picker(mut s, mut v, th)
+            }
+        }
+        v.divider(foreground: th.border, border: .Single)
+        v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+            v.box_keyed("btn_save", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.SaveCustomTheme)
+                v.text("s Save", foreground: th.ok.foreground, bold: true)
+            }
+            v.box_keyed("btn_cancel", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.CancelThemeModal)
+                v.text("C-g Cancel", foreground: th.faint.foreground)
+            }
+            v.text("Click slot or << - + >>  # hex  r reset", foreground: th.faint.foreground)
+        }
+    }
+}

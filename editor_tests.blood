@@ -454,9 +454,9 @@ test "M-x command palette fuzzy filters and executes commands and C-s C-r isearc
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
         assert !s.show_line_numbers
 
-        // M-x "tht" / "theme" -> toggle-theme
+        // M-x "toggle-theme" -> toggle-theme
         let _ = press_key(mut s, 'x', terminal.MOD_ALT)
-        type_ascii(mut s, "theme")
+        type_ascii(mut s, "toggle-theme")
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
         assert s.theme_mode is .Light
 
@@ -3065,5 +3065,105 @@ test "modified star buffers do not trigger quit confirmation" {
         assert s.has_dirty_buffer()
         assert s.execute_command(.Quit) is .Redraw
         assert s.overlay is .ConfirmQuit
+    }
+}
+
+test "select-theme new-theme and customize-theme with multiple custom themes and picker" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+        std.sys.Fs.make_dir_all("home")?
+        std.sys.write_text(
+            "home/.emax.json",
+            "{\"theme\":\"ocean\",\"fill_column\":88,\"themes\":{\"ocean\":{\"base_theme\":\"dark\",\"colors\":{\"base\":\"#0b1a24\",\"accent\":\"#38bdf8\"}},\"paper\":{\"base_theme\":\"solarized-light\",\"colors\":{\"base\":\"#fdf6e3\",\"text\":\"#3a352a\"}}}}",
+        )?
+
+        assert command_from_name("select-theme") is .Some(.SelectTheme)
+        assert command_from_name("new-theme") is .Some(.NewTheme)
+        assert command_from_name("customize-theme") is .Some(.CustomizeTheme)
+        assert command_from_id(51u32) is .Some(.SelectTheme)
+        assert command_from_id(52u32) is .Some(.NewTheme)
+        assert command_from_id(53u32) is .Some(.CustomizeTheme)
+
+        let s = EditorState.new()
+        s.set_config_path(.Some("home/.emax.json"))
+        assert s.load_config() is .None
+        assert s.active_theme_name == "ocean"
+        assert s.custom_themes.len() == 2u64
+        assert s.theme_overrides.base is .Some(.Rgb { r: 0x0bu8, g: 0x1au8, b: 0x24u8 })
+
+        // Render TestApp for select-theme modal with live preview
+        let app = tui.TestApp.new<Msg>(100u16, 28u16)
+        assert s.execute_command(.SelectTheme) is .Redraw
+        assert s.overlay is .SelectTheme
+        draw_and_audit(mut app, mut s, "select-theme")
+        assert app.contains("Select Theme")
+        assert app.contains("Preview")
+        assert app.contains("ocean")
+        assert app.contains("paper")
+
+        // Moving selection only previews in the preview pane; editor stays on "ocean"
+        let prev_sel = s.theme_list_selected
+        let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
+        assert s.theme_list_selected != prev_sel
+        assert s.active_theme_name == "ocean"
+        assert s.theme_mode is .Dark
+        let (pv_mode, _pv_ov) = resolve_theme_by_name(s, "paper")
+        assert pv_mode is .Light
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert s.active_theme_name == "ocean"
+        assert s.theme_mode is .Dark
+
+        // Selecting and pressing Enter persists "theme" to ~/.emax.json
+        assert s.execute_command(.SelectTheme) is .Redraw
+        let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .None
+        assert s.active_theme_name == "paper"
+
+        // Reload confirms persistence and preserves other fields
+        let s2 = EditorState.new()
+        s2.set_config_path(.Some("home/.emax.json"))
+        assert s2.load_config() is .None
+        assert s2.active_theme_name == "paper"
+        assert s2.fill_column == 88u64
+        assert s2.custom_themes.len() == 2u64
+
+        // M-x new-theme creates a 3rd custom theme and opens customize-theme
+        assert s2.execute_command(.NewTheme) is .Redraw
+        assert s2.overlay is .NewThemePrompt
+        type_ascii(mut s2, "sunset")
+        let _ = press_key(mut s2, terminal.KEY_ENTER, 0u8)
+        assert s2.overlay is .CustomizeTheme
+        assert s2.active_theme_name == "sunset"
+        assert s2.custom_themes.len() == 3u64
+
+        // Clicking a slot selects it and opens the color picker; clicking +/- steps RGB
+        assert s2.handle_msg(.SelectThemeSlot { idx: 0u64 }) is .Redraw
+        assert s2.theme_picker_open
+        draw_and_audit(mut app, mut s2, "customize-theme-picker")
+        assert app.contains("Color Picker: base")
+        assert app.contains("Preview")
+
+        // Edit via hex input (button click)
+        assert s2.handle_msg(.OpenThemeHexEdit) is .Redraw
+        assert s2.theme_hex_editing
+        s2.prompt_input.set_text("#123456")
+        let _ = press_key(mut s2, terminal.KEY_ENTER, 0u8)
+        assert !s2.theme_hex_editing
+        assert s2.theme_overrides.base is .Some(.Rgb { r: 0x12u8, g: 0x34u8, b: 0x56u8 })
+
+        // Adjust R channel via clickable >> button (+16) and save via button
+        assert s2.handle_msg(.StepThemeChannel { ch: 0u8, delta: 16i16 }) is .Redraw
+        assert s2.theme_picker_r == 0x22u8
+        assert s2.handle_msg(.SaveCustomTheme) is .Redraw
+        assert s2.overlay is .None
+
+        // Reload confirms all 3 custom themes and updated sunset color survived
+        let s3 = EditorState.new()
+        s3.set_config_path(.Some("home/.emax.json"))
+        assert s3.load_config() is .None
+        assert s3.active_theme_name == "sunset"
+        assert s3.custom_themes.len() == 3u64
+        assert s3.theme_overrides.base is .Some(.Rgb { r: 0x22u8, g: 0x34u8, b: 0x56u8 })
     }
 }

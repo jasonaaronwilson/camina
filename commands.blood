@@ -55,6 +55,9 @@ pub enum CommandId {
     ShellCommand,
     RenameBuffer,
     RenameUniquely,
+    SelectTheme,
+    NewTheme,
+    CustomizeTheme,
     ExecuteExtendedCommand,
     KeyboardQuit,
     ForwardChar,
@@ -79,7 +82,7 @@ pub enum CommandId {
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(51u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(54u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -131,6 +134,9 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 48u32, title: "shell-command", hint: "Run shell command asynchronously", shortcut: "M-!", group: "Tools" })
     cmds.push(tui.CommandSpec { id: 49u32, title: "rename-buffer", hint: "Rename the current buffer", shortcut: "", group: "Buffer" })
     cmds.push(tui.CommandSpec { id: 50u32, title: "rename-uniquely", hint: "Rename buffer to a unique name", shortcut: "", group: "Buffer" })
+    cmds.push(tui.CommandSpec { id: 51u32, title: "select-theme", hint: "Choose a theme with live preview", shortcut: "", group: "View" })
+    cmds.push(tui.CommandSpec { id: 52u32, title: "new-theme", hint: "Create a new custom named theme", shortcut: "", group: "View" })
+    cmds.push(tui.CommandSpec { id: 53u32, title: "customize-theme", hint: "Customize theme colors with picker and preview", shortcut: "", group: "View" })
     cmds
 }
 
@@ -188,6 +194,9 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         48u32 => .Some(.ShellCommand),
         49u32 => .Some(.RenameBuffer),
         50u32 => .Some(.RenameUniquely),
+        51u32 => .Some(.SelectTheme),
+        52u32 => .Some(.NewTheme),
+        53u32 => .Some(.CustomizeTheme),
         _ => .None,
     }
 }
@@ -247,6 +256,9 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "shell-command" => .Some(.ShellCommand),
         "rename-buffer" => .Some(.RenameBuffer),
         "rename-uniquely" => .Some(.RenameUniquely),
+        "select-theme" => .Some(.SelectTheme),
+        "new-theme" => .Some(.NewTheme),
+        "customize-theme" => .Some(.CustomizeTheme),
         "execute-extended-command" | "command-palette" => .Some(.ExecuteExtendedCommand),
         "keyboard-quit" => .Some(.KeyboardQuit),
         "forward-char" => .Some(.ForwardChar),

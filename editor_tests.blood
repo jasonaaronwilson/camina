@@ -3113,10 +3113,27 @@ test "select-theme new-theme and customize-theme with multiple custom themes and
         assert s.active_theme_name == "ocean"
         assert s.theme_mode is .Dark
 
-        // Selecting and pressing Enter persists "theme" to ~/.emax.json
+        // Pressing Enter asks before overwriting ~/.emax.json; 'n' applies for session only
         assert s.execute_command(.SelectTheme) is .Redraw
         let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .SelectTheme
+        assert s.theme_confirm_save
+        draw_and_audit(mut app, mut s, "select-theme-confirm")
+        assert app.contains("Save 'paper' to ~/.emax.json?")
+        let _ = press_key(mut s, 'n', 0u8)
+        assert s.overlay is .None
+        assert s.active_theme_name == "paper"
+        let s_check = EditorState.new()
+        s_check.set_config_path(.Some("home/.emax.json"))
+        assert s_check.load_config() is .None
+        assert s_check.active_theme_name == "ocean"
+
+        // Pressing Enter then 'y' persists "theme" to ~/.emax.json
+        assert s.execute_command(.SelectTheme) is .Redraw
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.theme_confirm_save
+        let _ = press_key(mut s, 'y', 0u8)
         assert s.overlay is .None
         assert s.active_theme_name == "paper"
 

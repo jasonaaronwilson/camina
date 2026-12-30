@@ -50,6 +50,7 @@ priv fn clear_theme_overlay(mut s: EditorState) {
     s.prompt_input.clear()
     s.theme_picker_open = false
     s.theme_hex_editing = false
+    s.theme_confirm_save = false
 }
 
 priv fn load_picker_from_slot(mut s: EditorState, slot_idx: u64) {
@@ -98,6 +99,7 @@ pub fn EditorState.open_select_theme(mut s: EditorState) {
             break
         }
     }
+    s.theme_confirm_save = false
     s.prefix = .None
     s.overlay = .SelectTheme
 }
@@ -190,19 +192,65 @@ pub fn resolve_theme_by_name(s: EditorState, raw_name: str) -> (ui.tokens.Theme,
     (s.theme_mode, s.theme_overrides.clone())
 }
 
+priv fn apply_selected_theme_finish(mut s: EditorState, chosen: str, save_to_config: bool) needs { std.sys.Fs } {
+    let _ = s.apply_theme_by_name(chosen)
+    clear_theme_overlay(mut s)
+    if save_to_config && (s.config_path is .Some(_)) {
+        match s.save_config_active_theme(chosen) {
+            .Some(err) => s.set_status(move err, true),
+            .None => s.set_status("Selected theme '${chosen}' (saved)", false),
+        }
+    } else {
+        s.set_status("Selected theme '${chosen}'", false)
+    }
+}
+
+priv fn confirm_or_apply_selected_theme(mut s: EditorState) needs { std.sys.Fs } {
+    let names = all_theme_names(s)
+    if s.theme_list_selected >= names.len() { return }
+    let chosen = names[s.theme_list_selected].clone()
+    if s.config_path is .Some(_) {
+        let same_as_saved = match s.saved_config_theme_name() {
+            .Some(saved) => lower_str_ascii(saved.trim()) == lower_str_ascii(chosen.trim()),
+            .None => false,
+        }
+        if !same_as_saved {
+            s.theme_confirm_save = true
+            return
+        }
+    }
+    apply_selected_theme_finish(mut s, chosen, false)
+}
+
 /// Handles keyboard events while `SelectTheme` modal is open.
 pub fn handle_select_theme_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
     let m = mod_bits(mods)
-    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
-        restore_saved_theme(mut s)
-        clear_theme_overlay(mut s)
-        s.set_status("Theme selection canceled", false)
-        return .Redraw
-    }
     let names = all_theme_names(s)
     let n = names.len()
     if n == 0u64 {
         clear_theme_overlay(mut s)
+        return .Redraw
+    }
+    if s.theme_confirm_save {
+        if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+            s.theme_confirm_save = false
+            return .Redraw
+        }
+        let chosen = names[s.theme_list_selected].clone()
+        if (m == 0u8 && (code == 'y' || code == 'Y')) || (code == terminal.KEY_ENTER && m == 0u8) {
+            apply_selected_theme_finish(mut s, chosen, true)
+            return .Redraw
+        }
+        if m == 0u8 && (code == 'n' || code == 'N') {
+            apply_selected_theme_finish(mut s, chosen, false)
+            return .Redraw
+        }
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        restore_saved_theme(mut s)
+        clear_theme_overlay(mut s)
+        s.set_status("Theme selection canceled", false)
         return .Redraw
     }
     if is_ctrl(code, key, mods, 'n') || (code == terminal.KEY_DOWN && m == 0u8) || (code == 'j' && m == 0u8) {
@@ -214,17 +262,7 @@ pub fn handle_select_theme_key(mut s: EditorState, code: u32, key: u32, mods: u8
         return .Redraw
     }
     if (code == terminal.KEY_ENTER || is_ctrl(code, key, mods, 'j')) && m <= terminal.MOD_CTRL {
-        let chosen = names[s.theme_list_selected].clone()
-        let _ = s.apply_theme_by_name(chosen)
-        clear_theme_overlay(mut s)
-        if s.config_path is .Some(_) {
-            match s.save_config_active_theme(chosen) {
-                .Some(err) => s.set_status(move err, true),
-                .None => s.set_status("Selected theme '${chosen}' (saved)", false),
-            }
-        } else {
-            s.set_status("Selected theme '${chosen}'", false)
-        }
+        confirm_or_apply_selected_theme(mut s)
         return .Redraw
     }
     if m == 0u8 && (code == 'c' || code == 'C') {
@@ -250,25 +288,31 @@ pub fn handle_theme_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.
                 let names = all_theme_names(s)
                 if idx < names.len() {
                     s.theme_list_selected = idx
+                    s.theme_confirm_save = false
                 }
             }
             .Redraw
         },
         .ApplySelectedTheme => {
             if s.overlay is .SelectTheme {
+                if s.theme_confirm_save {
+                    let names = all_theme_names(s)
+                    if s.theme_list_selected < names.len() {
+                        let chosen = names[s.theme_list_selected].clone()
+                        apply_selected_theme_finish(mut s, chosen, true)
+                    }
+                } else {
+                    confirm_or_apply_selected_theme(mut s)
+                }
+            }
+            .Redraw
+        },
+        .ApplySelectedThemeSessionOnly => {
+            if s.overlay is .SelectTheme {
                 let names = all_theme_names(s)
                 if s.theme_list_selected < names.len() {
                     let chosen = names[s.theme_list_selected].clone()
-                    let _ = s.apply_theme_by_name(chosen)
-                    clear_theme_overlay(mut s)
-                    if s.config_path is .Some(_) {
-                        match s.save_config_active_theme(chosen) {
-                            .Some(err) => s.set_status(move err, true),
-                            .None => s.set_status("Selected theme '${chosen}' (saved)", false),
-                        }
-                    } else {
-                        s.set_status("Selected theme '${chosen}'", false)
-                    }
+                    apply_selected_theme_finish(mut s, chosen, false)
                 }
             }
             .Redraw
@@ -344,6 +388,10 @@ pub fn handle_theme_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.
             .Redraw
         },
         .CancelThemeModal => {
+            if (s.overlay is .SelectTheme) && s.theme_confirm_save {
+                s.theme_confirm_save = false
+                return .Redraw
+            }
             if s.overlay is .SelectTheme | .CustomizeTheme {
                 restore_saved_theme(mut s)
                 clear_theme_overlay(mut s)
@@ -715,22 +763,41 @@ pub fn draw_select_theme_modal(s: EditorState, mut v: tui.View<Msg>, th: tui.The
             }
         }
         v.divider(foreground: th.border, border: .Single)
-        v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
-            v.box_keyed("btn_apply", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
-                v.on_click(Msg.ApplySelectedTheme)
-                v.text("Enter Apply", foreground: th.ok.foreground, bold: true)
+        if s.theme_confirm_save && sel < total {
+            let chosen_lbl = names[sel]
+            v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+                v.text("Save '${chosen_lbl}' to ~/.emax.json?", foreground: th.warn.foreground, bold: true)
+                v.box_keyed("btn_yes", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                    v.on_click(Msg.ApplySelectedTheme)
+                    v.text("y Save", foreground: th.ok.foreground, bold: true)
+                }
+                v.box_keyed("btn_no", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                    v.on_click(Msg.ApplySelectedThemeSessionOnly)
+                    v.text("n Session only", foreground: th.accent.foreground)
+                }
+                v.box_keyed("btn_back", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                    v.on_click(Msg.CancelThemeModal)
+                    v.text("Esc Back", foreground: th.faint.foreground)
+                }
             }
-            v.box_keyed("btn_cust", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
-                v.on_click(Msg.CustomizeSelectedTheme)
-                v.text("c Customize", foreground: th.accent.foreground)
-            }
-            v.box_keyed("btn_new", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
-                v.on_click(Msg.NewThemeFromSelect)
-                v.text("n New", foreground: th.link.foreground)
-            }
-            v.box_keyed("btn_cancel", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
-                v.on_click(Msg.CancelThemeModal)
-                v.text("Esc Cancel", foreground: th.faint.foreground)
+        } else {
+            v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+                v.box_keyed("btn_apply", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                    v.on_click(Msg.ApplySelectedTheme)
+                    v.text("Enter Apply", foreground: th.ok.foreground, bold: true)
+                }
+                v.box_keyed("btn_cust", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                    v.on_click(Msg.CustomizeSelectedTheme)
+                    v.text("c Customize", foreground: th.accent.foreground)
+                }
+                v.box_keyed("btn_new", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                    v.on_click(Msg.NewThemeFromSelect)
+                    v.text("n New", foreground: th.link.foreground)
+                }
+                v.box_keyed("btn_cancel", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                    v.on_click(Msg.CancelThemeModal)
+                    v.text("Esc Cancel", foreground: th.faint.foreground)
+                }
             }
         }
     }

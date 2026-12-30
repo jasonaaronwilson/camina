@@ -1279,6 +1279,20 @@ priv fn write_config_struct(path: str, cfg: EmaxConfig) -> Option<str> needs { s
     if ok { .None } else { .Some(move write_err) }
 }
 
+/// Returns the currently saved `"theme"` value in `s.config_path`, if present.
+pub fn EditorState.saved_config_theme_name(s: EditorState) -> Option<str> needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.config_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let .Some(p) = move p_opt else { return .None }
+    let cfg = read_existing_config_or_empty(p)
+    match move cfg.theme {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+}
+
 /// Persists `cfg.theme = theme_name` in `s.config_path`, preserving all other fields.
 pub fn EditorState.save_config_active_theme(s: EditorState, theme_name: str) -> Option<str> needs { std.sys.Fs } {
     let p_opt: Option<str> = match s.config_path {

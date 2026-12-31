@@ -1,0 +1,259 @@
+/// Avy-style jump-to-char, jump-to-word-start, and jump-to-line labeling.
+namespace emax
+
+/// Avy jump target mode.
+@derive(Copy, std.Eq, std.Show)
+pub enum AvyMode {
+    Char,
+    Word1,
+    Line,
+}
+
+/// One labeled jump target in the visible viewport.
+pub struct AvyCandidate {
+    pub byte_off: u64,
+    pub line: u64,
+    pub label: str,
+}
+
+/// Active avy jumping state.
+pub struct AvyState {
+    pub mode: AvyMode = .Char,
+    pub awaiting_char: bool = true,
+    pub target_cp: u32 = 0u32,
+    pub typed: str = "",
+    pub candidates: Vec<AvyCandidate> = [],
+}
+
+/// Creates a clean inactive `AvyState`.
+pub fn AvyState.empty() -> AvyState {
+    AvyState {
+        mode: .Char,
+        awaiting_char: true,
+        target_cp: 0u32,
+        typed: "",
+        candidates: [],
+    }
+}
+
+/// Result of pressing a label key during avy selection.
+@derive(Copy, std.Eq, std.Show)
+pub enum AvyStep {
+    NeedMore,
+    Jump { byte_off: u64, line: u64 },
+    NoMatch,
+}
+
+/// Home-row-first label alphabet used for prefix-free avy hints.
+priv const AVY_KEYS: str = "asdfghjklqwertyuiopzxcvbnm"
+
+priv fn avy_key_at(idx: u64) -> str {
+    let i = idx % AVY_KEYS.len()
+    AVY_KEYS[i..i + 1u64].clone()
+}
+
+priv fn is_avy_ascii_upper(cp: u32) -> bool {
+    cp >= 'A' && cp <= 'Z'
+}
+
+priv fn avy_lower_ascii_cp(cp: u32) -> u32 {
+    if is_avy_ascii_upper(cp) { cp + 32u32 } else { cp }
+}
+
+priv fn avy_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn avy_char_matches(line: str, pos: u64, target_cp: u32, case_sensitive: bool) -> bool {
+    let bs: [u8] = line
+    if pos >= bs.len() { return false }
+    if target_cp < 128u32 {
+        let b = bs[pos].to_u32()
+        if case_sensitive {
+            return b == target_cp
+        }
+        return avy_lower_ascii_cp(b) == avy_lower_ascii_cp(target_cp)
+    }
+    let next = std.text.next_grapheme(line, pos)
+    let want = std.text.with_capacity(4u64)
+    if std.text.Char.check(target_cp) is .Some(ch) {
+        want.push_char(ch)
+    } else {
+        return false
+    }
+    line[pos..next] == want
+}
+
+/// Assigns prefix-free 1- or 2-character labels to `candidates` (max 676).
+pub fn assign_avy_labels(mut candidates: Vec<AvyCandidate>) {
+    let n = candidates.len()
+    let k = AVY_KEYS.len()
+    if n == 0u64 { return }
+    if n <= k {
+        for i in 0u64..n {
+            candidates[i].label = avy_key_at(i)
+        }
+        return
+    }
+    let extra = n - k
+    let prefix_count = (extra + (k - 2u64)) / (k - 1u64)
+    let p = std.num.min<u64>(prefix_count, k)
+    let single_count = k - p
+    let idx = 0u64
+    for s in 0u64..single_count {
+        if idx >= n { return }
+        candidates[idx].label = avy_key_at(p + s)
+        idx += 1u64
+    }
+    for pi in 0u64..p {
+        let first = avy_key_at(pi)
+        for si in 0u64..k {
+            if idx >= n { return }
+            let lbl = std.text.with_capacity(2u64)
+            lbl.push(first)
+            lbl.push(avy_key_at(si))
+            candidates[idx].label = lbl
+            idx += 1u64
+        }
+    }
+}
+
+/// Collects labeled visible candidates for `mode` in the active buffer viewport.
+pub fn collect_avy_candidates(
+    mut buf: Buffer,
+    mode: AvyMode,
+    target_cp: u32,
+    view_w: u64,
+    view_h: u64,
+    tab_width: u64,
+    truncate_lines: bool,
+    wm: ui.tokens.WidthMethod,
+) -> Vec<AvyCandidate> {
+    let out = Vec.with_capacity<AvyCandidate>(32u64)
+    let total = buf.line_count()
+    let top = buf.scroll_y
+    if top >= total || view_h == 0u64 {
+        return out
+    }
+    let max_n = AVY_KEYS.len() * AVY_KEYS.len()
+    let case_sensitive = is_avy_ascii_upper(target_cp)
+    let scroll_x = if truncate_lines { buf.scroll_x } else { 0u64 }
+    let max_col = scroll_x + view_w
+    let rows_used = 0u64
+    let ln = top
+    while ln < total && rows_used < view_h && out.len() < max_n {
+        let (ls, le) = buf.line_bounds(ln)
+        if mode is .Line {
+            out.push(AvyCandidate { byte_off: ls, line: ln, label: "" })
+            rows_used += 1u64
+        } else {
+            let line_slice = buf.text_view()[ls..le]
+            let n = line_slice.len()
+            let has_tab = line_has_tab(line_slice)
+            let bs: [u8] = line_slice
+            let pos = 0u64
+            while pos < n && out.len() < max_n {
+                let is_cand = match mode {
+                    .Char => avy_char_matches(line_slice, pos, target_cp, case_sensitive),
+                    .Word1 => {
+                        let word_start = pos == 0u64 || !avy_is_word_byte(bs[pos - 1u64])
+                        word_start && avy_char_matches(line_slice, pos, target_cp, case_sensitive)
+                    },
+                    .Line => false,
+                }
+                if is_cand {
+                    let visible = if truncate_lines {
+                        let col = if has_tab {
+                            visual_col_with_tabs(line_slice, pos, tab_width, wm)
+                        } else {
+                            ui.tokens.str_width_range_with(line_slice, 0u64, pos, wm, 0u64)
+                        }
+                        col >= scroll_x && col < max_col
+                    } else {
+                        true
+                    }
+                    if visible {
+                        out.push(AvyCandidate { byte_off: ls + pos, line: ln, label: "" })
+                    }
+                }
+                let next = std.text.next_grapheme(line_slice, pos)
+                if next <= pos { break }
+                pos = next
+            }
+            if truncate_lines {
+                rows_used += 1u64
+            } else {
+                let disp = if has_tab { expand_tabs_line(line_slice.clone(), tab_width, wm) } else { line_slice.clone() }
+                let segs = wrap_line_segments(disp, view_w, wm)
+                rows_used += std.num.max<u64>(1u64, segs.len())
+            }
+        }
+        ln += 1u64
+    }
+    assign_avy_labels(mut out)
+    out
+}
+
+/// Returns the remaining label suffix if `label` starts with `typed`, else `None`.
+pub fn avy_label_suffix(label: str, typed: str) -> Option<str> {
+    let tlen = typed.len()
+    if tlen == 0u64 {
+        return .Some(label.clone())
+    }
+    if label.len() < tlen || !label.is_char_boundary(tlen) {
+        return .None
+    }
+    if label[0u64..tlen] == typed {
+        .Some(label[tlen..label.len()].clone())
+    } else {
+        .None
+    }
+}
+
+/// Collects active `(disp_byte_off, suffix_label)` hints on buffer line `ln`.
+pub fn collect_line_avy_hints(
+    avy: AvyState,
+    ln: u64,
+    ls: u64,
+    line_slice: str,
+    has_tab: bool,
+    tab_width: u64,
+    wm: ui.tokens.WidthMethod,
+) -> Vec<(u64, str)> {
+    let out = Vec.with_capacity<(u64, str)>(4u64)
+    for i in 0u64..avy.candidates.len() {
+        let c = avy.candidates[i]
+        if c.line == ln {
+            if avy_label_suffix(c.label, avy.typed) is .Some(suf) {
+                if suf.len() > 0u64 {
+                    let rel = if c.byte_off > ls { c.byte_off - ls } else { 0u64 }
+                    let disp_off = if has_tab { orig_byte_to_expanded(line_slice, rel, tab_width, wm) } else { rel }
+                    out.push((disp_off, suf))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Advances `avy` with one typed label character.
+pub fn AvyState.step_label(mut a: AvyState, cp: u32) -> AvyStep {
+    let ch = std.text.with_capacity(4u64)
+    if std.text.Char.check(avy_lower_ascii_cp(cp)) is .Some(c) {
+        ch.push_char(c)
+    } else {
+        return .NoMatch
+    }
+    a.typed.push(ch)
+    let has_prefix = false
+    for i in 0u64..a.candidates.len() {
+        let c = a.candidates[i]
+        if c.label == a.typed {
+            return .Jump { byte_off: c.byte_off, line: c.line }
+        }
+        if avy_label_suffix(c.label, a.typed) is .Some(_) {
+            has_prefix = true
+        }
+    }
+    if has_prefix { .NeedMore } else { .NoMatch }
+}

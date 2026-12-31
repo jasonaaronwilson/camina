@@ -265,6 +265,75 @@ priv fn resolve_pane_theme(
     (base_th.clone(), s.theme_overrides.clone())
 }
 
+priv fn draw_avy_editor_line(
+    mut v: tui.View<Msg>,
+    th: tui.Theme,
+    disp_line: str,
+    scroll_x: u64,
+    pane_w: u64,
+    wm: ui.tokens.WidthMethod,
+    hints: Vec<(u64, str)>,
+    row_bg: ui.tokens.PackedColor,
+) {
+    let dim_st = tui.Style { foreground: th.quiet.foreground, background: row_bg }
+    let single_st = tui.Style { foreground: th.base, background: th.danger.foreground, bold: true }
+    let prefix_st = tui.Style { foreground: th.base, background: th.warn.foreground, bold: true }
+    if disp_line.len() == 0u64 {
+        if hints.len() == 0u64 {
+            v.spacer(.Fill, .fixed(1u16))
+            return
+        }
+        v.rich(width: .Fill, height: .fixed(1u16), foreground: th.text.foreground, background: row_bg) { mut v =>
+            let lbl = hints[0].1
+            let st = if lbl.len() <= 1u64 { single_st } else { prefix_st }
+            v.span(lbl, st)
+        }
+        return
+    }
+    let (lead_spaces, byte_start, byte_end) = slice_line_horizontal(disp_line, scroll_x, pane_w, wm)
+    if byte_start >= byte_end {
+        if hints.len() == 0u64 {
+            v.spacer(.Fill, .fixed(1u16))
+            return
+        }
+        v.rich(width: .Fill, height: .fixed(1u16), foreground: th.text.foreground, background: row_bg) { mut v =>
+            let lbl = hints[0].1
+            let st = if lbl.len() <= 1u64 { single_st } else { prefix_st }
+            v.span(lbl, st)
+        }
+        return
+    }
+    v.rich(width: .Fill, height: .fixed(1u16), foreground: th.text.foreground, background: row_bg) { mut v =>
+        for _sp in 0..lead_spaces {
+            v.span(" ", dim_st)
+        }
+        let cur = byte_start
+        for hi in 0u64..hints.len() {
+            let (hoff, lbl) = hints[hi]
+            if hoff >= byte_start && hoff < byte_end && hoff >= cur {
+                if hoff > cur {
+                    v.span(disp_line[cur..hoff], dim_st)
+                }
+                let st = if lbl.len() <= 1u64 { single_st } else { prefix_st }
+                v.span(lbl, st)
+                let skip = hoff
+                let lbl_n = lbl.len()
+                let s_i = 0u64
+                while s_i < lbl_n && skip < byte_end {
+                    let next = std.text.next_grapheme(disp_line, skip)
+                    if next <= skip { break }
+                    skip = std.num.min<u64>(next, byte_end)
+                    s_i += 1u64
+                }
+                cur = skip
+            }
+        }
+        if cur < byte_end {
+            v.span(disp_line[cur..byte_end], dim_st)
+        }
+    }
+}
+
 priv fn draw_static_editor_line(
     mut v: tui.View<Msg>,
     th: tui.Theme,
@@ -508,6 +577,7 @@ priv fn draw_active_editor_pane(
     let use_syntax = !is_ansi && s.buffers[idx].major_mode.is_source() && win_end > win_start
     let depth = v.color_depth()
 
+    let show_avy = s.overlay is .AvyJump && !s.avy.awaiting_char
     let row_h: tui.Sizing = if fixed_height { .fixed(editor_h.to_u16()) } else { .Fill }
 
     let eff = s.effective_settings_for(idx)
@@ -612,7 +682,17 @@ priv fn draw_active_editor_pane(
                         v.row(width: .Fill, height: .fixed(1u16), background: row_bg) { mut v =>
                             draw_gutter_row_cell(mut v, th, gutter_ov, s.buffers[idx], show_ln, show_tilde, gutter_w, ln, si == 0u64, is_hl, row_g_bg, false)
                             let seg_pane_w = if has_cont && pane_w > 1u64 { pane_w - 1u64 } else { pane_w }
-                            if ln == caret_line && si == caret_seg_idx {
+                            if show_avy {
+                                let line_hints = collect_line_avy_hints(s.avy, ln, ls, line_slice, has_tab, tab_width, wm)
+                                let seg_hints = Vec.with_capacity<(u64, str)>(4u64)
+                                for hi in 0u64..line_hints.len() {
+                                    let (hoff, lbl) = line_hints[hi]
+                                    if hoff >= seg_lo && (hoff < seg_hi || (seg_hi == seg_lo && hoff == seg_lo)) {
+                                        seg_hints.push((hoff - seg_lo, lbl.clone()))
+                                    }
+                                }
+                                draw_avy_editor_line(mut v, th, seg_slice.clone(), 0u64, seg_pane_w, wm, seg_hints, row_bg)
+                            } else if ln == caret_line && si == caret_seg_idx {
                                 let rel_c_bytes = if disp_caret_off > seg_lo { disp_caret_off - seg_lo } else { 0u64 }
                                 let seg_caret_col = ui.tokens.str_width_range_with(seg_slice, 0u64, std.num.min<u64>(rel_c_bytes, seg_slice.len()), wm, 0u64)
                                 let opts = tui.InputOptions {
@@ -738,7 +818,13 @@ priv fn draw_active_editor_pane(
                         }
                         let sel_line = clamp_line_range(sel_opt, ls, le)
                         let search_line = clamp_line_range(search_opt, ls, le)
-                        if ln == caret_line {
+                        if show_avy {
+                            let has_tab = line_has_tab(line_slice)
+                            let disp_line = if has_tab { expand_tabs_line(line_slice.clone(), tab_width, wm) } else { line_slice.clone() }
+                            let line_hints = collect_line_avy_hints(s.avy, ln, ls, line_slice, has_tab, tab_width, wm)
+                            let row_bg = if ln == caret_line { hl_bg } else { th.base }
+                            draw_avy_editor_line(mut v, th, disp_line, scroll_x, pane_w, wm, line_hints, row_bg)
+                        } else if ln == caret_line {
                             let has_tab = line_has_tab(line_slice)
                             let disp_line = if has_tab { expand_tabs_line(line_slice.clone(), tab_width, wm) } else { line_slice.clone() }
                             let disp_caret_col = if has_tab {
@@ -1432,7 +1518,7 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
             .ExtCmdEdit => draw_ext_cmd_edit_modal(mut s, mut v, th, vw, vh),
             .TopMenu => draw_top_menu_overlay(s, mut v, th),
             .WriteFile | .GotoLine | .SetTabWidthPrompt | .SetFillColumnPrompt | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .RenameBuffer | .NewThemePrompt | .ISearch { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
-            .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmSaveThemeOnQuit | .ConfirmMakeDir => (),
+            .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmSaveThemeOnQuit | .ConfirmMakeDir | .AvyJump => (),
         }
     }
 }

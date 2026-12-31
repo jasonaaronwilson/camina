@@ -4215,3 +4215,116 @@ test "numbered tab bar and C-c 1..9 jump directly to MRU tab slots" {
         assert s.status_msg == "No tab 9"
     }
 }
+
+test "avy labels are prefix-free for more than 26 targets" {
+    let cands = Vec.with_capacity<AvyCandidate>(40u64)
+    for i in 0u64..40u64 {
+        cands.push(AvyCandidate { byte_off: i, line: 0u64, label: "" })
+    }
+    assign_avy_labels(mut cands)
+    assert cands.len() == 40u64
+    let saw_two = false
+    for i in 0u64..40u64 {
+        let li = cands[i].label.clone()
+        assert li.len() >= 1u64
+        if li.len() == 2u64 {
+            saw_two = true
+        }
+        for j in 0u64..40u64 {
+            if i != j {
+                let lj = cands[j].label.clone()
+                assert li != lj
+                if li.len() < lj.len() {
+                    assert avy_label_suffix(lj, li) is .None
+                }
+            }
+        }
+    }
+    assert saw_two
+}
+
+test "avy-goto-char, avy-goto-word-1, and avy-goto-line jump accurately and render labels" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 12u16
+        s.buffers[s.active] = Buffer.new(1u64, "avy.txt", .None, "alpha beta gamma\nfoo bar baz\nFoo qux\n")
+        s.buffers[s.active].caret = 0u64
+
+        // command_from_name resolves all avy commands
+        assert command_from_name("avy-goto-char") is .Some(.AvyGotoChar)
+        assert command_from_name("avy-goto-word-1") is .Some(.AvyGotoWord1)
+        assert command_from_name("avy-goto-line") is .Some(.AvyGotoLine)
+
+        // C-c j (avy-goto-char) for 'b': matches "beta" (6) and "bar" (21) and "baz" (25)
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'j', 0u8)
+        assert s.overlay is .AvyJump
+        assert s.avy.awaiting_char
+        let _ = press_key(mut s, 'b', 0u8)
+        assert !s.avy.awaiting_char
+        assert s.avy.candidates.len() == 3u64
+        assert s.avy.candidates[0].label == "a"
+        assert s.avy.candidates[1].label == "s"
+        assert s.avy.candidates[2].label == "d"
+
+        // Labels render directly in the buffer (including on the caret line!)
+        let app = tui.TestApp.new<Msg>(80u16, 12u16)
+        draw_and_audit(mut app, mut s, "avy-char")
+        let row1 = app.row(1u64)
+        assert std.text.contains(row1, "alpha aeta gamma")
+
+        // Jump to 3rd match ("baz") with 'd'
+        let _ = press_key(mut s, 'd', 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].caret == 25u64
+
+        // Single match jumps immediately ('q' only appears in "qux")
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'j', 0u8)
+        let _ = press_key(mut s, 'q', 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].caret == 33u64
+
+        // No match cancels cleanly ('v' does not appear in buffer)
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'j', 0u8)
+        let _ = press_key(mut s, 'v', 0u8)
+        assert s.overlay is .None
+        assert s.status_msg.contains("no matches")
+
+        // C-c w (avy-goto-word-1) for 'f' matches lowercase & uppercase word starts ("foo" and "Foo")
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'w', 0u8)
+        let _ = press_key(mut s, 'f', 0u8)
+        assert s.avy.candidates.len() == 2u64
+        let _ = press_key(mut s, 's', 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].caret == 29u64
+
+        // Case-sensitive uppercase 'F' matches only "Foo" and jumps immediately
+        s.buffers[s.active].caret = 0u64
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'w', 0u8)
+        let _ = press_key(mut s, 'F', terminal.MOD_SHIFT)
+        assert s.overlay is .None
+        assert s.buffers[s.active].caret == 29u64
+
+        // M-g l (avy-goto-line) jumps to line 2 ("foo bar baz" at byte 17)
+        let _ = press_key(mut s, 'g', terminal.MOD_ALT)
+        let _ = press_key(mut s, 'l', 0u8)
+        assert s.overlay is .AvyJump
+        assert !s.avy.awaiting_char
+        let _ = press_key(mut s, 's', 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].caret == 17u64
+
+        // C-c l also opens avy-goto-line and C-g cancels cleanly
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'l', 0u8)
+        assert s.overlay is .AvyJump
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert s.status_msg == "Quit"
+    }
+}

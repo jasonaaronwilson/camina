@@ -138,7 +138,7 @@ pub struct EditorState {
     pub file_buffer_dirs: Vec<str>,
     pub cwd_dir: Option<str> = .None,
     pub last_compile_cmd: str = "make -k",
-    pub last_grep_find_cmd: str = "find . -type f -exec grep --color=always -nH -e '' {} +",
+    pub last_grep_find_cmd: str = "rgrep --color=always -nH -e ",
     priv pending_mkdir_dir: str = "",
     priv pending_mkdir_save_path: Option<str> = .None,
     priv pending_mkdir_buf_idx: u64 = 0u64,

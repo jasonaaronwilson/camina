@@ -4060,3 +4060,41 @@ test "M-Backspace M-b M-f M-d work in CommandPalette and FindFile prompts" {
         assert s.prompt_input.text().ends_with("alpha/")
     }
 }
+
+test "M-/ dabbrev-expand cycles backward, forward, and across open buffers" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        let _ = s.buffers[s.active].insert_text("other_alpha other_beta")
+        s.create_named_buffer("main.txt")
+        let _ = s.buffers[s.active].insert_text("foo_first foo_second foo_first foo_ foo_third")
+        // Caret right after "foo_"
+        s.buffers[s.active].caret = 35u64
+
+        // First M-/ picks nearest backward match: foo_first
+        let _ = press_key(mut s, '/', terminal.MOD_ALT)
+        assert buffer_text_str(mut s.buffers[s.active]).contains("foo_first foo_third")
+        assert s.status_msg.contains("foo_first")
+
+        // Second M-/ cycles to foo_second (skipping duplicate foo_first)
+        let _ = press_key(mut s, '/', terminal.MOD_ALT)
+        assert buffer_text_str(mut s.buffers[s.active]).contains("foo_second foo_third")
+
+        // Third M-/ cycles forward to foo_third
+        let _ = press_key(mut s, '/', terminal.MOD_ALT)
+        assert buffer_text_str(mut s.buffers[s.active]).contains("foo_third foo_third")
+
+        // Fourth M-/ wraps back to foo_first
+        let _ = press_key(mut s, '/', terminal.MOD_ALT)
+        assert buffer_text_str(mut s.buffers[s.active]).contains("foo_first foo_third")
+
+        // Typing a space resets dabbrev state; cross-buffer completion expands "oth" -> "other_alpha"
+        type_ascii(mut s, " oth")
+        let _ = press_key(mut s, '/', terminal.MOD_ALT)
+        assert buffer_text_str(mut s.buffers[s.active]).contains("other_alpha")
+
+        // No match reports cleanly
+        type_ascii(mut s, " zzz_none")
+        let _ = press_key(mut s, '/', terminal.MOD_ALT)
+        assert s.status_msg.contains("No dynamic expansion")
+    }
+}

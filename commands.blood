@@ -101,11 +101,12 @@ pub enum CommandId {
     AutoFillMode,
     ToggleTruncateLines,
     DeleteIndentation,
+    DabbrevExpand,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(77u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(78u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -183,6 +184,7 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 74u32, title: "auto-fill-mode", hint: "Toggle automatic line wrapping at fill_column", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 75u32, title: "toggle-truncate-lines", hint: "Toggle soft-wrap continuation lines vs horizontal scroll", shortcut: "", group: "View" })
     cmds.push(tui.CommandSpec { id: 76u32, title: "delete-indentation", hint: "Join this line to previous line", shortcut: "M-^", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 77u32, title: "dabbrev-expand", hint: "Dynamic abbreviation expansion across open buffers", shortcut: "M-/", group: "Edit" })
     cmds
 }
 
@@ -266,6 +268,7 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         74u32 => .Some(.AutoFillMode),
         75u32 => .Some(.ToggleTruncateLines),
         76u32 => .Some(.DeleteIndentation),
+        77u32 => .Some(.DabbrevExpand),
         _ => .None,
     }
 }
@@ -371,6 +374,7 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "auto-fill-mode" | "toggle-auto-fill" => .Some(.AutoFillMode),
         "toggle-truncate-lines" | "truncate-lines" => .Some(.ToggleTruncateLines),
         "delete-indentation" | "join-line" => .Some(.DeleteIndentation),
+        "dabbrev-expand" => .Some(.DabbrevExpand),
         _ => .None,
     }
 }

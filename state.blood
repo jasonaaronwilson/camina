@@ -122,6 +122,17 @@ pub struct SplitLayout {
     pub bot_modeline_y: u64,
 }
 
+/// State tracking consecutive `M-/` (`dabbrev-expand`) completion cycling.
+pub struct DabbrevState {
+    pub active: bool = false,
+    pub buffer_id: u64 = 0u64,
+    pub word_start: u64 = 0u64,
+    pub last_end: u64 = 0u64,
+    pub prefix: str = "",
+    pub candidates: Vec<str> = [],
+    pub next_idx: u64 = 0u64,
+}
+
 /// Complete mutable state of the editor.
 pub struct EditorState {
     pub buffers: Vec<Buffer>,
@@ -202,6 +213,7 @@ pub struct EditorState {
     pub ext_cmds: Vec<ExtCmdEntry> = [],
     pub ext_cmd_selected: u64 = 0u64,
     pub ext_cmd_draft: ExtCmdDraft = ExtCmdDraft.empty(),
+    pub dabbrev: DabbrevState = DabbrevState {},
     priv last_git_cwd: Option<str> = .None,
     priv last_clipboard_sent: Option<str> = .None,
 }
@@ -2120,6 +2132,72 @@ pub fn EditorState.exit_hexl_mode_active(mut s: EditorState) {
     s.set_status("Origin buffer no longer open", true)
 }
 
+/// Expands the identifier prefix at point using words from the active and other open buffers (`M-/`).
+pub fn EditorState.dabbrev_expand_active(mut s: EditorState) {
+    if s.buffers[s.active].kind is .Hexl {
+        s.set_status("Buffer is read-only (hexl-mode)", false)
+        return
+    }
+    let active_id = s.buffers[s.active].id
+    let can_cycle = s.dabbrev.active
+        && s.dabbrev.buffer_id == active_id
+        && s.buffers[s.active].caret == s.dabbrev.last_end
+        && s.dabbrev.candidates.len() > 0u64
+    if can_cycle {
+        let idx = s.dabbrev.next_idx % s.dabbrev.candidates.len()
+        let cand = s.dabbrev.candidates[idx].clone()
+        let ws = s.dabbrev.word_start
+        let le = s.dabbrev.last_end
+        if apply_replace(mut s.buffers[s.active], ws, le, cand.clone()) {
+            let new_end = ws + cand.len()
+            s.buffers[s.active].caret = new_end
+            s.dabbrev.last_end = new_end
+            s.dabbrev.next_idx = (idx + 1u64) % s.dabbrev.candidates.len()
+            s.set_status("Dabbrev: ${cand} (${idx + 1u64}/${s.dabbrev.candidates.len()})", false)
+        }
+        return
+    }
+    s.dabbrev.active = false
+    let .Some((ws, we)) = s.buffers[s.active].dabbrev_prefix_range() else {
+        s.set_status("No abbreviation before point", false)
+        return
+    }
+    let tv = s.buffers[s.active].text_view()
+    let prefix = tv[ws..we].clone()
+    let cands = Vec.with_capacity<str>(16u64)
+    collect_dabbrev_in_text(tv, prefix, ws, we, mut cands)
+    for bi in 0u64..s.buffers.len() {
+        if bi == s.active { continue }
+        if s.buffers[bi].kind is .Image | .Hexl { continue }
+        let otv = s.buffers[bi].text_view()
+        collect_dabbrev_in_text(otv, prefix, 0u64, 0u64, mut cands)
+    }
+    if cands.len() == 0u64 {
+        s.set_status("No dynamic expansion for '${prefix}'", false)
+        return
+    }
+    let total = cands.len()
+    let chosen = cands[0u64].clone()
+    if apply_replace(mut s.buffers[s.active], ws, we, chosen.clone()) {
+        let new_end = ws + chosen.len()
+        s.buffers[s.active].caret = new_end
+        s.dabbrev = DabbrevState {
+            active: true,
+            buffer_id: active_id,
+            word_start: ws,
+            last_end: new_end,
+            prefix,
+            candidates: move cands,
+            next_idx: if total > 1u64 { 1u64 } else { 0u64 },
+        }
+        if total > 1u64 {
+            s.set_status("Dabbrev: ${chosen} (1/${total})", false)
+        } else {
+            s.set_status("Dabbrev: ${chosen}", false)
+        }
+    }
+}
+
 priv fn active_buffer_dir(s: EditorState) -> Option<str> {
     match s.buffers[s.active].path {
         .Some(p) => {
@@ -3129,6 +3207,13 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             s.last_was_kill = false
             .Redraw
         },
+        .DabbrevExpand => {
+            s.dabbrev_expand_active()
+            sync_other_pane_after_edit(mut s)
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            s.last_was_kill = false
+            .Redraw
+        },
     }
 }
 
@@ -3992,6 +4077,12 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         s.status_is_err = false
     } else if is_alt(code, key, mods, 'q') {
         s.fill_paragraph_active()
+    } else if is_alt(code, key, mods, '/') {
+        s.dabbrev_expand_active()
+        s.last_was_kill = false
+        sync_other_pane_after_edit(mut s)
+        s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+        return .Redraw
     } else if is_alt_caret(code, mods) {
         if s.buffers[s.active].kind is .Hexl {
             s.set_status("Buffer is read-only (hexl-mode)", false)
@@ -4132,6 +4223,7 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     }
 
     if !is_kill { s.last_was_kill = false }
+    s.dabbrev.active = false
     if handled {
         sync_other_pane_after_edit(mut s)
     }

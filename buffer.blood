@@ -1363,3 +1363,73 @@ pub fn Buffer.delete_indentation(mut b: Buffer) -> bool {
     b.goal_col = .None
     true
 }
+
+priv fn is_dabbrev_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Returns `(word_start, word_end)` of the identifier/word ending at or immediately before `caret`.
+pub fn Buffer.dabbrev_prefix_range(mut b: Buffer) -> Option<(u64, u64)> {
+    b.sync()
+    let bs: [u8] = b.cache
+    let end = clamp_char_offset(b.cache, b.caret)
+    if end == 0u64 { return .None }
+    let start = end
+    while start > 0u64 && is_dabbrev_word_byte(bs[start - 1u64]) {
+        start -= 1u64
+    }
+    if start == end { .None } else { .Some((start, end)) }
+}
+
+priv fn vec_contains_str(v: Vec<str>, needle: str) -> bool {
+    for i in 0u64..v.len() {
+        if v[i] == needle { return true }
+    }
+    false
+}
+
+priv fn push_dabbrev_if_match(text: str, ws: u64, we: u64, prefix: str, mut out: Vec<str>) {
+    let plen = prefix.len()
+    if we - ws <= plen { return }
+    if text[ws..(ws + plen)] != prefix { return }
+    let cand = text[ws..we].clone()
+    if !vec_contains_str(out, cand) {
+        out.push(move cand)
+    }
+}
+
+/// Scans `text` for words starting with `prefix` in Emacs `dabbrev-expand` order:
+/// backwards before `before_off`, then forwards from `after_off`.
+pub fn collect_dabbrev_in_text(text: str, prefix: str, before_off: u64, after_off: u64, mut out: Vec<str>) {
+    let bs: [u8] = text
+    let n = bs.len()
+    let lim = std.num.min<u64>(before_off, n)
+    // Scan backwards before cursor (nearest matches first).
+    let pos = lim
+    while pos > 0u64 {
+        while pos > 0u64 && !is_dabbrev_word_byte(bs[pos - 1u64]) {
+            pos -= 1u64
+        }
+        let we = pos
+        while pos > 0u64 && is_dabbrev_word_byte(bs[pos - 1u64]) {
+            pos -= 1u64
+        }
+        if we > pos {
+            push_dabbrev_if_match(text, pos, we, prefix, mut out)
+        }
+    }
+    // Scan forwards after cursor.
+    let fpos = std.num.min<u64>(after_off, n)
+    while fpos < n {
+        while fpos < n && !is_dabbrev_word_byte(bs[fpos]) {
+            fpos += 1u64
+        }
+        let ws = fpos
+        while fpos < n && is_dabbrev_word_byte(bs[fpos]) {
+            fpos += 1u64
+        }
+        if fpos > ws {
+            push_dabbrev_if_match(text, ws, fpos, prefix, mut out)
+        }
+    }
+}

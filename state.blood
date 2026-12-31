@@ -335,6 +335,11 @@ priv fn is_alt_lt(code: u32, mods: u8) -> bool {
     code == '<' && (m == terminal.MOD_ALT || m == (terminal.MOD_ALT | terminal.MOD_SHIFT))
 }
 
+priv fn is_alt_caret(code: u32, mods: u8) -> bool {
+    let m = mod_bits(mods)
+    code == '^' && (m == terminal.MOD_ALT || m == (terminal.MOD_ALT | terminal.MOD_SHIFT))
+}
+
 priv fn is_alt_gt(code: u32, mods: u8) -> bool {
     let m = mod_bits(mods)
     code == '>' && (m == terminal.MOD_ALT || m == (terminal.MOD_ALT | terminal.MOD_SHIFT))
@@ -3010,6 +3015,16 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             s.set_status(if next { "Truncate lines on (horizontal scroll)" } else { "Truncate lines off (soft wrap)" }, false)
             .Redraw
         },
+        .DeleteIndentation => {
+            if s.buffers[s.active].kind is .Hexl {
+                s.set_status("Buffer is read-only (hexl-mode)", false)
+            } else if s.buffers[s.active].delete_indentation() {
+                sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            }
+            s.last_was_kill = false
+            .Redraw
+        },
     }
 }
 
@@ -3868,6 +3883,12 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         s.status_is_err = false
     } else if is_alt(code, key, mods, 'q') {
         s.fill_paragraph_active()
+    } else if is_alt_caret(code, mods) {
+        if s.buffers[s.active].kind is .Hexl {
+            s.set_status("Buffer is read-only (hexl-mode)", false)
+        } else {
+            let _ = s.buffers[s.active].delete_indentation()
+        }
     } else if is_ctrl(code, key, mods, 's') {
         s.open_isearch(true)
         return .Redraw

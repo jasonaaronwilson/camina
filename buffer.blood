@@ -1319,3 +1319,47 @@ pub fn Buffer.yank_rectangle(mut b: Buffer, rect: Vec<str>, wm: ui.tokens.WidthM
     b.goal_col = .None
     true
 }
+
+/// Joins the current line to the previous line, collapsing surrounding whitespace (`M-^`).
+pub fn Buffer.delete_indentation(mut b: Buffer) -> bool {
+    b.sync()
+    let ln = b.line_of_offset(clamp_char_offset(b.cache, b.caret))
+    if ln == 0u64 {
+        return false
+    }
+    let (pls, ple) = b.line_bounds(ln - 1u64)
+    let (cls, cle) = b.line_bounds(ln)
+    let bs: [u8] = b.cache
+    // Trim trailing spaces/tabs from previous line
+    let left_end = ple
+    while left_end > pls && (bs[left_end - 1u64] == ' ' || bs[left_end - 1u64] == '\t') {
+        left_end -= 1u64
+    }
+    // Trim leading spaces/tabs from current line
+    let right_start = cls
+    while right_start < cle && (bs[right_start] == ' ' || bs[right_start] == '\t') {
+        right_start += 1u64
+    }
+    let prev_empty = left_end == pls
+    let cur_empty = right_start == cle
+    let need_space = if prev_empty || cur_empty {
+        false
+    } else {
+        let prev_ch = bs[left_end - 1u64]
+        let next_ch = bs[right_start]
+        if prev_ch == '(' || prev_ch == '[' || prev_ch == '{' {
+            false
+        } else if next_ch == ')' || next_ch == ']' || next_ch == '}' || next_ch == ',' || next_ch == ';' {
+            false
+        } else {
+            true
+        }
+    }
+    let repl = if need_space { " " } else { "" }
+    if !apply_replace(mut b, left_end, right_start, move repl) {
+        return false
+    }
+    b.caret = left_end
+    b.goal_col = .None
+    true
+}

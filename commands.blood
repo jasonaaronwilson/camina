@@ -100,11 +100,12 @@ pub enum CommandId {
     NewExternalCommand,
     AutoFillMode,
     ToggleTruncateLines,
+    DeleteIndentation,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(76u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(77u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -181,6 +182,7 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 73u32, title: "new-external-command", hint: "Create a new external command in ~/.emax.json", shortcut: "", group: "Tools" })
     cmds.push(tui.CommandSpec { id: 74u32, title: "auto-fill-mode", hint: "Toggle automatic line wrapping at fill_column", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 75u32, title: "toggle-truncate-lines", hint: "Toggle soft-wrap continuation lines vs horizontal scroll", shortcut: "", group: "View" })
+    cmds.push(tui.CommandSpec { id: 76u32, title: "delete-indentation", hint: "Join this line to previous line", shortcut: "M-^", group: "Edit" })
     cmds
 }
 
@@ -263,6 +265,7 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         73u32 => .Some(.NewExternalCommand),
         74u32 => .Some(.AutoFillMode),
         75u32 => .Some(.ToggleTruncateLines),
+        76u32 => .Some(.DeleteIndentation),
         _ => .None,
     }
 }
@@ -367,6 +370,7 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "new-external-command" => .Some(.NewExternalCommand),
         "auto-fill-mode" | "toggle-auto-fill" => .Some(.AutoFillMode),
         "toggle-truncate-lines" | "truncate-lines" => .Some(.ToggleTruncateLines),
+        "delete-indentation" | "join-line" => .Some(.DeleteIndentation),
         _ => .None,
     }
 }

@@ -4005,3 +4005,30 @@ test "continuation-line soft wrap, toggle-truncate-lines, and minor modes in mod
         assert s.status_msg.contains("trunc=on")
     }
 }
+
+test "M-^ delete-indentation joins lines cleanly with single undo" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        let _ = s.buffers[s.active].insert_text("hello   \n   world\nfoo(\n    bar\n    )\n")
+
+        // Join "   world" onto "hello   " -> "hello world", caret at the space
+        s.buffers[s.active].caret = s.buffers[s.active].line_starts[1u64] + 2u64
+        let _ = press_key(mut s, '^', terminal.MOD_ALT | terminal.MOD_SHIFT)
+        assert buffer_text_str(mut s.buffers[s.active]) == "hello world\nfoo(\n    bar\n    )\n"
+        assert s.buffers[s.active].caret == 5u64
+        assert s.buffers[s.active].undo()
+        assert buffer_text_str(mut s.buffers[s.active]) == "hello   \n   world\nfoo(\n    bar\n    )\n"
+
+        // No space after '(' and no space before ')'
+        s.buffers[s.active].caret = s.buffers[s.active].line_starts[3u64]
+        let _ = press_key(mut s, '^', terminal.MOD_ALT)
+        assert buffer_text_str(mut s.buffers[s.active]) == "hello   \n   world\nfoo(bar\n    )\n"
+        s.buffers[s.active].caret = s.buffers[s.active].line_starts[3u64]
+        let _ = s.execute_command(.DeleteIndentation)
+        assert buffer_text_str(mut s.buffers[s.active]) == "hello   \n   world\nfoo(bar)\n"
+
+        // Line 0 is a no-op
+        s.buffers[s.active].caret = 0u64
+        assert !s.buffers[s.active].delete_indentation()
+    }
+}

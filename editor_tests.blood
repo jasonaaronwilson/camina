@@ -3387,7 +3387,7 @@ test "top bar side panels, cascading menu, and MRU buffer tabs with overflow" {
         assert s.right_panel_open
         draw_and_audit(mut app, mut s, "topbar-panels")
         assert app.contains("Undo Tree")
-        assert app.contains("Right Panel")
+        assert app.contains("Kill Ring")
         assert s.handle_msg(.ToggleLeftPanel) is .Redraw
         assert s.handle_msg(.ToggleRightPanel) is .Redraw
 
@@ -4678,5 +4678,100 @@ test "cycle-identifier-case handles acronyms, preserves cursor, and is language-
         let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
         let _ = press_key(mut s, 'i', 0u8)
         assert s.buffers[s.active].text_view() == "parse_html_string"
+    }
+}
+
+test "browse-kill-ring stores last 20 cuts, filters live, renders in right panel, and inserts on Enter" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        assert command_from_name("browse-kill-ring") is .Some(.BrowseKillRing)
+        assert command_from_name("kill-ring") is .Some(.BrowseKillRing)
+
+        let s = EditorState.new()
+        s.viewport_cols = 100u16
+        s.viewport_rows = 24u16
+        s.buffers[s.active] = Buffer.new(1u64, "k.txt", .None, "first cut\nsecond cut\nthird cut\n")
+
+        // Record 3 distinct cuts (most recent ends up at index 0)
+        s.buffers[s.active].mark = .Some(0u64)
+        s.buffers[s.active].caret = 9u64
+        let _ = s.execute_command(.CopyRegion)
+        s.buffers[s.active].mark = .Some(10u64)
+        s.buffers[s.active].caret = 20u64
+        let _ = s.execute_command(.CopyRegion)
+        s.buffers[s.active].mark = .Some(21u64)
+        s.buffers[s.active].caret = 30u64
+        let _ = s.execute_command(.CopyRegion)
+        assert s.kill_history.len() == 3u64
+        assert s.kill_history[0] == "third cut"
+        assert s.kill_history[1] == "second cut"
+        assert s.kill_history[2] == "first cut"
+
+        // Open browse-kill-ring with M-y -> renders numbered list in right panel
+        let _ = press_key(mut s, 'y', terminal.MOD_ALT)
+        assert s.right_panel_open
+        assert s.overlay is .BrowseKillRing
+        let app = tui.TestApp.new<Msg>(100u16, 24u16)
+        draw_and_audit(mut app, mut s, "kill-ring")
+        let full_frame = std.text.with_capacity(2400u64)
+        for r in 0u64..24u64 {
+            full_frame.push(app.row(r))
+            full_frame.push("\n")
+        }
+        assert std.text.contains(full_frame, "Kill Ring")
+        assert std.text.contains(full_frame, "1.")
+        assert std.text.contains(full_frame, "third cut")
+        assert std.text.contains(full_frame, "first cut")
+
+        // Filter to "sec" and press Enter to insert "second cut"
+        type_ascii(mut s, "sec")
+        assert s.kill_filter == "sec"
+        s.create_named_buffer("dest.txt")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].text_view() == "second cut"
+
+        // Cap at 20 entries
+        let h = Vec.new<str>()
+        for i in 0u64..25u64 {
+            push_kill_history(mut h, "item-${i}", false)
+        }
+        assert h.len() == KILL_HISTORY_MAX
+        assert h[0] == "item-24"
+    }
+}
+
+test "smartscan M-n and M-p hop between exact whole-word occurrences with wraparound" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        assert command_from_name("smartscan-next") is .Some(.SmartscanNext)
+        assert command_from_name("smartscan-prev") is .Some(.SmartscanPrev)
+
+        let s = EditorState.new()
+        s.buffers[s.active] = Buffer.new(1u64, "scan.rs", .None, "let foo = 1;\nlet foobar = 2;\nlet x = foo + foo;\n")
+        s.buffers[s.active].caret = 5u64 // inside first `foo` (offset 4)
+
+        // M-n jumps to 2nd `foo` (offset 37), skipping `foobar`
+        let _ = press_key(mut s, 'n', terminal.MOD_ALT)
+        assert s.buffers[s.active].caret == 37u64
+        assert s.status_msg == "'foo' (2/3)"
+
+        // M-n jumps to 3rd `foo` (offset 43)
+        let _ = press_key(mut s, 'n', terminal.MOD_ALT)
+        assert s.buffers[s.active].caret == 43u64
+        assert s.status_msg == "'foo' (3/3)"
+
+        // M-n wraps to 1st `foo` (offset 4)
+        let _ = press_key(mut s, 'n', terminal.MOD_ALT)
+        assert s.buffers[s.active].caret == 4u64
+        assert s.status_msg == "'foo' (1/3) (wrapped)"
+
+        // M-p wraps back to 3rd `foo` (offset 43)
+        let _ = press_key(mut s, 'p', terminal.MOD_ALT)
+        assert s.buffers[s.active].caret == 43u64
+        assert s.status_msg == "'foo' (3/3) (wrapped)"
+
+        // M-p steps to 2nd `foo` (offset 37)
+        let _ = press_key(mut s, 'p', terminal.MOD_ALT)
+        assert s.buffers[s.active].caret == 37u64
+        assert s.status_msg == "'foo' (2/3)"
     }
 }

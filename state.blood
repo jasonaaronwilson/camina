@@ -35,6 +35,7 @@ pub enum Msg {
     OpenBufferOverflow,
     SubprocPoll,
     JumpUndoNode { node_id: u64 },
+    InsertKillEntry { idx: u64 },
 }
 
 /// Active Emacs key prefix state.
@@ -80,6 +81,7 @@ pub enum OverlayKind {
     ExtCmdEdit,
     AvyJump,
     RegisterKey { op: RegisterOp },
+    BrowseKillRing,
 }
 
 /// One recorded keyboard event inside an Emacs-style keyboard macro.
@@ -164,6 +166,9 @@ pub struct EditorState {
     priv pending_mkdir_buf_idx: u64 = 0u64,
     priv pending_mkdir_reopen_find: bool = false,
     pub kill_ring: str,
+    pub kill_history: Vec<str> = [],
+    pub kill_filter: str = "",
+    pub kill_selected: u64 = 0u64,
     pub killed_rectangle: Vec<str> = [],
     priv last_was_kill: bool,
     pub search_match: Option<(u64, u64)>,
@@ -2695,16 +2700,19 @@ priv fn sync_kill_ring_to_clipboard(mut s: EditorState) -> bool needs { Clipboar
 
 priv fn set_kill_ring_and_copy(mut s: EditorState, move text: str, mark_kill: bool) -> bool needs { Clipboard } {
     s.kill_ring = move text
+    push_kill_history(mut s.kill_history, s.kill_ring.clone(), false)
     s.last_was_kill = mark_kill
     sync_kill_ring_to_clipboard(mut s)
 }
 
 priv fn record_kill(mut s: EditorState, move text: str) needs { Clipboard } {
-    if s.last_was_kill {
+    let was_kill = s.last_was_kill
+    if was_kill {
         s.kill_ring.push(text)
     } else {
         s.kill_ring = move text
     }
+    push_kill_history(mut s.kill_history, s.kill_ring.clone(), was_kill)
     s.last_was_kill = true
     let _ = sync_kill_ring_to_clipboard(mut s)
 }
@@ -2719,6 +2727,7 @@ priv fn resolve_yank_text(mut s: EditorState) -> str needs { Clipboard } {
             }
             if external_changed || s.kill_ring.len() == 0u64 {
                 s.kill_ring = clip.clone()
+                push_kill_history(mut s.kill_history, clip.clone(), false)
                 s.last_clipboard_sent = .Some(clip.clone())
                 return clip
             }
@@ -2751,6 +2760,7 @@ pub fn EditorState.clipboard_paste_active(mut s: EditorState) needs { Clipboard 
     }
     let _ = s.buffers[s.active].insert_text(clip)
     s.kill_ring = clip.clone()
+    push_kill_history(mut s.kill_history, clip.clone(), false)
     s.last_clipboard_sent = .Some(clip)
     sync_other_pane_after_edit(mut s)
     let (ew, eh) = s.editor_dims()
@@ -3384,6 +3394,22 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             s.last_was_kill = false
             .Redraw
         },
+        .BrowseKillRing => {
+            open_browse_kill_ring(mut s)
+            .Redraw
+        },
+        .SmartscanNext => {
+            smartscan_jump(mut s, true)
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            s.last_was_kill = false
+            .Redraw
+        },
+        .SmartscanPrev => {
+            smartscan_jump(mut s, false)
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            s.last_was_kill = false
+            .Redraw
+        },
     }
 }
 
@@ -3937,12 +3963,87 @@ priv fn handle_register_key(mut s: EditorState, op: RegisterOp, code: u32, key: 
     .Redraw
 }
 
+priv fn open_browse_kill_ring(mut s: EditorState) {
+    s.prefix = .None
+    s.last_was_kill = false
+    s.right_panel_open = true
+    s.kill_filter = ""
+    s.kill_selected = 0u64
+    s.overlay = .BrowseKillRing
+    s.set_status("Kill Ring: type to filter, C-n/C-p move, Enter insert, C-g cancel", false)
+}
+
+priv fn insert_kill_history_idx(mut s: EditorState, idx: u64) {
+    if idx >= s.kill_history.len() { return }
+    if s.buffers[s.active].kind is .Hexl {
+        s.set_status("Buffer is read-only (hexl-mode)", false)
+        return
+    }
+    let txt = s.kill_history[idx].clone()
+    let _ = s.buffers[s.active].insert_text(txt)
+    sync_other_pane_after_edit(mut s)
+    let (ew, eh) = s.editor_dims()
+    s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+    s.last_was_kill = false
+    s.set_status("Inserted kill ring #${idx + 1u64}", false)
+}
+
+priv fn handle_browse_kill_ring_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action {
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        s.kill_filter = ""
+        cancel_all(mut s)
+        return .Redraw
+    }
+    let matches = filter_kill_history(s.kill_history, s.kill_filter)
+    let n = matches.len()
+    if is_return_key(code, key, mods) {
+        if n > 0u64 {
+            let sel = if s.kill_selected >= n { n - 1u64 } else { s.kill_selected }
+            let hi = matches[sel]
+            close_overlay(mut s)
+            s.kill_filter = ""
+            insert_kill_history_idx(mut s, hi)
+        } else {
+            close_overlay(mut s)
+            s.kill_filter = ""
+            s.set_status("No matching kill ring entry", false)
+        }
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'n') || (code == terminal.KEY_DOWN && mod_bits(mods) == 0u8) {
+        if n > 0u64 { s.kill_selected = (s.kill_selected + 1u64) % n }
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'p') || (code == terminal.KEY_UP && mod_bits(mods) == 0u8) {
+        if n > 0u64 { s.kill_selected = (s.kill_selected + n - 1u64) % n }
+        return .Redraw
+    }
+    if code == terminal.KEY_BACKSPACE && mod_bits(mods) == 0u8 {
+        if s.kill_filter.len() > 0u64 {
+            let fl = s.kill_filter.len()
+            let prev = std.text.prev_grapheme(s.kill_filter, fl)
+            s.kill_filter = s.kill_filter[0u64..prev].clone()
+            s.kill_selected = 0u64
+        }
+        return .Redraw
+    }
+    if is_printable_scalar(code, mods) {
+        s.kill_filter.push(std.text.from_scalar(code))
+        s.kill_selected = 0u64
+        return .Redraw
+    }
+    .Redraw
+}
+
 priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     if s.overlay is .AvyJump {
         return handle_avy_key(mut s, code, key, mods)
     }
     if s.overlay is .RegisterKey { op } {
         return handle_register_key(mut s, op, code, key, mods)
+    }
+    if s.overlay is .BrowseKillRing {
+        return handle_browse_kill_ring_key(mut s, code, key, mods)
     }
     if is_ctrl(code, key, mods, 'c') {
         s.set_status("Use C-x C-c to exit", false)
@@ -4304,7 +4405,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
         .ExtCmdList => return handle_ext_cmd_list_key(mut s, code, key, mods),
         .ExtCmdEdit => return handle_ext_cmd_edit_key(mut s, code, key, mods),
         .TopMenu => return handle_top_menu_key(mut s, code, key, mods),
-        .None | .AvyJump | .RegisterKey { .. } => .Redraw,
+        .None | .AvyJump | .RegisterKey { .. } | .BrowseKillRing => .Redraw,
     }
 }
 
@@ -4539,6 +4640,43 @@ priv fn toggle_iedit(mut s: EditorState) {
     s.set_status("iedit: ${count} occurrences (C-; or C-g to exit)", false)
 }
 
+priv fn smartscan_jump(mut s: EditorState, forward: bool) {
+    if s.buffers[s.active].kind is .Image | .Hexl {
+        s.set_status("smartscan not available in this buffer", false)
+        return
+    }
+    s.buffers[s.active].sync()
+    let caret = s.buffers[s.active].caret
+    let .Some((lo, hi)) = iedit_word_at(s.buffers[s.active].text_view().clone(), caret) else {
+        s.set_status("smartscan: no symbol at point", false)
+        return
+    }
+    let needle = s.buffers[s.active].text_view()[lo..hi].clone()
+    let occs = iedit_find_occurrences(s.buffers[s.active].text_view().clone(), needle, true)
+    let n = occs.len()
+    if n == 0u64 {
+        s.set_status("smartscan: no occurrences of '${needle}'", false)
+        return
+    }
+    if n == 1u64 {
+        s.set_status("smartscan: only occurrence of '${needle}'", false)
+        return
+    }
+    let cur = match iedit_find_active_idx(occs, caret) {
+        .Some(i) => i,
+        .None => 0u64,
+    }
+    let (next, wrapped) = if forward {
+        if cur + 1u64 >= n { (0u64, true) } else { (cur + 1u64, false) }
+    } else {
+        if cur == 0u64 { (n - 1u64, true) } else { (cur - 1u64, false) }
+    }
+    s.buffers[s.active].caret = occs[next].start
+    s.buffers[s.active].goal_col = .None
+    let wrap_note = if wrapped { " (wrapped)" } else { "" }
+    s.set_status("'${needle}' (${next + 1u64}/${n})${wrap_note}", false)
+}
+
 priv fn cycle_identifier_case_active(mut s: EditorState) {
     if s.buffers[s.active].kind is .Image | .Hexl {
         s.set_status("Buffer is read-only", false)
@@ -4690,6 +4828,13 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         return .Redraw
     } else if is_alt(code, key, mods, 'c') {
         cycle_identifier_case_active(mut s)
+    } else if is_alt(code, key, mods, 'y') {
+        open_browse_kill_ring(mut s)
+        return .Redraw
+    } else if is_alt(code, key, mods, 'n') {
+        smartscan_jump(mut s, true)
+    } else if is_alt(code, key, mods, 'p') {
+        smartscan_jump(mut s, false)
     } else if is_alt_caret(code, mods) {
         if s.buffers[s.active].kind is .Hexl {
             s.set_status("Buffer is read-only (hexl-mode)", false)
@@ -5101,6 +5246,14 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
                 s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
                 s.set_status("Undo tree: node #${node_id}", false)
             }
+            .Redraw
+        },
+        .InsertKillEntry { idx } => {
+            if s.overlay is .BrowseKillRing {
+                close_overlay(mut s)
+                s.kill_filter = ""
+            }
+            insert_kill_history_idx(mut s, idx)
             .Redraw
         },
         .ToggleRightPanel => { s.right_panel_open = !s.right_panel_open; .Redraw },

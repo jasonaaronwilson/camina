@@ -201,11 +201,11 @@ pub fn draw_top_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16
     }
 }
 
-/// Renders the left Undo Tree panel or collapsible right placeholder side panel.
+/// Renders the left Undo Tree panel or right Kill Ring history panel.
 pub fn draw_side_panel(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, is_left: bool, panel_w: u16) {
     if panel_w == 0u16 { return }
     let key = if is_left { "left_panel" } else { "right_panel" }
-    let title = if is_left { "Undo Tree" } else { "Right Panel" }
+    let title = if is_left { "Undo Tree" } else { "Kill Ring" }
     let close_msg = if is_left { Msg.ToggleLeftPanel } else { Msg.ToggleRightPanel }
     v.col_keyed(key, width: .fixed(panel_w), height: .Fill, background: th.raised, border: .Single, border_color: th.border, padding: .x(1u8), clip: true) { mut v =>
         v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
@@ -218,7 +218,39 @@ pub fn draw_side_panel(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, is_l
         }
         v.divider(foreground: th.border, border: .Single)
         if !is_left {
-            v.text("Empty panel", foreground: th.faint.foreground)
+            let browsing = s.overlay is .BrowseKillRing
+            if browsing || s.kill_filter.len() > 0u64 {
+                let q = if s.kill_filter.len() > 0u64 { s.kill_filter } else { "(type to filter)" }
+                let q_fg = if s.kill_filter.len() > 0u64 { th.accent.foreground } else { th.faint.foreground }
+                v.text_untrusted("/ ${q}", foreground: q_fg)
+            }
+            let matches = filter_kill_history(s.kill_history, s.kill_filter)
+            if matches.len() == 0u64 {
+                let msg = if s.kill_history.len() == 0u64 { "(kill ring empty)" } else { "(no matches)" }
+                v.text(msg, foreground: th.faint.foreground, italic: true)
+                return
+            }
+            let sel = if s.kill_selected >= matches.len() { matches.len() - 1u64 } else { s.kill_selected }
+            let avail = if s.viewport_rows > 7u16 { (s.viewport_rows - 7u16).to_u64() } else { 4u64 }
+            let cap = std.num.min<u64>(matches.len(), avail)
+            let start = if sel >= cap { sel + 1u64 - cap } else { 0u64 }
+            let end = std.num.min<u64>(matches.len(), start + cap)
+            let max_prev = if panel_w > 8u16 { (panel_w - 8u16).to_u64() } else { 10u64 }
+            for ri in start..end {
+                let hi = matches[ri]
+                let is_sel = browsing && ri == sel
+                let row_bg = if is_sel { th.selected } else { th.raised }
+                let num_fg = if is_sel { th.accent.foreground } else { th.faint.foreground }
+                let txt_fg = if is_sel { th.text.foreground } else { th.quiet.foreground }
+                let prev = format_kill_preview(s.kill_history[hi], max_prev)
+                v.indexed(hi) { mut v =>
+                    v.row_keyed("kr_row", width: .Fill, height: .fixed(1u16), background: row_bg, hover_background: th.selected, gap: 1u8) { mut v =>
+                        v.on_click(Msg.InsertKillEntry { idx: hi })
+                        v.text("${hi + 1u64}.", foreground: num_fg, background: row_bg, bold: is_sel)
+                        v.text_untrusted(prev, foreground: txt_fg, background: row_bg, bold: is_sel)
+                    }
+                }
+            }
             return
         }
         let tree = s.buffers[s.active].undo_tree

@@ -117,11 +117,14 @@ pub enum CommandId {
     JumpToRegister,
     ListRegisters,
     CycleIdentifierCase,
+    BrowseKillRing,
+    SmartscanNext,
+    SmartscanPrev,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(93u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(96u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -215,6 +218,9 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 90u32, title: "jump-to-register", hint: "Jump to file position stored in a register", shortcut: "C-x r j", group: "Register" })
     cmds.push(tui.CommandSpec { id: 91u32, title: "list-registers", hint: "List occupied registers in a buffer", shortcut: "C-x r l", group: "Register" })
     cmds.push(tui.CommandSpec { id: 92u32, title: "cycle-identifier-case", hint: "Cycle identifier style (snake/SCREAMING/camel/Pascal/kebab)", shortcut: "M-c / C-c i", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 93u32, title: "browse-kill-ring", hint: "Search and insert from last 20 cuts in the right panel", shortcut: "M-y", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 94u32, title: "smartscan-next", hint: "Jump to next exact occurrence of symbol at point", shortcut: "M-n", group: "Navigation" })
+    cmds.push(tui.CommandSpec { id: 95u32, title: "smartscan-prev", hint: "Jump to previous exact occurrence of symbol at point", shortcut: "M-p", group: "Navigation" })
     cmds
 }
 
@@ -314,6 +320,9 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         90u32 => .Some(.JumpToRegister),
         91u32 => .Some(.ListRegisters),
         92u32 => .Some(.CycleIdentifierCase),
+        93u32 => .Some(.BrowseKillRing),
+        94u32 => .Some(.SmartscanNext),
+        95u32 => .Some(.SmartscanPrev),
         _ => .None,
     }
 }
@@ -435,6 +444,9 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "jump-to-register" => .Some(.JumpToRegister),
         "list-registers" => .Some(.ListRegisters),
         "cycle-identifier-case" | "cycle-case" => .Some(.CycleIdentifierCase),
+        "browse-kill-ring" | "kill-ring" => .Some(.BrowseKillRing),
+        "smartscan-next" | "symbol-next" => .Some(.SmartscanNext),
+        "smartscan-prev" | "symbol-prev" => .Some(.SmartscanPrev),
         _ => .None,
     }
 }

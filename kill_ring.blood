@@ -1,0 +1,89 @@
+/// Kill ring history (last 20 cuts/copies) with live search and preview formatting.
+namespace emax
+
+/// Maximum number of entries retained in the visual kill ring history.
+pub const KILL_HISTORY_MAX: u64 = 20u64
+
+/// Inserts `entry` at the front of `hist` (or replaces index 0 when `replace_top` is true).
+/// Deduplicates consecutive identical entries and caps length at `KILL_HISTORY_MAX`.
+pub fn push_kill_history(mut hist: Vec<str>, entry: str, replace_top: bool) {
+    if entry.len() == 0u64 { return }
+    if replace_top && hist.len() > 0u64 {
+        hist[0] = entry.clone()
+        return
+    }
+    if hist.len() > 0u64 && hist[0] == entry {
+        return
+    }
+    let next = Vec.with_capacity<str>(std.num.min<u64>(hist.len() + 1u64, KILL_HISTORY_MAX))
+    next.push(entry.clone())
+    for i in 0u64..hist.len() {
+        if next.len() >= KILL_HISTORY_MAX { break }
+        if hist[i] != entry {
+            next.push(hist[i].clone())
+        }
+    }
+    hist.clear()
+    for i in 0u64..next.len() {
+        hist.push(next[i].clone())
+    }
+}
+
+priv fn kill_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn kill_contains_ci(hay: str, needle: str) -> bool {
+    let qn = needle.len()
+    if qn == 0u64 { return true }
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hn = hb.len()
+    if qn > hn { return false }
+    let limit = hn - qn
+    for i in 0u64..(limit + 1u64) {
+        let ok = true
+        for k in 0u64..qn {
+            if kill_lower_byte(hb[i + k]) != kill_lower_byte(nb[k]) {
+                ok = false
+                break
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+/// Returns indices into `hist` matching `query` (ASCII case-insensitive substring).
+pub fn filter_kill_history(hist: Vec<str>, query: str) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(hist.len())
+    for i in 0u64..hist.len() {
+        if kill_contains_ci(hist[i], query) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Formats a single-line preview of a kill ring entry (newlines shown as `↵`).
+pub fn format_kill_preview(text: str, max_bytes: u64) -> str {
+    let bs: [u8] = text
+    let n = std.num.min<u64>(bs.len(), max_bytes)
+    let out = std.text.with_capacity(n + 8u64)
+    for i in 0u64..n {
+        let b = bs[i]
+        if b == '\n' {
+            out.push("↵")
+        } else if b == '\r' {
+            continue
+        } else if b == '\t' {
+            out.push_byte(' ')
+        } else if b >= 32u8 && b < 127u8 {
+            out.push_byte(b)
+        }
+    }
+    if bs.len() > max_bytes {
+        out.push("…")
+    }
+    out
+}

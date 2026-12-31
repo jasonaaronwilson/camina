@@ -1,0 +1,75 @@
+/// Hex dump formatter for `M-x hexl-mode`, matching classic GNU Emacs 16-byte-per-line layout.
+namespace emax
+
+priv fn hexl_nibble_char(v: u8) -> u8 {
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn push_hex_u32_addr(mut out: str, addr: u64) {
+    let shift = 28u64
+    loop (i: u64 = 0u64) {
+        let nib = ((addr >> (shift - i * 4u64)) & 0x0fu64).to_u8()
+        out.push_byte(hexl_nibble_char(nib))
+        if i == 7u64 { break }
+        continue(i + 1u64)
+    }
+}
+
+priv fn push_hex_byte(mut out: str, b: u8) {
+    out.push_byte(hexl_nibble_char((b >> 4u8) & 0x0fu8))
+    out.push_byte(hexl_nibble_char(b & 0x0fu8))
+}
+
+/// Formats one 16-byte `hexl-mode` row starting at byte offset `offset`.
+pub fn format_hexl_line(bytes: [u8], offset: u64) -> str {
+    let n = bytes.len()
+    let end = std.num.min<u64>(offset + 16u64, n)
+    let out = std.text.with_capacity(72u64)
+    push_hex_u32_addr(mut out, offset)
+    out.push(": ")
+
+    // 8 groups of 2 bytes (4 hex digits each), separated by single spaces.
+    for g in 0u64..8u64 {
+        if g > 0u64 { out.push_byte(' ') }
+        let i0 = offset + g * 2u64
+        let i1 = i0 + 1u64
+        if i0 < end {
+            push_hex_byte(mut out, bytes[i0])
+        } else {
+            out.push("  ")
+        }
+        if i1 < end {
+            push_hex_byte(mut out, bytes[i1])
+        } else {
+            out.push("  ")
+        }
+    }
+
+    out.push("  ")
+    for i in offset..end {
+        let b = bytes[i]
+        if b >= 0x20u8 && b <= 0x7eu8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte('.')
+        }
+    }
+    out
+}
+
+/// Formats `bytes` as a complete Emacs `hexl-mode` dump (16 bytes per line).
+pub fn format_hexl_dump(bytes: [u8]) -> str {
+    let n = bytes.len()
+    if n == 0u64 {
+        return ""
+    }
+    let lines = (n + 15u64) / 16u64
+    let out = std.text.with_capacity(lines * 69u64)
+    let off = 0u64
+    while off < n {
+        if off > 0u64 { out.push_byte('\n') }
+        out.push(format_hexl_line(bytes, off))
+        off += 16u64
+    }
+    out
+}

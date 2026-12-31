@@ -1917,6 +1917,83 @@ pub fn EditorState.show_mode_settings(mut s: EditorState) {
     s.set_status("${mode_name}: tab=${eff.tab_width} (${tab_kind}) fill=${eff.fill_column} tws=${tws_s} ln=${ln_s} hl=${hl_s} theme=${theme_s}", false)
 }
 
+/// Opens a read-only `hexl-mode` hex dump buffer for the active buffer or file on disk.
+/// If already viewing a `.Hexl` buffer, exits back to its origin buffer.
+pub fn EditorState.open_hexl_mode_active(mut s: EditorState) needs { std.sys.Fs } {
+    if s.buffers[s.active].kind is .Hexl {
+        s.exit_hexl_mode_active()
+        return
+    }
+    let origin_id = s.buffers[s.active].id
+    let origin_name = s.buffers[s.active].name.clone()
+    let origin_path: Option<str> = match s.buffers[s.active].path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let dump = ""
+    let read_from_file = false
+    if origin_path is .Some(p) {
+        let exists = try {
+            std.sys.Fs.exists(p)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if exists {
+            let raw_opt: Option<std.Vec<u8>> = try {
+                .Some(std.sys.Fs.read(p)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if raw_opt is .Some(raw_bytes) {
+                dump = format_hexl_dump(raw_bytes.view_of())
+                read_from_file = true
+            }
+        }
+    }
+    if !read_from_file {
+        let text_bytes: [u8] = s.buffers[s.active].text_view()
+        dump = format_hexl_dump(text_bytes)
+    }
+    let hexl_name = "*hexl: ${origin_name}*"
+    if find_buffer_by_name(s.buffers, hexl_name) is .Some(existing) {
+        s.buffers[existing] = Buffer.new(s.buffers[existing].id, hexl_name, .None, move dump)
+        s.buffers[existing].kind = .Hexl
+        s.buffers[existing].hexl_origin_id = .Some(origin_id)
+        s.switch_to_index(existing)
+    } else {
+        let id = alloc_buffer_id(mut s)
+        let buf = Buffer.new(id, hexl_name, .None, move dump)
+        buf.kind = .Hexl
+        buf.hexl_origin_id = .Some(origin_id)
+        s.prev_buffer_id = origin_id
+        s.touch_buffer_mru(origin_id)
+        s.buffers.push(move buf)
+        s.active = s.buffers.len() - 1u64
+        s.touch_buffer_mru(id)
+    }
+    s.search_match = .None
+    s.last_was_kill = false
+    s.set_status("Hexl mode (read-only) — M-x hexl-mode-exit to return", false)
+}
+
+/// Exits a read-only `hexl-mode` buffer and returns to its origin buffer if still open.
+pub fn EditorState.exit_hexl_mode_active(mut s: EditorState) {
+    if !(s.buffers[s.active].kind is .Hexl) {
+        s.set_status("Not in hexl-mode", false)
+        return
+    }
+    let origin_opt = s.buffers[s.active].hexl_origin_id
+    if origin_opt is .Some(oid) {
+        if find_buffer_by_id(s.buffers, oid) is .Some(oi) {
+            s.switch_to_index(oi)
+            let nm = s.buffers[oi].name.clone()
+            s.set_status("Returned to ${nm}", false)
+            return
+        }
+    }
+    s.set_status("Origin buffer no longer open", true)
+}
+
 priv fn active_buffer_dir(s: EditorState) -> Option<str> {
     match s.buffers[s.active].path {
         .Some(p) => {
@@ -2867,6 +2944,14 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
                 s.set_status("No mark set", false)
             }
             s.last_was_kill = false
+            .Redraw
+        },
+        .HexlMode => {
+            s.open_hexl_mode_active()
+            .Redraw
+        },
+        .HexlExit => {
+            s.exit_hexl_mode_active()
             .Redraw
         },
     }
@@ -3820,18 +3905,29 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
                     s.set_status("No file:line location on this line", false)
                 }
             },
+            .Hexl => {
+                s.set_status("Buffer is read-only (hexl-mode)", false)
+            },
             _ => {
                 let _ = s.buffers[s.active].insert_text("\n")
             },
         }
     } else if code == terminal.KEY_TAB && m == 0u8 {
-        let eff = s.effective_settings_for(s.active)
-        let _ = s.buffers[s.active].insert_text(tab_insert_text(eff.tab_width, eff.indent_with_tabs))
+        if s.buffers[s.active].kind is .Hexl {
+            s.set_status("Buffer is read-only (hexl-mode)", false)
+        } else {
+            let eff = s.effective_settings_for(s.active)
+            let _ = s.buffers[s.active].insert_text(tab_insert_text(eff.tab_width, eff.indent_with_tabs))
+        }
     } else if is_printable_scalar(code, mods) {
-        let ch = std.text.from_scalar(code)
-        let _ = s.buffers[s.active].insert_text(ch)
-        s.status_msg = ""
-        s.status_is_err = false
+        if s.buffers[s.active].kind is .Hexl {
+            s.set_status("Buffer is read-only (hexl-mode)", false)
+        } else {
+            let ch = std.text.from_scalar(code)
+            let _ = s.buffers[s.active].insert_text(ch)
+            s.status_msg = ""
+            s.status_is_err = false
+        }
     } else {
         handled = false
     }

@@ -15,6 +15,7 @@ pub enum BufferKind {
     GrepFind,
     ShellCommand,
     Image,
+    Hexl,
 }
 
 /// One open text buffer backed by `ui.doc.Document`.
@@ -49,6 +50,7 @@ pub struct Buffer {
     pub process_running: bool = false,
     pub process_exit_code: Option<i32> = .None,
     pub image_meta: Option<ImageMeta> = .None,
+    pub hexl_origin_id: Option<u64> = .None,
     pub local_mode_overrides: ModeOverrides = ModeOverrides.empty(),
 }
 

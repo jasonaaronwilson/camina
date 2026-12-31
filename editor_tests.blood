@@ -3751,3 +3751,47 @@ test "rectangle commands: copy, kill, yank, clear, open, delete via C-x r" {
         assert buffer_text_str(mut s.buffers[s.active]) == "abcd\nefgh\nijabkl\n  ef"
     }
 }
+
+test "hexl-mode formats hex dumps, opens read-only view, and exits back" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+        let empty_bs: [u8] = ""
+        assert format_hexl_dump(empty_bs) == ""
+        let sample_bs: [u8] = "Hello, World!\n\x00A"
+        assert format_hexl_dump(sample_bs) == "00000000: 4865 6c6c 6f2c 2057 6f72 6c64 210a 0041  Hello, World!..A"
+
+        let s = EditorState.new()
+        let _ = s.buffers[s.active].insert_text("hi\nthere")
+        let origin_name = s.buffers[s.active].name.clone()
+        let _ = s.execute_command(.HexlMode)
+        assert s.buffers[s.active].kind is .Hexl
+        assert s.buffers[s.active].name == "*hexl: ${origin_name}*"
+        assert buffer_text_str(mut s.buffers[s.active]) == "00000000: 6869 0a74 6865 7265                      hi.there"
+
+        // Modeline shows read-only %%- indicator
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "hexl-mode-view")
+        assert app.contains("%%-")
+
+        // Typing is refused in read-only hexl buffer
+        let before = buffer_text_str(mut s.buffers[s.active])
+        type_ascii(mut s, "abc")
+        assert buffer_text_str(mut s.buffers[s.active]) == before
+
+        // Exiting returns to the origin buffer
+        let _ = s.execute_command(.HexlExit)
+        assert s.buffers[s.active].name == origin_name
+        assert !(s.buffers[s.active].kind is .Hexl)
+
+        // Binary file on disk displays raw bytes
+        let raw_bin = std.Vec.new<u8>()
+        raw_bin.push(0x89u8)
+        raw_bin.push(0x50u8)
+        raw_bin.push(0x4eu8)
+        raw_bin.push(0x47u8)
+        std.sys.Fs.write("sample.bin", raw_bin)?
+        s.open_path("sample.bin")
+        let _ = s.execute_command(.HexlMode)
+        assert s.buffers[s.active].kind is .Hexl
+        assert buffer_text_str(mut s.buffers[s.active]) == "00000000: 8950 4e47                                .PNG"
+    }
+}

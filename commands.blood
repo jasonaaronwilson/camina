@@ -94,11 +94,13 @@ pub enum CommandId {
     ClearRectangle,
     OpenRectangle,
     DeleteRectangle,
+    HexlMode,
+    HexlExit,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(70u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(72u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -169,6 +171,8 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 67u32, title: "clear-rectangle", hint: "Blank out rectangle with spaces", shortcut: "C-x r c", group: "Rectangle" })
     cmds.push(tui.CommandSpec { id: 68u32, title: "open-rectangle", hint: "Insert spaces filling rectangle, shifting text right", shortcut: "C-x r o", group: "Rectangle" })
     cmds.push(tui.CommandSpec { id: 69u32, title: "delete-rectangle", hint: "Delete rectangle without saving it", shortcut: "C-x r d", group: "Rectangle" })
+    cmds.push(tui.CommandSpec { id: 70u32, title: "hexl-mode", hint: "View current buffer or file as a read-only hex dump", shortcut: "", group: "Mode" })
+    cmds.push(tui.CommandSpec { id: 71u32, title: "hexl-mode-exit", hint: "Exit hexl-mode and return to the original buffer", shortcut: "", group: "Mode" })
     cmds
 }
 
@@ -245,6 +249,8 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         67u32 => .Some(.ClearRectangle),
         68u32 => .Some(.OpenRectangle),
         69u32 => .Some(.DeleteRectangle),
+        70u32 => .Some(.HexlMode),
+        71u32 => .Some(.HexlExit),
         _ => .None,
     }
 }
@@ -343,6 +349,8 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "clear-rectangle" => .Some(.ClearRectangle),
         "open-rectangle" => .Some(.OpenRectangle),
         "delete-rectangle" => .Some(.DeleteRectangle),
+        "hexl-mode" => .Some(.HexlMode),
+        "hexl-mode-exit" => .Some(.HexlExit),
         _ => .None,
     }
 }

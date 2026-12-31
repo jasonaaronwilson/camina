@@ -52,6 +52,9 @@ pub struct Buffer {
     pub image_meta: Option<ImageMeta> = .None,
     pub hexl_origin_id: Option<u64> = .None,
     pub local_mode_overrides: ModeOverrides = ModeOverrides.empty(),
+    pub is_narrowed: bool = false,
+    priv narrow_prefix: str = "",
+    priv narrow_suffix: str = "",
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -268,12 +271,22 @@ pub fn Buffer.is_dirty(b: Buffer) -> bool {
 }
 
 /// Returns text formatted for writing to disk, preserving CRLF if originally loaded with CRLF.
+/// When narrowed, always reconstructs the full buffer (`narrow_prefix + visible + narrow_suffix`).
 pub fn Buffer.text_for_save(mut b: Buffer) -> str {
     b.sync()
-    if !b.eol_crlf {
-        return b.cache.clone()
+    let raw = if b.is_narrowed {
+        let full = std.text.with_capacity(b.narrow_prefix.len() + b.cache.len() + b.narrow_suffix.len())
+        full.push(b.narrow_prefix)
+        full.push(b.cache)
+        full.push(b.narrow_suffix)
+        full
+    } else {
+        b.cache.clone()
     }
-    let bs: [u8] = b.cache
+    if !b.eol_crlf {
+        return raw
+    }
+    let bs: [u8] = raw
     let n = bs.len()
     let out = std.bytes.Bytes.with_capacity(n + b.line_starts.len())
     let i = 0u64
@@ -321,8 +334,70 @@ pub fn Buffer.replace_all_from_disk(mut b: Buffer, move raw_text: str) {
     b.last_delta = .None
     b.git_marks.clear()
     b.has_git_diff = false
+    b.is_narrowed = false
+    b.narrow_prefix = ""
+    b.narrow_suffix = ""
     b.cache_valid = false
     b.sync()
+}
+
+/// Restricts the visible and editable portion of the buffer to the active region.
+/// Saving while narrowed still writes the complete file.
+pub fn Buffer.narrow_to_region(mut b: Buffer) -> bool {
+    b.sync()
+    let .Some((lo, hi)) = b.selection_range() else { return false }
+    let n = b.cache.len()
+    let pre = b.cache[0u64..lo].clone()
+    let mid = b.cache[lo..hi].clone()
+    let suf = b.cache[hi..n].clone()
+    if b.is_narrowed {
+        b.narrow_prefix.push(pre)
+        suf.push(b.narrow_suffix)
+        b.narrow_suffix = suf
+    } else {
+        b.narrow_prefix = pre
+        b.narrow_suffix = suf
+    }
+    b.is_narrowed = true
+    b.doc = ui.doc.Document.new(move mid, make_history_limit())
+    b.saved_undo_len = if b.dirty { .None } else { .Some(0u64) }
+    b.caret = 0u64
+    b.mark = .None
+    b.goal_col = .None
+    b.scroll_y = 0u64
+    b.scroll_x = 0u64
+    b.recenter_phase = 0u8
+    b.last_delta = .None
+    b.cache_valid = false
+    b.sync()
+    true
+}
+
+/// Removes any narrowing restriction, restoring the full buffer and preserving cursor position.
+pub fn Buffer.widen(mut b: Buffer) -> bool {
+    if !b.is_narrowed { return false }
+    b.sync()
+    let pre_len = b.narrow_prefix.len()
+    let full = std.text.with_capacity(pre_len + b.cache.len() + b.narrow_suffix.len())
+    full.push(b.narrow_prefix)
+    full.push(b.cache)
+    full.push(b.narrow_suffix)
+    b.narrow_prefix = ""
+    b.narrow_suffix = ""
+    b.is_narrowed = false
+    b.doc = ui.doc.Document.new(move full, make_history_limit())
+    b.saved_undo_len = if b.dirty { .None } else { .Some(0u64) }
+    b.caret = pre_len + b.caret
+    b.mark = match b.mark {
+        .Some(m) => .Some(pre_len + m),
+        .None => .None,
+    }
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+    b.last_delta = .None
+    b.cache_valid = false
+    b.sync()
+    true
 }
 
 /// Replaces cached per-line git diff marks (clearing storage when all marks are `None`).

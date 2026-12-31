@@ -4328,3 +4328,62 @@ test "avy-goto-char, avy-goto-word-1, and avy-goto-line jump accurately and rend
         assert s.status_msg == "Quit"
     }
 }
+
+test "narrow-to-region and widen restrict editing, preserve full save, and show Narrow in modeline" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 12u16
+        s.buffers[s.active] = Buffer.new(1u64, "notes.txt", .Some("/tmp/notes.txt"), "HEADER\nalpha beta\ngamma\nFOOTER\n")
+
+        assert command_from_name("narrow-to-region") is .Some(.NarrowToRegion)
+        assert command_from_name("widen") is .Some(.Widen)
+
+        // Without active region, C-x n n reports no region
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'n', 0u8)
+        let _ = press_key(mut s, 'n', 0u8)
+        assert !s.buffers[s.active].is_narrowed
+        assert s.status_msg == "No region active"
+
+        // Select "alpha beta\n" (bytes 7..18) and narrow with C-x n n
+        s.buffers[s.active].mark = .Some(7u64)
+        s.buffers[s.active].caret = 18u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'n', 0u8)
+        let _ = press_key(mut s, 'n', 0u8)
+        assert s.buffers[s.active].is_narrowed
+        assert !s.buffers[s.active].is_dirty()
+        assert s.buffers[s.active].text_view() == "alpha beta\n"
+
+        // Modeline displays Narrow indicator
+        let app = tui.TestApp.new<Msg>(80u16, 12u16)
+        draw_and_audit(mut app, mut s, "narrowed")
+        let modeline = app.row(10u64)
+        assert std.text.contains(modeline, "Narrow")
+
+        // Edit inside narrowed region; saving while narrowed writes the FULL file
+        let _ = s.buffers[s.active].insert_text("PREFIX ")
+        assert s.buffers[s.active].is_dirty()
+        assert s.buffers[s.active].text_view() == "PREFIX alpha beta\n"
+        assert s.buffers[s.active].text_for_save() == "HEADER\nPREFIX alpha beta\ngamma\nFOOTER\n"
+
+        // Nested narrow on "alpha" (bytes 7..12)
+        s.buffers[s.active].mark = .Some(7u64)
+        s.buffers[s.active].caret = 12u64
+        let _ = s.buffers[s.active].narrow_to_region()
+        assert s.buffers[s.active].text_view() == "alpha"
+        assert s.buffers[s.active].text_for_save() == "HEADER\nPREFIX alpha beta\ngamma\nFOOTER\n"
+
+        // Widen with C-x n w restores full buffer and preserves cursor position inside "alpha"
+        s.buffers[s.active].caret = 2u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'n', 0u8)
+        let _ = press_key(mut s, 'w', 0u8)
+        assert !s.buffers[s.active].is_narrowed
+        assert s.buffers[s.active].is_dirty()
+        assert s.buffers[s.active].text_view() == "HEADER\nPREFIX alpha beta\ngamma\nFOOTER\n"
+        // "HEADER\nPREFIX " is 14 bytes + 2 = 16
+        assert s.buffers[s.active].caret == 16u64
+    }
+}

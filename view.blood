@@ -1059,6 +1059,7 @@ priv fn draw_modeline(
     let pfx = if is_active {
         match s.prefix {
             .CtrlX => "C-x-",
+            .CtrlXN => "C-x n-",
             .CtrlXR => "C-x r-",
             .CtrlXREsc => "C-x r ESC-",
             .CtrlC => "C-c-",
@@ -1081,6 +1082,9 @@ priv fn draw_modeline(
     }
     if eff.truncate_lines {
         mode_inner.push(" Trunc")
+    }
+    if s.buffers[idx].is_narrowed {
+        mode_inner.push(" Narrow")
     }
     let mode_str = "(${mode_inner})"
     let inner_w = vw.saturating_sub(left_pad_u64 + 1u64)

@@ -105,11 +105,13 @@ pub enum CommandId {
     AvyGotoChar,
     AvyGotoWord1,
     AvyGotoLine,
+    NarrowToRegion,
+    Widen,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(81u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(83u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -191,6 +193,8 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 78u32, title: "avy-goto-char", hint: "Jump to a visible character using overlay labels", shortcut: "C-c j", group: "Navigation" })
     cmds.push(tui.CommandSpec { id: 79u32, title: "avy-goto-word-1", hint: "Jump to a visible word start using overlay labels", shortcut: "C-c w", group: "Navigation" })
     cmds.push(tui.CommandSpec { id: 80u32, title: "avy-goto-line", hint: "Jump to a visible line using overlay labels", shortcut: "C-c l", group: "Navigation" })
+    cmds.push(tui.CommandSpec { id: 81u32, title: "narrow-to-region", hint: "Restrict editing view to active region", shortcut: "C-x n n", group: "Buffer" })
+    cmds.push(tui.CommandSpec { id: 82u32, title: "widen", hint: "Remove narrowing and restore full buffer view", shortcut: "C-x n w", group: "Buffer" })
     cmds
 }
 
@@ -278,6 +282,8 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         78u32 => .Some(.AvyGotoChar),
         79u32 => .Some(.AvyGotoWord1),
         80u32 => .Some(.AvyGotoLine),
+        81u32 => .Some(.NarrowToRegion),
+        82u32 => .Some(.Widen),
         _ => .None,
     }
 }
@@ -387,6 +393,8 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "avy-goto-char" => .Some(.AvyGotoChar),
         "avy-goto-word-1" => .Some(.AvyGotoWord1),
         "avy-goto-line" => .Some(.AvyGotoLine),
+        "narrow-to-region" => .Some(.NarrowToRegion),
+        "widen" => .Some(.Widen),
         _ => .None,
     }
 }

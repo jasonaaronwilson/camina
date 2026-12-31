@@ -762,7 +762,7 @@ priv fn draw_modeline(
     let inner_w = vw.saturating_sub(left_pad_u64 + 1u64)
     let mark_extra = if is_active && has_mark { 7u64 } else { 0u64 }
     let pfx_extra = if pfx.len() > 0u64 { ui.tokens.str_width_with(pfx, wm) + 1u64 } else { 0u64 }
-    let reserved_w = 1u64
+    let reserved_w = 3u64
         + 6u64
         + ui.tokens.str_width_with(pos_str, wm)
         + ui.tokens.str_width_with(mode_str, wm)
@@ -788,12 +788,23 @@ priv fn draw_modeline(
     let pos_fg = if is_active { th.text.foreground } else { th.faint.foreground }
     let pad = tui.Insets { left: left_pad_u64.to_u8(), right: 1u8 }
 
+    let read_only = s.buffers[idx].kind is .Image
+    let state_str = if read_only {
+        if dirty { "%*-" } else { "%%-" }
+    } else if dirty {
+        "**-"
+    } else {
+        "---"
+    }
+    let state_fg = if dirty {
+        th.warn.foreground
+    } else if is_active {
+        th.ok.foreground
+    } else {
+        th.faint.foreground
+    }
     v.row_keyed(key, width: .Fill, height: .fixed(1u16), background: bg, padding: pad, gap: 1u8, clip: true) { mut v =>
-        if dirty {
-            v.text("*", foreground: th.warn.foreground, bold: is_active)
-        } else {
-            v.text("-", foreground: if is_active { th.ok.foreground } else { th.faint.foreground }, bold: is_active)
-        }
+        v.text(state_str, foreground: state_fg, bold: is_active)
         v.text_untrusted(label, foreground: name_fg, attributes: name_attrs, bold: is_active)
         if is_active && has_mark {
             v.text("[Mark]", foreground: th.accent.foreground, bold: true)

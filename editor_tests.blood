@@ -1888,12 +1888,12 @@ test "modeline aligns right of gutter avoids redundant names uses ~/ and elides 
 
     // Unnamed buffer (*scratch*) aligns right of gutter_w == 4
     draw_and_audit(mut app, mut s, "modeline-scratch")
-    assert std.text.starts_with(app.row(22u64), "    - *scratch*")
+    assert std.text.starts_with(app.row(22u64), "    --- *scratch*")
 
     // File under $HOME shows ~/src/emax/README.md once, aligned with gutter_w 4 -> 5 -> 0
     s.buffers[0u64] = Buffer.new(1u64, "README.md", .Some("/home/alice/src/emax/README.md"), "# hi\n")
     draw_and_audit(mut app, mut s, "modeline-home-g4")
-    assert std.text.starts_with(app.row(22u64), "    - ~/src/emax/README.md")
+    assert std.text.starts_with(app.row(22u64), "    --- ~/src/emax/README.md")
     assert !std.text.contains(app.row(22u64), "README.md ~")
     assert !std.text.contains(app.row(22u64), "README.md README.md")
 
@@ -1901,12 +1901,12 @@ test "modeline aligns right of gutter avoids redundant names uses ~/ and elides 
     marks[0u64] = .Added
     s.buffers[0u64].set_git_marks(move marks)
     draw_and_audit(mut app, mut s, "modeline-home-g5")
-    assert std.text.starts_with(app.row(22u64), "     - ~/src/emax/README.md")
+    assert std.text.starts_with(app.row(22u64), "     --- ~/src/emax/README.md")
 
     s.buffers[0u64].clear_git_marks()
     s.show_line_numbers = false
     draw_and_audit(mut app, mut s, "modeline-home-g0")
-    assert std.text.starts_with(app.row(22u64), "- ~/src/emax/README.md")
+    assert std.text.starts_with(app.row(22u64), "--- ~/src/emax/README.md")
 
     // Very long path elides leading segments while preserving filename and right metadata
     s.show_line_numbers = true

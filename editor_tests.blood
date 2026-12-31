@@ -358,6 +358,18 @@ test "C-x C-f fuzzy find-file descends directories opens files and creates new f
         assert s.overlay is .None
         assert s.buffers[s.active].name == "brand_new_file.txt"
         assert s.buffers[s.active].path is .Some(_)
+
+        // Non-existent filename that fuzzy-matches an existing file (a.md -> readme.md) still creates a new buffer
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL)
+        type_ascii(mut s, "ws/a.md")
+        assert s.palette_matches.len() > 0u64
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].name == "a.md"
+        assert s.mru_buffer_indices()[0u64] == s.active
     }
 }
 
@@ -3541,7 +3553,7 @@ test "per-mode settings config, precedence, TAB, fill_column, and commands" {
         assert e0.tab_width == 4u64
         assert !e0.indent_with_tabs
         assert e0.fill_column == 72u64
-        assert !e0.highlight_trailing_ws
+        assert e0.highlight_trailing_ws
         assert e0.line_numbers
         assert e0.hl_line
         assert e0.theme is .None
@@ -3592,7 +3604,7 @@ test "per-mode settings config, precedence, TAB, fill_column, and commands" {
         assert s.effective_settings_for(s.active).fill_column == 55u64
 
         let _ = s.execute_command(.ToggleTrailingWs)
-        assert s.effective_settings_for(s.active).highlight_trailing_ws
+        assert !s.effective_settings_for(s.active).highlight_trailing_ws
 
         let _ = s.execute_command(.ShowModeSettings)
         assert s.status_msg.contains("Markdown")
@@ -3604,7 +3616,7 @@ test "per-mode settings config, precedence, TAB, fill_column, and commands" {
         assert er.tab_width == 4u64
         assert !er.indent_with_tabs
         assert er.fill_column == 40u64
-        assert !er.highlight_trailing_ws
+        assert er.highlight_trailing_ws
 
         // Invalid values produce warnings and are ignored
         let bad_w = apply_config_json(

@@ -931,9 +931,11 @@ pub fn EditorState.open_path(mut s: EditorState, raw_path: str) needs { std.sys.
         s.prev_buffer_id = id
     } else {
         s.prev_buffer_id = s.buffers[s.active].id
+        s.touch_buffer_mru(s.buffers[s.active].id)
         s.buffers.push(move buf)
         s.active = s.buffers.len() - 1u64
     }
+    s.touch_buffer_mru(id)
     refresh_buffer_git_marks(mut s, s.active)
     s.search_match = .None
     s.last_was_kill = false
@@ -2824,7 +2826,20 @@ priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action nee
         },
         .FindFile => {
             let typed = s.prompt_input.text()
-            if match_pos < s.palette_matches.len() {
+            let (_dp, name_q) = resolve_find_file_query(typed, s.home_dir)
+            let use_match = if match_pos < s.palette_matches.len() {
+                if match_pos > 0u64 || name_q.len() == 0u64 {
+                    true
+                } else {
+                    let ei0 = s.palette_matches[0u64]
+                    let cand_low = lower_str_ascii(s.file_entries[ei0].name)
+                    let q_low = lower_str_ascii(name_q)
+                    cand_low.starts_with(q_low)
+                }
+            } else {
+                false
+            }
+            if use_match {
                 let ei = s.palette_matches[match_pos]
                 let is_dir = s.file_entries[ei].is_dir
                 let name = s.file_entries[ei].name.clone()

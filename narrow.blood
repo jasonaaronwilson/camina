@@ -1,0 +1,248 @@
+/// Top-level `{ ... }` and Lisp `(...)` block detection for `narrow-to-block`.
+namespace emax
+
+priv fn line_start_of(text: str, pos: u64) -> u64 {
+    let bs: [u8] = text
+    let i = std.num.min<u64>(pos, bs.len())
+    while i > 0u64 && bs[i - 1u64] != '\n' {
+        i -= 1u64
+    }
+    i
+}
+
+priv fn line_end_of(text: str, pos: u64) -> u64 {
+    let bs: [u8] = text
+    let n = bs.len()
+    let i = std.num.min<u64>(pos, n)
+    while i < n && bs[i] != '\n' {
+        i += 1u64
+    }
+    i
+}
+
+priv fn narrow_is_blank_line(text: str, ls: u64, le: u64) -> bool {
+    let bs: [u8] = text
+    for i in ls..le {
+        let b = bs[i]
+        if b != ' ' && b != '\t' && b != '\r' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn first_non_ws(text: str, ls: u64, le: u64) -> u64 {
+    let bs: [u8] = text
+    let i = ls
+    while i < le && (bs[i] == ' ' || bs[i] == '\t') {
+        i += 1u64
+    }
+    i
+}
+
+priv fn is_comment_or_attr_line(text: str, ls: u64, le: u64) -> bool {
+    let bs: [u8] = text
+    let p = first_non_ws(text, ls, le)
+    if p >= le { return false }
+    let b = bs[p]
+    if b == '@' || b == ';' { return true }
+    if b == '#' && p + 1u64 < le && bs[p + 1u64] == '[' { return true }
+    if b == '/' && p + 1u64 < le && (bs[p + 1u64] == '/' || bs[p + 1u64] == '*') { return true }
+    if b == '*' { return true }
+    false
+}
+
+priv fn line_ends_block_or_stmt(text: str, ls: u64, le: u64) -> bool {
+    let bs: [u8] = text
+    let i = le
+    while i > ls && (bs[i - 1u64] == ' ' || bs[i - 1u64] == '\t' || bs[i - 1u64] == '\r') {
+        i -= 1u64
+    }
+    if i <= ls { return false }
+    let last = bs[i - 1u64]
+    last == '}' || last == ';'
+}
+
+/// Walks backward from `open_pos` to include the function/block header line(s),
+/// attached attributes/decorators, and immediately preceding contiguous comment lines.
+priv fn find_block_header_start(text: str, open_pos: u64, min_start: u64) -> u64 {
+    let ls = line_start_of(text, open_pos)
+    if ls <= min_start { return min_start }
+
+    // Walk back through multi-line signature lines (stop at blank line, comment, or previous `}` / `;`).
+    let cur = ls
+    let saw_comment = false
+    while cur > min_start {
+        let prev_end = cur - 1u64
+        let prev_ls = line_start_of(text, prev_end)
+        if prev_ls < min_start { break }
+        if narrow_is_blank_line(text, prev_ls, prev_end) {
+            break
+        }
+        if is_comment_or_attr_line(text, prev_ls, prev_end) {
+            saw_comment = true
+            cur = prev_ls
+            continue
+        }
+        if saw_comment {
+            // Once we've walked into comments/attrs, don't jump back into an earlier declaration.
+            break
+        }
+        if line_ends_block_or_stmt(text, prev_ls, prev_end) {
+            break
+        }
+        cur = prev_ls
+    }
+    cur
+}
+
+priv fn find_top_level_brace_block(text: str, caret: u64) -> Option<(u64, u64)> {
+    let bs: [u8] = text
+    let n = bs.len()
+    let i = 0u64
+    let depth = 0i64
+    let open_pos = 0u64
+    let prev_block_end = 0u64
+
+    while i < n {
+        let b = bs[i]
+        // Single-line comment //
+        if b == '/' && i + 1u64 < n && bs[i + 1u64] == '/' {
+            i += 2u64
+            while i < n && bs[i] != '\n' { i += 1u64 }
+            continue
+        }
+        // Block comment /* ... */
+        if b == '/' && i + 1u64 < n && bs[i + 1u64] == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(bs[i] == '*' && bs[i + 1u64] == '/') {
+                i += 1u64
+            }
+            i = if i + 1u64 < n { i + 2u64 } else { n }
+            continue
+        }
+        // String literal "..."
+        if b == '"' {
+            i += 1u64
+            while i < n {
+                if bs[i] == '\\' && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if bs[i] == '"' {
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        // Char literal '...' (avoid Rust lifetimes like `'a`)
+        if b == '\'' {
+            if i + 2u64 < n && bs[i + 1u64] == '\\' && i + 3u64 < n && bs[i + 3u64] == '\'' {
+                i += 4u64
+                continue
+            }
+            if i + 2u64 < n && bs[i + 2u64] == '\'' {
+                i += 3u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if b == '{' {
+            if depth == 0i64 {
+                open_pos = i
+            }
+            depth += 1i64
+            i += 1u64
+            continue
+        }
+        if b == '}' {
+            if depth > 0i64 {
+                depth -= 1i64
+                if depth == 0i64 {
+                    let close_end = line_end_of(text, i)
+                    let block_end = if close_end < n && bs[close_end] == '\n' { close_end + 1u64 } else { close_end }
+                    let block_start = find_block_header_start(text, open_pos, prev_block_end)
+                    if caret >= block_start && caret <= block_end {
+                        return .Some((block_start, block_end))
+                    }
+                    prev_block_end = block_end
+                }
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn find_top_level_paren_block(text: str, caret: u64) -> Option<(u64, u64)> {
+    let bs: [u8] = text
+    let n = bs.len()
+    let i = 0u64
+    let depth = 0i64
+    let open_pos = 0u64
+    let prev_block_end = 0u64
+
+    while i < n {
+        let b = bs[i]
+        // Lisp line comment ;
+        if b == ';' {
+            while i < n && bs[i] != '\n' { i += 1u64 }
+            continue
+        }
+        if b == '"' {
+            i += 1u64
+            while i < n {
+                if bs[i] == '\\' && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if bs[i] == '"' {
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        if b == '(' {
+            if depth == 0i64 && (i == 0u64 || bs[i - 1u64] == '\n') {
+                open_pos = i
+                depth = 1i64
+            } else if depth > 0i64 {
+                depth += 1i64
+            }
+            i += 1u64
+            continue
+        }
+        if b == ')' && depth > 0i64 {
+            depth -= 1i64
+            if depth == 0i64 {
+                let close_end = line_end_of(text, i)
+                let block_end = if close_end < n && bs[close_end] == '\n' { close_end + 1u64 } else { close_end }
+                let block_start = find_block_header_start(text, open_pos, prev_block_end)
+                if caret >= block_start && caret <= block_end {
+                    return .Some((block_start, block_end))
+                }
+                prev_block_end = block_end
+            }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the top-level `{ ... }` block (or column-0 Lisp `(...)` defun) enclosing `caret`,
+/// including immediately preceding comments, attributes, and multi-line signature headers.
+pub fn find_top_level_block(text: str, caret: u64) -> Option<(u64, u64)> {
+    if find_top_level_brace_block(text, caret) is .Some(r) {
+        return .Some(r)
+    }
+    find_top_level_paren_block(text, caret)
+}

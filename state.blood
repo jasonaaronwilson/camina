@@ -3315,6 +3315,29 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             toggle_iedit(mut s)
             .Redraw
         },
+        .NarrowToBlock => {
+            if s.buffers[s.active].kind is .Image | .Hexl {
+                s.set_status("Narrow not available in this buffer", false)
+            } else {
+                s.buffers[s.active].sync()
+                let caret = s.buffers[s.active].caret
+                match find_top_level_block(s.buffers[s.active].text_view().clone(), caret) {
+                    .Some((lo, hi)) => {
+                        if s.buffers[s.active].narrow_to_range(lo, hi, true) {
+                            s.iedit = IeditState.empty()
+                            sync_other_pane_after_edit(mut s)
+                            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+                            s.set_status("Narrowed to block (C-x n w to widen)", false)
+                        } else {
+                            s.set_status("No enclosing block found", false)
+                        }
+                    },
+                    .None => s.set_status("No enclosing block found", false),
+                }
+            }
+            s.last_was_kill = false
+            .Redraw
+        },
     }
 }
 
@@ -4188,6 +4211,9 @@ priv fn handle_ctrl_x_n_key(mut s: EditorState, code: u32, key: u32, mods: u8) -
     }
     if m == 0u8 && (code == 'w' || code == 'W') {
         return s.execute_command(.Widen)
+    }
+    if m == 0u8 && (code == 'd' || code == 'D') {
+        return s.execute_command(.NarrowToBlock)
     }
     s.set_status("Unknown C-x n binding", true)
     .Redraw

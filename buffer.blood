@@ -341,12 +341,16 @@ pub fn Buffer.replace_all_from_disk(mut b: Buffer, move raw_text: str) {
     b.sync()
 }
 
-/// Restricts the visible and editable portion of the buffer to the active region.
+/// Restricts the visible and editable portion of the buffer to bytes `[lo..hi)`.
+/// When `keep_caret` is true, keeps the cursor anchored on the same character inside `[lo..hi)`.
 /// Saving while narrowed still writes the complete file.
-pub fn Buffer.narrow_to_region(mut b: Buffer) -> bool {
+pub fn Buffer.narrow_to_range(mut b: Buffer, raw_lo: u64, raw_hi: u64, keep_caret: bool) -> bool {
     b.sync()
-    let .Some((lo, hi)) = b.selection_range() else { return false }
     let n = b.cache.len()
+    let lo = clamp_char_offset(b.cache, std.num.min<u64>(raw_lo, n))
+    let hi = clamp_char_offset(b.cache, std.num.min<u64>(raw_hi, n))
+    if hi <= lo { return false }
+    let prev_caret = b.caret
     let pre = b.cache[0u64..lo].clone()
     let mid = b.cache[lo..hi].clone()
     let suf = b.cache[hi..n].clone()
@@ -361,7 +365,7 @@ pub fn Buffer.narrow_to_region(mut b: Buffer) -> bool {
     b.is_narrowed = true
     b.doc = ui.doc.Document.new(move mid, make_history_limit())
     b.saved_undo_len = if b.dirty { .None } else { .Some(0u64) }
-    b.caret = 0u64
+    b.caret = if keep_caret && prev_caret >= lo && prev_caret <= hi { prev_caret - lo } else { 0u64 }
     b.mark = .None
     b.goal_col = .None
     b.scroll_y = 0u64
@@ -371,6 +375,14 @@ pub fn Buffer.narrow_to_region(mut b: Buffer) -> bool {
     b.cache_valid = false
     b.sync()
     true
+}
+
+/// Restricts the visible and editable portion of the buffer to the active region.
+/// Saving while narrowed still writes the complete file.
+pub fn Buffer.narrow_to_region(mut b: Buffer) -> bool {
+    b.sync()
+    let .Some((lo, hi)) = b.selection_range() else { return false }
+    b.narrow_to_range(lo, hi, false)
 }
 
 /// Removes any narrowing restriction, restoring the full buffer and preserving cursor position.

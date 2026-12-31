@@ -4445,3 +4445,45 @@ test "iedit-mode renames all occurrences in real time and respects narrow-to-reg
         assert s.buffers[s.active].text_view() == "let x = 0;\nfn f() {\n  let val = 1;\n  let y = val + val;\n  let xy = 2;\n}\n"
     }
 }
+
+test "narrow-to-block narrows to top-level brace blocks and defuns with attached comments" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        let src = "// File header\n\nfn first() {\n    let a = 1;\n}\n\n/// Doc for second\n#[inline]\nfn second(\n    x: i32,\n) {\n    let s = \"}\";\n    if x > 0 {\n        let y = x;\n    }\n}\n\nfn third() {}\n"
+        let full_src = src.clone()
+        s.buffers[s.active] = Buffer.new(1u64, "demo.rs", .None, src)
+
+        assert command_from_name("narrow-to-block") is .Some(.NarrowToBlock)
+        assert command_from_name("narrow-to-defun") is .Some(.NarrowToBlock)
+
+        // Put caret inside `second` on `let y = x;`
+        let idx_y = std.text.find(s.buffers[s.active].text_view(), "let y")?
+        s.buffers[s.active].caret = idx_y
+
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'n', 0u8)
+        let _ = press_key(mut s, 'd', 0u8)
+        assert s.buffers[s.active].is_narrowed
+        let expected_second = "/// Doc for second\n#[inline]\nfn second(\n    x: i32,\n) {\n    let s = \"}\";\n    if x > 0 {\n        let y = x;\n    }\n}\n"
+        assert s.buffers[s.active].text_view() == expected_second
+        // Cursor stayed on "let y"
+        let c = s.buffers[s.active].caret
+        assert s.buffers[s.active].text_view()[c..c + 5u64] == "let y"
+        // Full save preserves entire buffer
+        assert s.buffers[s.active].text_for_save() == full_src
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'n', 0u8)
+        let _ = press_key(mut s, 'w', 0u8)
+        assert !s.buffers[s.active].is_narrowed
+
+        // Lisp column-0 defun with preceding comment
+        let lisp = ";; Top comment\n\n;; Add two\n(defun add (a b)\n  (+ a b))\n\n(defun sub (a b) (- a b))\n"
+        s.buffers[s.active] = Buffer.new(2u64, "init.el", .None, lisp)
+        let idx_plus = std.text.find(s.buffers[s.active].text_view(), "(+ a b)")?
+        s.buffers[s.active].caret = idx_plus
+        let _ = s.execute_command(.NarrowToBlock)
+        assert s.buffers[s.active].text_view() == ";; Add two\n(defun add (a b)\n  (+ a b))\n"
+    }
+}

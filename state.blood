@@ -501,7 +501,7 @@ pub fn EditorState.effective_settings_for(s: EditorState, idx: u64) -> Effective
         tab_width: 4u64,
         indent_with_tabs: false,
         fill_column: s.fill_column,
-        highlight_trailing_ws: false,
+        highlight_trailing_ws: true,
         line_numbers: s.show_line_numbers,
         hl_line: s.show_hl_line,
         theme: .None,

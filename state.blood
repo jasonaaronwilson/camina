@@ -4644,6 +4644,123 @@ priv fn toggle_iedit(mut s: EditorState) {
     s.set_status("iedit: ${count} occurrences (C-; or C-g to exit)", false)
 }
 
+priv fn shell_is_token_delim(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '"' || b == '\'' || b == '=' || b == ';' || b == '|' || b == '&' || b == '<' || b == '>' || b == '(' || b == ')'
+}
+
+priv fn shell_lcp_len(a: str, b: str) -> u64 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n = std.num.min<u64>(ab.len(), bb.len())
+    let i = 0u64
+    while i < n && ab[i] == bb[i] {
+        i += 1u64
+    }
+    std.text.floor_char_boundary(a, i)
+}
+
+priv fn shell_tab_complete_filename(mut s: EditorState) needs { std.sys.Fs } {
+    s.buffers[s.active].sync()
+    let caret = s.buffers[s.active].caret
+    let mark = std.num.min<u64>(s.buffers[s.active].process_mark, s.buffers[s.active].text_len())
+    if caret < mark { return }
+    let txt = s.buffers[s.active].text_view()
+    let bs: [u8] = txt
+    let tok_start = caret
+    while tok_start > mark && !shell_is_token_delim(bs[tok_start - 1u64]) {
+        tok_start -= 1u64
+    }
+    let token = txt[tok_start..caret].clone()
+
+    // Split token into dir_prefix (including trailing '/') and base_prefix
+    let last_slash: Option<u64> = .None
+    let tb: [u8] = token
+    for i in 0u64..tb.len() {
+        if tb[i] == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let (dir_prefix, base_prefix) = match last_slash {
+        .Some(si) => (token[0u64..si + 1u64].clone(), token[si + 1u64..token.len()].clone()),
+        .None => ("", token.clone()),
+    }
+
+    let base_cwd = match s.cwd_dir {
+        .Some(c) => if c.len() > 0u64 { c.clone() } else { "." },
+        .None => ".",
+    }
+    let scan_dir = if dir_prefix.len() == 0u64 {
+        base_cwd
+    } else if dir_prefix.len() >= 2u64 && dir_prefix[0u64..2u64] == "~/" {
+        match s.home_dir {
+            .Some(h) => "${h}${dir_prefix[1u64..dir_prefix.len()]}",
+            .None => dir_prefix.clone(),
+        }
+    } else if tb[0] == '/' {
+        dir_prefix.clone()
+    } else {
+        "${base_cwd}/${dir_prefix}"
+    }
+
+    let entries = Vec.with_capacity<FileCandidate>(32u64)
+    if !list_dir_candidates(scan_dir, .None, mut entries) {
+        s.set_status("No completions", false)
+        return
+    }
+    let include_dots = base_prefix.len() > 0u64 && base_prefix[0u64..1u64] == "."
+    let matches = Vec.with_capacity<u64>(16u64)
+    let blen = base_prefix.len()
+    for i in 0u64..entries.len() {
+        let nm = entries[i].name
+        if !include_dots && nm.len() > 0u64 && nm[0u64..1u64] == "." {
+            continue
+        }
+        if nm.len() >= blen && nm.is_char_boundary(blen) && nm[0u64..blen] == base_prefix {
+            matches.push(i)
+        }
+    }
+    if matches.len() == 0u64 {
+        s.set_status("No completions", false)
+        return
+    }
+    if matches.len() == 1u64 {
+        let cand = entries[matches[0]]
+        let suf = if cand.is_dir { "/" } else { " " }
+        let repl = "${dir_prefix}${cand.name}${suf}"
+        let rlen = repl.len()
+        let _ = s.buffers[s.active].replace_range_keep_caret(tok_start, caret, move repl)
+        s.buffers[s.active].caret = s.buffers[s.active].clamp_offset(tok_start + rlen)
+        s.set_status("", false)
+        return
+    }
+    // Multiple matches: extend to longest common prefix and show matches in echo area
+    let lcp = entries[matches[0]].name.clone()
+    for mi in 1u64..matches.len() {
+        let nm = entries[matches[mi]].name
+        let cl = shell_lcp_len(lcp, nm)
+        lcp = lcp[0u64..cl].clone()
+    }
+    if lcp.len() > blen {
+        let repl = "${dir_prefix}${lcp}"
+        let rlen = repl.len()
+        let _ = s.buffers[s.active].replace_range_keep_caret(tok_start, caret, move repl)
+        s.buffers[s.active].caret = s.buffers[s.active].clamp_offset(tok_start + rlen)
+    }
+    let summary = std.text.with_capacity(120u64)
+    summary.push("Matches (${matches.len()}): ")
+    let show_n = std.num.min<u64>(matches.len(), 6u64)
+    for mi in 0u64..show_n {
+        if mi > 0u64 { summary.push("  ") }
+        let cand = entries[matches[mi]]
+        summary.push(cand.name)
+        if cand.is_dir { summary.push("/") }
+    }
+    if matches.len() > show_n {
+        summary.push("  …")
+    }
+    s.set_status(summary, false)
+}
+
 priv fn shell_record_history(mut b: Buffer, raw_line: str) {
     let trimmed = raw_line.trim()
     b.shell_hist_idx = .None
@@ -5036,6 +5153,8 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     } else if code == terminal.KEY_TAB && m == 0u8 {
         if s.buffers[s.active].kind is .Hexl {
             s.set_status("Buffer is read-only (hexl-mode)", false)
+        } else if (s.buffers[s.active].kind is .Shell) && s.buffers[s.active].caret >= s.buffers[s.active].process_mark {
+            shell_tab_complete_filename(mut s)
         } else {
             let eff = s.effective_settings_for(s.active)
             let _ = s.buffers[s.active].insert_text(tab_insert_text(eff.tab_width, eff.indent_with_tabs))

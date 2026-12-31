@@ -4851,3 +4851,57 @@ test "shell mode M-p and M-n cycle command history and restore draft input" {
         assert s.buffers[s.active].caret == 0u64
     }
 }
+
+test "shell mode TAB completes filenames, directories, and common prefixes" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let _ = std.sys.Fs.make_dir_all("/repo/sub")?
+        let _ = std.sys.write_text("/repo/alpha.txt", "a")?
+        let _ = std.sys.write_text("/repo/shared_one.txt", "1")?
+        let _ = std.sys.write_text("/repo/shared_two.txt", "2")?
+        let _ = std.sys.write_text("/repo/.hidden", "h")?
+
+        let s = EditorState.new()
+        s.cwd_dir = .Some("/repo")
+        let b = Buffer.new(1u64, "*shell*", .None, "$ ")
+        b.kind = .Shell
+        b.process_running = true
+        b.process_mark = 2u64
+        b.caret = 2u64
+        s.buffers[s.active] = move b
+
+        // Unique file completion adds trailing space
+        type_ascii(mut s, "cat al")
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8)
+        assert s.buffers[s.active].text_view() == "$ cat alpha.txt "
+
+        // Unique directory completion adds trailing '/'
+        s.buffers[s.active].caret = 2u64
+        let e1 = s.buffers[s.active].text_len()
+        let _ = s.buffers[s.active].replace_range_keep_caret(2u64, e1, "cd su")
+        s.buffers[s.active].caret = s.buffers[s.active].text_len()
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8)
+        assert s.buffers[s.active].text_view() == "$ cd sub/"
+
+        // Multiple matches extend to common prefix and list matches in echo area
+        let e2 = s.buffers[s.active].text_len()
+        let _ = s.buffers[s.active].replace_range_keep_caret(2u64, e2, "ls sh")
+        s.buffers[s.active].caret = s.buffers[s.active].text_len()
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8)
+        assert s.buffers[s.active].text_view() == "$ ls shared_"
+        assert std.text.contains(s.status_msg, "Matches (2)")
+
+        // No match reports cleanly
+        let e3 = s.buffers[s.active].text_len()
+        let _ = s.buffers[s.active].replace_range_keep_caret(2u64, e3, "ls zzz")
+        s.buffers[s.active].caret = s.buffers[s.active].text_len()
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8)
+        assert s.status_msg == "No completions"
+
+        // Leading '.' completes dotfiles
+        let e4 = s.buffers[s.active].text_len()
+        let _ = s.buffers[s.active].replace_range_keep_caret(2u64, e4, "cat .h")
+        s.buffers[s.active].caret = s.buffers[s.active].text_len()
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8)
+        assert s.buffers[s.active].text_view() == "$ cat .hidden "
+    }
+}

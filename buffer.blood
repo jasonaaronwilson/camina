@@ -681,12 +681,31 @@ pub fn Buffer.move_prev_line(mut b: Buffer, wm: ui.tokens.WidthMethod) {
 }
 
 /// Moves caret to the start of the current line (`C-a` / Home).
-pub fn Buffer.move_line_start(mut b: Buffer) {
+/// In `*shell*` buffers, mimics Emacs `comint-bol`: stops at `process_mark` (after the prompt).
+/// When `allow_prompt_jump` is true (a second consecutive `C-a`), jumps from `process_mark` to col 0.
+pub fn Buffer.move_line_start_ex(mut b: Buffer, allow_prompt_jump: bool) {
     b.sync()
     let line = b.line_of_offset(b.caret)
-    b.caret = b.line_starts[line]
+    let (ls, le) = b.line_bounds(line)
+    if (b.kind is .Shell) && b.process_mark > ls && b.process_mark <= le {
+        if b.caret > b.process_mark {
+            b.caret = b.process_mark
+        } else if b.caret == b.process_mark && !allow_prompt_jump {
+            // Stay at prompt on an initial errant C-a.
+            b.caret = b.process_mark
+        } else {
+            b.caret = ls
+        }
+    } else {
+        b.caret = ls
+    }
     b.goal_col = .None
     b.recenter_phase = 0u8
+}
+
+/// Moves caret to the start of the current line (`C-a` / Home).
+pub fn Buffer.move_line_start(mut b: Buffer) {
+    b.move_line_start_ex(false)
 }
 
 /// Moves caret to the end of the current line (`C-e` / End).

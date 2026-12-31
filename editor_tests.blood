@@ -4834,5 +4834,20 @@ test "shell mode M-p and M-n cycle command history and restore draft input" {
 
         let _ = press_key(mut s, 'n', terminal.MOD_ALT)
         assert s.status_msg == "End of history"
+
+        // C-a in shell mode stops at process_mark first, then column 0 on second press
+        s.buffers[s.active].caret = s.buffers[s.active].text_len()
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        assert s.buffers[s.active].caret == s.buffers[s.active].process_mark
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        assert s.buffers[s.active].caret == 0u64
+
+        // Errant first C-a while sitting right at process_mark is a no-op
+        s.buffers[s.active].caret = s.buffers[s.active].process_mark
+        s.last_was_bol = false
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        assert s.buffers[s.active].caret == s.buffers[s.active].process_mark
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        assert s.buffers[s.active].caret == 0u64
     }
 }

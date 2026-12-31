@@ -1,5 +1,22 @@
 # emax
 
+This is a batteries included (and opinionated) "modern" TUI only emacs
+clone. If AI generated software isn't to you're liking, then you'll be
+*very* disappointed.
+
+Even though it is statically compiled, it is still extensible by
+writing normal shell scripts/executables and hooking them up (there is
+a wizard to make hooking them up quite simple).
+
+In the future I will be experimenting with some more significant
+depatures from emacs and stealing more tricks from other editors (and
+renaming to camina an moving to renamed repo).
+
+What follows is AI generated README.md which I will hopefully get
+around to cleaning up.
+
+# AI Written Content Below
+
 A lightweight terminal text editor written in
 [Blood](https://github.com/anomalyco/blood) with Emacs keybindings and
 fuzzy pop-up palettes.
@@ -135,29 +152,6 @@ Emax loads `~/.emax.json` automatically on startup if it exists. All fields are 
   and `reset-mode-settings` to inspect or override settings per buffer
 - Use `M-x reload-config` to reload without restarting, or `M-x
   open-config` to edit `~/.emax.json`
-
-## Files
-
-- `main.blood` — Entry point and TUI runtime setup
-- `cli.blood` — GNU long/short CLI option parsing and startup option application
-- `state.blood` — Editor state, key/mouse/paste dispatch, file and
-  buffer management
-- `buffer.blood` — Document-backed text buffer, cursor motion,
-  editing, undo/redo, and search
-- `modes.blood` — Major mode detection and `M-q` paragraph filling for
-  Markdown/Text buffers
-- `sexp.blood` — Mode-aware balanced s-expression (`C-M-f` / `C-M-b`) and
-  beginning-of-defun (`C-M-a`) navigation
-- `config.blood` — `~/.emax.json` config loading, theme presets, color
-  overrides, and keybindings
-- `git.blood` — `Git` service, unified diff gutter parser, and
-  `git diff` / `git status` commands
-- `clipboard.blood` — `Clipboard` service, native OS/display-server
-  backends, and OSC 52 fallback
-- `view.blood` — TUI rendering (tab bar, gutter, syntax highlighting,
-  modeline, palettes, minibuffer)
-- `commands.blood` — Command palette registry (`M-x`)
-- `editor_tests.blood` — Unit and headless TUI tests
 
 ## License
 

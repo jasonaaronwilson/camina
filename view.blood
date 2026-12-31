@@ -1312,7 +1312,7 @@ priv fn draw_echo_area(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
 priv fn clamp_modal_width(vw: u16) -> u16 {
     let raw = if vw > 4u16 { vw - 4u16 } else { vw }
     let floored = if raw < 24u16 { vw } else { raw }
-    std.num.min<u16>(floored, 72u16)
+    std.num.min<u16>(floored, 112u16)
 }
 
 priv fn clamp_find_file_width(vw: u16) -> u16 {
@@ -1412,6 +1412,16 @@ priv fn draw_palette_rows(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Them
         v.text(empty_msg, foreground: th.faint.foreground, italic: true)
         return
     }
+    let cmd_title_w: u16 = if s.overlay is .CommandPalette {
+        let max_w = 18u64
+        for ci in 0u64..s.palette_cmds.len() {
+            let tw = ui.tokens.str_width_with(s.palette_cmds[ci].title, s.width_method)
+            if tw > max_w { max_w = tw }
+        }
+        std.num.min<u64>(max_w, 34u64).to_u16()
+    } else {
+        0u16
+    }
     for idx in win_start..win_end {
         let is_sel = idx == sel
         let row_bg = if is_sel { th.selected } else { th.overlay }
@@ -1423,7 +1433,7 @@ priv fn draw_palette_rows(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Them
                 match s.overlay {
                     .CommandPalette => {
                         let spec = s.palette_cmds[target_idx]
-                        v.text(spec.title, foreground: row_fg, bold: is_sel)
+                        v.text(spec.title, width: .fixed(cmd_title_w), foreground: row_fg, bold: is_sel)
                         v.text(spec.hint, foreground: th.quiet.foreground)
                         v.spacer(.Fill, .fixed(1u16))
                         if spec.shortcut.len() > 0u64 {
@@ -1540,6 +1550,7 @@ priv fn draw_palette_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tui.The
         } else {
             draw_palette_rows(mut s, mut v, th, total, sel, win_start, win_end)
         }
+        v.spacer(.Fill, .fixed(1u16))
         v.text(footer, foreground: th.faint.foreground)
     }
 }

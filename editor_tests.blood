@@ -4032,3 +4032,31 @@ test "M-^ delete-indentation joins lines cleanly with single undo" {
         assert !s.buffers[s.active].delete_indentation()
     }
 }
+
+test "M-Backspace M-b M-f M-d work in CommandPalette and FindFile prompts" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        std.sys.Fs.make_dir_all("alpha/beta")?
+        std.sys.write_text("alpha/beta/gamma.txt", "hi\n")?
+
+        let s = EditorState.new()
+        let _ = press_key(mut s, 'x', terminal.MOD_ALT)
+        assert s.overlay is .CommandPalette
+        type_ascii(mut s, "toggle-line-numbers")
+        let _ = press_key(mut s, terminal.KEY_BACKSPACE, terminal.MOD_ALT)
+        assert s.prompt_input.text() == "toggle-line-"
+        let _ = press_key(mut s, 'b', terminal.MOD_ALT)
+        let _ = press_key(mut s, 'd', terminal.MOD_ALT)
+        assert s.prompt_input.text() == "toggle--"
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+
+        // FindFile: M-Backspace deletes path segment and syncs matches
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        assert s.overlay is .FindFile
+        type_ascii(mut s, "alpha/beta/gamma")
+        let _ = press_key(mut s, terminal.KEY_BACKSPACE, terminal.MOD_ALT)
+        assert s.prompt_input.text().ends_with("alpha/beta/")
+        let _ = press_key(mut s, terminal.KEY_BACKSPACE, terminal.MOD_ALT)
+        assert s.prompt_input.text().ends_with("alpha/")
+    }
+}

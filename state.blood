@@ -251,6 +251,110 @@ priv fn overlay_prompt_event(code: u32, key: u32, mods: u8) -> tui.KeyEvent {
     }
 }
 
+priv fn is_prompt_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn prompt_prev_word_boundary(s: str, pos: u64) -> u64 {
+    let bs: [u8] = s
+    let i = std.num.min<u64>(pos, bs.len())
+    while i > 0u64 && !is_prompt_word_byte(bs[i - 1u64]) {
+        i -= 1u64
+    }
+    while i > 0u64 && is_prompt_word_byte(bs[i - 1u64]) {
+        i -= 1u64
+    }
+    i
+}
+
+priv fn prompt_next_word_boundary(s: str, pos: u64) -> u64 {
+    let bs: [u8] = s
+    let n = bs.len()
+    let i = std.num.min<u64>(pos, n)
+    while i < n && !is_prompt_word_byte(bs[i]) {
+        i += 1u64
+    }
+    while i < n && is_prompt_word_byte(bs[i]) {
+        i += 1u64
+    }
+    i
+}
+
+priv fn prompt_grapheme_count(s: str, lo: u64, hi: u64) -> u64 {
+    let end = std.num.min<u64>(hi, s.len())
+    let pos = std.num.min<u64>(lo, end)
+    let count = 0u64
+    while pos < end {
+        let next = std.text.next_grapheme(s, pos)
+        if next <= pos { break }
+        pos = std.num.min<u64>(next, end)
+        count += 1u64
+    }
+    count
+}
+
+priv fn handle_prompt_emacs_word_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> bool needs { std.sys.Fs } {
+    let is_mbk = code == terminal.KEY_BACKSPACE && mod_bits(mods) == terminal.MOD_ALT
+    let is_md = is_alt(code, key, mods, 'd')
+    let is_mb = is_alt(code, key, mods, 'b')
+    let is_mf = is_alt(code, key, mods, 'f')
+    if !is_mbk && !is_md && !is_mb && !is_mf {
+        return false
+    }
+    let full = s.prompt_input.text()
+    let n = full.len()
+    // Determine exact cursor byte offset via non-destructive C-k probe.
+    let _ = s.prompt_input.handle_key(tui.KeyEvent { code: 'k', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    let cur = s.prompt_input.text().len()
+    if is_mb {
+        let dst = prompt_prev_word_boundary(full, cur)
+        s.prompt_input.set_text(move full)
+        let back = prompt_grapheme_count(s.prompt_input.text(), dst, n)
+        for _ in 0u64..back {
+            let _ = s.prompt_input.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS })
+        }
+        return true
+    }
+    if is_mf {
+        let dst = prompt_next_word_boundary(full, cur)
+        s.prompt_input.set_text(move full)
+        let back = prompt_grapheme_count(s.prompt_input.text(), dst, n)
+        for _ in 0u64..back {
+            let _ = s.prompt_input.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS })
+        }
+        return true
+    }
+    if is_mbk {
+        let dst = prompt_prev_word_boundary(full, cur)
+        let tail_len = n - cur
+        let new_txt = "${full[0u64..dst]}${full[cur..n]}"
+        let new_n = new_txt.len()
+        s.prompt_input.set_text(move new_txt)
+        let back = prompt_grapheme_count(s.prompt_input.text(), new_n - tail_len, new_n)
+        for _ in 0u64..back {
+            let _ = s.prompt_input.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS })
+        }
+    } else if is_md {
+        let dst = prompt_next_word_boundary(full, cur)
+        let tail_len = n - dst
+        let new_txt = "${full[0u64..cur]}${full[dst..n]}"
+        let new_n = new_txt.len()
+        s.prompt_input.set_text(move new_txt)
+        let back = prompt_grapheme_count(s.prompt_input.text(), new_n - tail_len, new_n)
+        for _ in 0u64..back {
+            let _ = s.prompt_input.handle_key(tui.KeyEvent { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS })
+        }
+    }
+    if s.overlay is .FindFile {
+        sync_find_file_dir(mut s)
+    }
+    if s.overlay is .CommandPalette | .SwitchBuffer | .FindFile {
+        s.palette_selected = 0u64
+        s.refresh_matches()
+    }
+    true
+}
+
 priv fn perform_undo(mut s: EditorState) {
     let (ew, eh) = s.editor_dims()
     if s.buffers[s.active].undo() {
@@ -3348,6 +3452,11 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
     if is_ctrl(code, key, mods, 'y') && !(s.overlay is .ConfirmQuit | .ConfirmKillBuffer | .ConfirmMakeDir) {
         let txt = resolve_yank_text(mut s)
         return if txt.len() > 0u64 { handle_paste(mut s, txt) } else { .Redraw }
+    }
+    if !(s.overlay is .ConfirmQuit | .ConfirmKillBuffer | .ConfirmMakeDir | .TopMenu | .SelectTheme | .CustomizeTheme | .InstallTheme | .ExtCmdList | .ConfirmSaveThemeOnQuit) {
+        if handle_prompt_emacs_word_key(mut s, code, key, mods) {
+            return .Redraw
+        }
     }
     match s.overlay {
         .ConfirmQuit => return handle_confirm_key(mut s, code, key, mods, false),

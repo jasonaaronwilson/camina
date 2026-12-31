@@ -4628,3 +4628,55 @@ test "registers store named text snippets and positions without clobbering kill 
         assert std.text.contains(s.buffers[s.active].text_view(), "p: point /tmp/a.txt @6")
     }
 }
+
+test "cycle-identifier-case handles acronyms, preserves cursor, and is language-aware" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        assert command_from_name("cycle-identifier-case") is .Some(.CycleIdentifierCase)
+        assert command_from_name("cycle-case") is .Some(.CycleIdentifierCase)
+
+        // Acronym tokenization
+        let toks = tokenize_identifier("parseHTMLString")
+        assert toks.len() == 3u64
+        assert toks[0] == "parse"
+        assert toks[1] == "html"
+        assert toks[2] == "string"
+
+        let toks2 = tokenize_identifier("HTTPServerError")
+        assert toks2.len() == 3u64
+        assert toks2[0] == "http"
+        assert toks2[1] == "server"
+        assert toks2[2] == "error"
+
+        // Rust mode: skips kebab-case and stops at `-`
+        let s = EditorState.new()
+        s.buffers[s.active] = Buffer.new(1u64, "main.rs", .None, "let my_var-other = 1;")
+        s.buffers[s.active].caret = 6u64 // inside `my_var` (offset 2 from word start)
+
+        let _ = press_key(mut s, 'c', terminal.MOD_ALT)
+        assert s.buffers[s.active].text_view() == "let MY_VAR-other = 1;"
+        assert s.buffers[s.active].caret == 6u64
+
+        let _ = press_key(mut s, 'c', terminal.MOD_ALT)
+        assert s.buffers[s.active].text_view() == "let myVar-other = 1;"
+
+        let _ = press_key(mut s, 'c', terminal.MOD_ALT)
+        assert s.buffers[s.active].text_view() == "let MyVar-other = 1;"
+
+        // Next step wraps directly back to snake_case (skipping kebab-case)
+        let _ = press_key(mut s, 'c', terminal.MOD_ALT)
+        assert s.buffers[s.active].text_view() == "let my_var-other = 1;"
+
+        // Markdown mode: includes kebab-case in ring via C-c i
+        s.buffers[s.active] = Buffer.new(2u64, "README.md", .None, "parseHTMLString")
+        s.buffers[s.active].caret = 0u64
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'i', 0u8)
+        assert s.buffers[s.active].text_view() == "ParseHtmlString"
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'i', 0u8)
+        assert s.buffers[s.active].text_view() == "parse-html-string"
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'i', 0u8)
+        assert s.buffers[s.active].text_view() == "parse_html_string"
+    }
+}

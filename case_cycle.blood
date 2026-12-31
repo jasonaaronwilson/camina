@@ -1,0 +1,226 @@
+/// Language-aware in-place identifier case cycling (`C-c i`, `M-c`, `M-x cycle-identifier-case`).
+namespace emax
+
+/// Canonical case styles in the identifier cycle ring.
+@derive(Copy, std.Eq, std.Show)
+pub enum CaseStyle {
+    Snake,
+    ScreamingSnake,
+    Camel,
+    Pascal,
+    Kebab,
+}
+
+/// Human-readable name for status messages.
+pub fn CaseStyle.display_name(c: CaseStyle) -> str {
+    match c {
+        .Snake => "snake_case",
+        .ScreamingSnake => "SCREAMING_SNAKE",
+        .Camel => "camelCase",
+        .Pascal => "PascalCase",
+        .Kebab => "kebab-case",
+    }
+}
+
+/// Whether `kebab-case` (hyphens inside identifiers) is valid/idiomatic for `mode`.
+pub fn mode_allows_kebab(mode: MajorMode) -> bool {
+    match mode {
+        .Fundamental | .Text | .Markdown | .Config | .Json | .Shell | .Diff => true,
+        .Blood | .Rust | .Python | .JsTs | .Cpp | .Sql | .Swift | .Kotlin => false,
+    }
+}
+
+priv fn is_ascii_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_ascii_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn is_ascii_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_ascii_alpha(b: u8) -> bool { is_ascii_upper(b) || is_ascii_lower(b) }
+priv fn to_lower_b(b: u8) -> u8 { if is_ascii_upper(b) { b + 32u8 } else { b } }
+priv fn to_upper_b(b: u8) -> u8 { if is_ascii_lower(b) { b - 32u8 } else { b } }
+
+priv fn is_case_ident_byte(b: u8, allow_kebab: bool) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_' || (allow_kebab && b == '-')
+}
+
+/// Finds the `(start, end)` byte range of the identifier under or touching `caret`,
+/// respecting whether hyphens are identifier characters in `mode`.
+pub fn case_identifier_bounds(text: str, caret: u64, mode: MajorMode) -> Option<(u64, u64)> {
+    let allow_kebab = mode_allows_kebab(mode)
+    let bs: [u8] = text
+    let n = bs.len()
+    if n == 0u64 { return .None }
+    let pos = std.num.min<u64>(caret, n)
+    let anchor = if pos < n && is_case_ident_byte(bs[pos], allow_kebab) {
+        pos
+    } else if pos > 0u64 && is_case_ident_byte(bs[pos - 1u64], allow_kebab) {
+        pos - 1u64
+    } else {
+        return .None
+    }
+    let lo = anchor
+    while lo > 0u64 && is_case_ident_byte(bs[lo - 1u64], allow_kebab) {
+        lo -= 1u64
+    }
+    let hi = anchor + 1u64
+    while hi < n && is_case_ident_byte(bs[hi], allow_kebab) {
+        hi += 1u64
+    }
+    if hi > lo { .Some((lo, hi)) } else { .None }
+}
+
+/// Splits an identifier into lowercase word tokens, handling acronyms cleanly
+/// (`parseHTMLString` -> `["parse", "html", "string"]`).
+pub fn tokenize_identifier(ident: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(4u64)
+    let bs: [u8] = ident
+    let n = bs.len()
+    let i = 0u64
+    while i < n {
+        // Skip delimiters
+        while i < n && (bs[i] == '_' || bs[i] == '-') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let tok = std.text.with_capacity(8u64)
+        tok.push_byte(to_lower_b(bs[i]))
+        i += 1u64
+        while i < n && bs[i] != '_' && bs[i] != '-' {
+            let b = bs[i]
+            if is_ascii_upper(b) {
+                let prev = bs[i - 1u64]
+                let next_is_lower = (i + 1u64 < n) && is_ascii_lower(bs[i + 1u64])
+                let split_here = is_ascii_lower(prev) || is_ascii_digit(prev) || (is_ascii_upper(prev) && next_is_lower)
+                if split_here {
+                    break
+                }
+            }
+            tok.push_byte(to_lower_b(b))
+            i += 1u64
+        }
+        if tok.len() > 0u64 {
+            out.push(tok)
+        }
+    }
+    out
+}
+
+/// Detects where `ident` sits in the canonical case cycle ring.
+pub fn detect_case_style(ident: str, allow_kebab: bool) -> CaseStyle {
+    let bs: [u8] = ident
+    let has_under = false
+    let has_dash = false
+    let has_upper = false
+    let has_lower = false
+    let first_alpha_upper = false
+    let saw_alpha = false
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b == '_' { has_under = true }
+        else if b == '-' { has_dash = true }
+        else if is_ascii_upper(b) {
+            has_upper = true
+            if !saw_alpha {
+                first_alpha_upper = true
+                saw_alpha = true
+            }
+        } else if is_ascii_lower(b) {
+            has_lower = true
+            if !saw_alpha {
+                saw_alpha = true
+            }
+        }
+    }
+    if allow_kebab && has_dash { return .Kebab }
+    if has_under {
+        if has_upper && !has_lower { return .ScreamingSnake }
+        return .Snake
+    }
+    if has_upper && !has_lower { return .ScreamingSnake }
+    if first_alpha_upper { return .Pascal }
+    if has_upper { return .Camel }
+    .Snake
+}
+
+/// Advances one step around the canonical ring, skipping `kebab-case` when disallowed.
+pub fn next_case_style(cur: CaseStyle, allow_kebab: bool) -> CaseStyle {
+    match cur {
+        .Snake => .ScreamingSnake,
+        .ScreamingSnake => .Camel,
+        .Camel => .Pascal,
+        .Pascal => if allow_kebab { .Kebab } else { .Snake },
+        .Kebab => .Snake,
+    }
+}
+
+priv fn push_lower(mut out: str, tok: str) {
+    let bs: [u8] = tok
+    for i in 0u64..bs.len() {
+        out.push_byte(to_lower_b(bs[i]))
+    }
+}
+
+priv fn push_upper(mut out: str, tok: str) {
+    let bs: [u8] = tok
+    for i in 0u64..bs.len() {
+        out.push_byte(to_upper_b(bs[i]))
+    }
+}
+
+priv fn push_capitalized(mut out: str, tok: str) {
+    let bs: [u8] = tok
+    for i in 0u64..bs.len() {
+        if i == 0u64 {
+            out.push_byte(to_upper_b(bs[i]))
+        } else {
+            out.push_byte(to_lower_b(bs[i]))
+        }
+    }
+}
+
+/// Emits `tokens` formatted in `style`.
+pub fn format_case_style(tokens: Vec<str>, style: CaseStyle) -> str {
+    let out = std.text.with_capacity(32u64)
+    let n = tokens.len()
+    for i in 0u64..n {
+        match style {
+            .Snake => {
+                if i > 0u64 { out.push_byte('_') }
+                push_lower(mut out, tokens[i])
+            },
+            .ScreamingSnake => {
+                if i > 0u64 { out.push_byte('_') }
+                push_upper(mut out, tokens[i])
+            },
+            .Camel => {
+                if i == 0u64 {
+                    push_lower(mut out, tokens[i])
+                } else {
+                    push_capitalized(mut out, tokens[i])
+                }
+            },
+            .Pascal => {
+                push_capitalized(mut out, tokens[i])
+            },
+            .Kebab => {
+                if i > 0u64 { out.push_byte('-') }
+                push_lower(mut out, tokens[i])
+            },
+        }
+    }
+    out
+}
+
+/// Cycles `ident` to the next distinct style allowed in `mode`.
+pub fn cycle_identifier_case(ident: str, mode: MajorMode) -> Option<(str, CaseStyle)> {
+    let tokens = tokenize_identifier(ident)
+    if tokens.len() == 0u64 { return .None }
+    let allow_kebab = mode_allows_kebab(mode)
+    let style = detect_case_style(ident, allow_kebab)
+    for _step in 0u64..5u64 {
+        style = next_case_style(style, allow_kebab)
+        let candidate = format_case_style(tokens, style)
+        if candidate != ident {
+            return .Some((candidate, style))
+        }
+    }
+    .None
+}

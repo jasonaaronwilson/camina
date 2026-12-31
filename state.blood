@@ -3377,6 +3377,13 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             list_registers_buffer(mut s)
             .Redraw
         },
+        .CycleIdentifierCase => {
+            cycle_identifier_case_active(mut s)
+            sync_other_pane_after_edit(mut s)
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            s.last_was_kill = false
+            .Redraw
+        },
     }
 }
 
@@ -4532,6 +4539,31 @@ priv fn toggle_iedit(mut s: EditorState) {
     s.set_status("iedit: ${count} occurrences (C-; or C-g to exit)", false)
 }
 
+priv fn cycle_identifier_case_active(mut s: EditorState) {
+    if s.buffers[s.active].kind is .Image | .Hexl {
+        s.set_status("Buffer is read-only", false)
+        return
+    }
+    s.buffers[s.active].sync()
+    let mode = s.buffers[s.active].major_mode
+    let caret = s.buffers[s.active].caret
+    let .Some((lo, hi)) = case_identifier_bounds(s.buffers[s.active].text_view().clone(), caret, mode) else {
+        s.set_status("No identifier at point", false)
+        return
+    }
+    let ident = s.buffers[s.active].text_view()[lo..hi].clone()
+    let .Some((next, style)) = cycle_identifier_case(ident, mode) else {
+        s.set_status("Identifier unchanged", false)
+        return
+    }
+    let rel = if caret > lo { caret - lo } else { 0u64 }
+    let next_len = next.len()
+    let _ = s.buffers[s.active].replace_range_keep_caret(lo, hi, move next)
+    let new_caret = lo + std.num.min<u64>(rel, next_len)
+    s.buffers[s.active].caret = s.buffers[s.active].clamp_offset(new_caret)
+    s.set_status("Case: ${style.display_name()}", false)
+}
+
 priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     if is_ctrl(code, key, mods, 'g') {
         cancel_all(mut s)
@@ -4656,6 +4688,8 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         sync_other_pane_after_edit(mut s)
         s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
         return .Redraw
+    } else if is_alt(code, key, mods, 'c') {
+        cycle_identifier_case_active(mut s)
     } else if is_alt_caret(code, mods) {
         if s.buffers[s.active].kind is .Hexl {
             s.set_status("Buffer is read-only (hexl-mode)", false)
@@ -4845,6 +4879,13 @@ priv fn handle_ctrl_c_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     if mod_bits(mods) == 0u8 && (code == 'u' || code == 'U') {
         s.left_panel_open = !s.left_panel_open
         s.set_status(if s.left_panel_open { "Undo tree opened (click node to jump)" } else { "Undo tree closed" }, false)
+        return .Redraw
+    }
+    if mod_bits(mods) == 0u8 && (code == 'i' || code == 'I') {
+        cycle_identifier_case_active(mut s)
+        sync_other_pane_after_edit(mut s)
+        let (ew, eh) = s.editor_dims()
+        s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
         return .Redraw
     }
     if is_ctrl(code, key, mods, 'c') {

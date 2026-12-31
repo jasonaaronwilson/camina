@@ -801,6 +801,41 @@ pub fn EditorState.open_path(mut s: EditorState, raw_path: str) needs { std.sys.
         "(New file) ${disp}"
     }
     let is_err = false
+    if exists && is_image_path(norm) {
+        let img_err = ""
+        let raw_opt: Option<std.Vec<u8>> = try {
+            .Some(std.sys.Fs.read(norm)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                img_err = "Cannot open ${norm}: ${io_error_label(kind)}"
+                .None
+            },
+        }
+        let .Some(raw_bytes) = move raw_opt else {
+            s.set_status(move img_err, true)
+            return
+        }
+        let meta = parse_image_metadata(norm, raw_bytes.view_of())
+        let id = alloc_buffer_id(mut s)
+        let base = basename_of(norm)
+        let name = unique_buffer_name(s.buffers, base, .None)
+        let buf = Buffer.new_image(id, move name, norm, meta)
+        if !s.is_split && is_initial_untouched_scratch(mut s.buffers) {
+            s.buffers[0u64] = move buf
+            s.active = 0u64
+            s.prev_buffer_id = id
+        } else {
+            s.prev_buffer_id = s.buffers[s.active].id
+            s.touch_buffer_mru(s.buffers[s.active].id)
+            s.buffers.push(move buf)
+            s.active = s.buffers.len() - 1u64
+        }
+        s.touch_buffer_mru(id)
+        s.search_match = .None
+        s.last_was_kill = false
+        s.set_status("Opened image ${disp}", false)
+        return
+    }
     if exists {
         let read_ok = false
         let failed_msg = ""

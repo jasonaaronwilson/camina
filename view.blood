@@ -399,6 +399,10 @@ priv fn draw_active_editor_pane(
     pane_key: str,
 ) {
     let idx = s.active
+    if s.buffers[idx].kind is .Image {
+        draw_image_pane(s, mut v, th, editor_h, s.buffers[idx])
+        return
+    }
     let gutter_w = s.gutter_width_for(idx)
     let vw = s.viewport_cols.to_u64()
     let pane_w = if vw > gutter_w { vw - gutter_w } else { 1u64 }
@@ -525,6 +529,10 @@ priv fn draw_active_editor_pane(
 
 priv fn draw_inactive_editor_pane(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, pane_h: u64) {
     let idx = s.other_buffer_index()
+    if s.buffers[idx].kind is .Image {
+        draw_image_pane(s, mut v, th, pane_h, s.buffers[idx])
+        return
+    }
     let gutter_w = s.gutter_width_for(idx)
     let vw = s.viewport_cols.to_u64()
     let pane_w = if vw > gutter_w { vw - gutter_w } else { 1u64 }

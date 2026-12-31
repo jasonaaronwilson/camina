@@ -14,6 +14,7 @@ pub enum BufferKind {
     Compile,
     GrepFind,
     ShellCommand,
+    Image,
 }
 
 /// One open text buffer backed by `ui.doc.Document`.
@@ -47,6 +48,7 @@ pub struct Buffer {
     pub process_mark: u64 = 0u64,
     pub process_running: bool = false,
     pub process_exit_code: Option<i32> = .None,
+    pub image_meta: Option<ImageMeta> = .None,
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -879,6 +881,17 @@ pub fn Buffer.new_process(id: u64, move name: str, kind: BufferKind, move initia
     b.sync()
     b.process_mark = b.cache.len()
     b.caret = b.process_mark
+    b
+}
+
+/// Creates a read-only image viewer buffer holding parsed binary metadata.
+pub fn Buffer.new_image(id: u64, move name: str, path: str, meta: ImageMeta) -> Buffer {
+    let b = Buffer.new(id, move name, .Some(path.clone()), "")
+    b.kind = .Image
+    b.major_mode = .Fundamental
+    b.lang_hint = ""
+    b.dirty = false
+    b.image_meta = .Some(meta.clone())
     b
 }
 

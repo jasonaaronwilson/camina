@@ -1,0 +1,97 @@
+/// Named single-key registers (`a-z`, `0-9`) storing text snippets or buffer positions.
+namespace emax
+
+/// Pending operation waiting for a single register key (`a-z`, `0-9`).
+@derive(Copy, std.Eq, std.Show)
+pub enum RegisterOp {
+    PointTo,
+    CopyTo,
+    Insert,
+    Jump,
+}
+
+/// Value stored inside one named register pocket.
+pub enum RegisterValue {
+    Text { content: str },
+    Point { path: Option<str>, buffer_id: u64, buf_name: str, byte_off: u64 },
+}
+
+/// One occupied entry in the register store.
+pub struct RegisterEntry {
+    pub key: u8,
+    pub value: RegisterValue,
+}
+
+/// Normalizes a pressed key code to a valid register key (`a-z`, `0-9`).
+pub fn register_key_from_code(code: u32) -> Option<u8> {
+    if code >= 'a' && code <= 'z' {
+        return .Some(code.to_u8())
+    }
+    if code >= 'A' && code <= 'Z' {
+        return .Some((code + 32u32).to_u8())
+    }
+    if code >= '0' && code <= '9' {
+        return .Some(code.to_u8())
+    }
+    .None
+}
+
+/// Formats a register key byte as a single-character string.
+pub fn register_key_str(k: u8) -> str {
+    let s = std.text.with_capacity(1u64)
+    s.push_byte(k)
+    s
+}
+
+/// Stores or overwrites register `key` with `value`.
+pub fn set_register(mut regs: Vec<RegisterEntry>, key: u8, move value: RegisterValue) {
+    for i in 0u64..regs.len() {
+        if regs[i].key == key {
+            regs[i].value = move value
+            return
+        }
+    }
+    regs.push(RegisterEntry { key, value: move value })
+}
+
+/// Looks up the index of register `key`.
+pub fn find_register_idx(regs: Vec<RegisterEntry>, key: u8) -> Option<u64> {
+    for i in 0u64..regs.len() {
+        if regs[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Formats a concise one-line preview of a register value for status / `*Registers*`.
+pub fn format_register_preview(entry: RegisterEntry) -> str {
+    let k = register_key_str(entry.key)
+    match entry.value {
+        .Text { content } => {
+            let n = std.num.min<u64>(content.len(), 40u64)
+            let snip = std.text.with_capacity(n)
+            let bs: [u8] = content
+            for i in 0u64..n {
+                let b = bs[i]
+                if b == '\n' || b == '\r' {
+                    snip.push_byte(' ')
+                } else if b >= 32u8 && b < 127u8 {
+                    snip.push_byte(b)
+                }
+            }
+            if content.len() > 40u64 {
+                "${k}: text \"${snip}...\" (${content.len()}b)"
+            } else {
+                "${k}: text \"${snip}\""
+            }
+        },
+        .Point { path, buf_name, byte_off, .. } => {
+            let label = match path {
+                .Some(p) => p,
+                .None => buf_name,
+            }
+            "${k}: point ${label} @${byte_off}"
+        },
+    }
+}

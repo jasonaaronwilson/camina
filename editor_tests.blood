@@ -4540,3 +4540,91 @@ test "undo-tree preserves alternate branches, renders ASCII tree in left panel, 
         assert s.buffers[s.active].text_view() == "beta base\n"
     }
 }
+
+test "registers store named text snippets and positions without clobbering kill ring" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        s.buffers[s.active] = Buffer.new(1u64, "a.txt", .Some("/tmp/a.txt"), "hello world\n")
+
+        assert command_from_name("point-to-register") is .Some(.PointToRegister)
+        assert command_from_name("copy-to-register") is .Some(.CopyToRegister)
+        assert command_from_name("insert-register") is .Some(.InsertRegister)
+        assert command_from_name("jump-to-register") is .Some(.JumpToRegister)
+        assert command_from_name("list-registers") is .Some(.ListRegisters)
+
+        // Put something in kill ring and confirm register copy doesn't touch it
+        s.buffers[s.active].mark = .Some(0u64)
+        s.buffers[s.active].caret = 5u64
+        let _ = s.execute_command(.CopyRegion)
+        let saved_kill = s.kill_ring.clone()
+
+        // Copy "hello" to register 'a' and "world" to register 'b'
+        s.buffers[s.active].mark = .Some(0u64)
+        s.buffers[s.active].caret = 5u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 's', 0u8)
+        let _ = press_key(mut s, 'a', 0u8)
+        assert s.status_msg == "Copied 5b to register a"
+        assert s.kill_ring == saved_kill
+
+        s.buffers[s.active].mark = .Some(6u64)
+        s.buffers[s.active].caret = 11u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 's', 0u8)
+        let _ = press_key(mut s, 'b', 0u8)
+        assert s.status_msg == "Copied 5b to register b"
+
+        // Save point @6 ("world") in register 'p'
+        s.buffers[s.active].caret = 6u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, ' ', 0u8)
+        let _ = press_key(mut s, 'p', 0u8)
+        assert s.status_msg == "Saved point in register p"
+
+        // Switch to a second buffer and insert register 'b' then 'a'
+        s.create_named_buffer("b.txt")
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'i', 0u8)
+        let _ = press_key(mut s, 'b', 0u8)
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'i', 0u8)
+        let _ = press_key(mut s, 'a', 0u8)
+        assert s.buffers[s.active].text_view() == "worldhello"
+
+        // Jump back to saved point in a.txt via C-x r j p
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'j', 0u8)
+        let _ = press_key(mut s, 'p', 0u8)
+        assert s.buffers[s.active].name == "a.txt"
+        assert s.buffers[s.active].caret == 6u64
+
+        // Type mismatch errors
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'i', 0u8)
+        let _ = press_key(mut s, 'p', 0u8)
+        assert s.status_is_err
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'j', 0u8)
+        let _ = press_key(mut s, 'a', 0u8)
+        assert s.status_is_err
+
+        // C-x r l lists all registers
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'l', 0u8)
+        assert s.buffers[s.active].name == "*Registers*"
+        assert std.text.contains(s.buffers[s.active].text_view(), "a: text \"hello\"")
+        assert std.text.contains(s.buffers[s.active].text_view(), "b: text \"world\"")
+        assert std.text.contains(s.buffers[s.active].text_view(), "p: point /tmp/a.txt @6")
+    }
+}

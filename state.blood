@@ -79,6 +79,7 @@ pub enum OverlayKind {
     ExtCmdList,
     ExtCmdEdit,
     AvyJump,
+    RegisterKey { op: RegisterOp },
 }
 
 /// One recorded keyboard event inside an Emacs-style keyboard macro.
@@ -220,6 +221,7 @@ pub struct EditorState {
     pub dabbrev: DabbrevState = DabbrevState {},
     pub avy: AvyState = AvyState.empty(),
     pub iedit: IeditState = IeditState.empty(),
+    pub registers: Vec<RegisterEntry> = [],
     priv mouse_selecting: bool = false,
     priv mouse_anchor: u64 = 0u64,
     priv last_git_cwd: Option<str> = .None,
@@ -3355,6 +3357,26 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             }
             .Redraw
         },
+        .PointToRegister => {
+            open_register_prompt(mut s, .PointTo)
+            .Redraw
+        },
+        .CopyToRegister => {
+            open_register_prompt(mut s, .CopyTo)
+            .Redraw
+        },
+        .InsertRegister => {
+            open_register_prompt(mut s, .Insert)
+            .Redraw
+        },
+        .JumpToRegister => {
+            open_register_prompt(mut s, .Jump)
+            .Redraw
+        },
+        .ListRegisters => {
+            list_registers_buffer(mut s)
+            .Redraw
+        },
     }
 }
 
@@ -3748,9 +3770,172 @@ priv fn handle_avy_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui
     .Redraw
 }
 
+priv fn open_register_prompt(mut s: EditorState, op: RegisterOp) {
+    s.prefix = .None
+    s.last_was_kill = false
+    if op is .CopyTo {
+        if s.buffers[s.active].selection_range() is .None {
+            s.set_status("No region active", false)
+            return
+        }
+    }
+    s.overlay = .RegisterKey { op }
+    let prompt = match op {
+        .PointTo => "Point to register (a-z, 0-9): ",
+        .CopyTo => "Copy to register (a-z, 0-9): ",
+        .Insert => "Insert register (a-z, 0-9): ",
+        .Jump => "Jump to register (a-z, 0-9): ",
+    }
+    s.set_status(prompt, false)
+}
+
+priv fn list_registers_buffer(mut s: EditorState) {
+    if s.registers.len() == 0u64 {
+        s.set_status("No registers set", false)
+        return
+    }
+    let out = std.text.with_capacity(256u64)
+    out.push("Registers:\n\n")
+    for i in 0u64..s.registers.len() {
+        out.push(format_register_preview(s.registers[i]))
+        out.push("\n")
+    }
+    let name = "*Registers*"
+    let found = find_buffer_by_name(s.buffers, name)
+    match found {
+        .Some(bi) => {
+            s.buffers[bi].replace_all_from_disk(move out)
+            s.switch_to_index(bi)
+        },
+        .None => {
+            let id = s.next_buffer_id
+            s.next_buffer_id += 1u64
+            let b = Buffer.new(id, name, .None, move out)
+            s.buffers.push(move b)
+            s.switch_to_index(s.buffers.len() - 1u64)
+        },
+    }
+    s.set_status("Registers listed", false)
+}
+
+priv fn handle_register_key(mut s: EditorState, op: RegisterOp, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git } {
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        cancel_all(mut s)
+        return .Redraw
+    }
+    let m = mod_bits(mods)
+    if m != 0u8 && m != terminal.MOD_SHIFT {
+        return .Redraw
+    }
+    let .Some(rk) = register_key_from_code(code) else {
+        close_overlay(mut s)
+        s.set_status("Register key must be a-z or 0-9", true)
+        return .Redraw
+    }
+    close_overlay(mut s)
+    let rks = register_key_str(rk)
+    let (ew, eh) = s.editor_dims()
+    match op {
+        .PointTo => {
+            s.buffers[s.active].sync()
+            let path_opt: Option<str> = match s.buffers[s.active].path {
+                .Some(p) => .Some(p.clone()),
+                .None => .None,
+            }
+            let buf_id = s.buffers[s.active].id
+            let buf_name = s.buffers[s.active].name.clone()
+            let byte_off = s.buffers[s.active].caret
+            set_register(mut s.registers, rk, .Point { path: move path_opt, buffer_id: buf_id, buf_name: move buf_name, byte_off })
+            s.set_status("Saved point in register ${rks}", false)
+        },
+        .CopyTo => {
+            match s.buffers[s.active].selection_range() {
+                .Some((lo, hi)) => {
+                    let txt = s.buffers[s.active].text_view()[lo..hi].clone()
+                    let nbytes = txt.len()
+                    set_register(mut s.registers, rk, .Text { content: move txt })
+                    s.buffers[s.active].clear_mark()
+                    s.set_status("Copied ${nbytes}b to register ${rks}", false)
+                },
+                .None => s.set_status("No region active", false),
+            }
+        },
+        .Insert => {
+            match find_register_idx(s.registers, rk) {
+                .Some(ri) => {
+                    match s.registers[ri].value {
+                        .Text { content } => {
+                            if s.buffers[s.active].kind is .Hexl {
+                                s.set_status("Buffer is read-only (hexl-mode)", false)
+                            } else {
+                                let _ = s.buffers[s.active].insert_text(content.clone())
+                                sync_other_pane_after_edit(mut s)
+                                s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+                                s.set_status("Inserted register ${rks}", false)
+                            }
+                        },
+                        .Point { .. } => s.set_status("Register ${rks} holds a point, not text", true),
+                    }
+                },
+                .None => s.set_status("Register ${rks} is empty", false),
+            }
+        },
+        .Jump => {
+            match find_register_idx(s.registers, rk) {
+                .Some(ri) => {
+                    match s.registers[ri].value {
+                        .Point { path, buffer_id, byte_off, .. } => {
+                            let target_idx: Option<u64> = match path {
+                                .Some(p) => {
+                                    match find_buffer_by_path(s.buffers, p, s.home_dir, s.cwd_dir) {
+                                        .Some(bi) => .Some(bi),
+                                        .None => {
+                                            s.open_path(p)
+                                            .Some(s.active)
+                                        },
+                                    }
+                                },
+                                .None => {
+                                    let found: Option<u64> = .None
+                                    for bi in 0u64..s.buffers.len() {
+                                        if s.buffers[bi].id == buffer_id {
+                                            found = .Some(bi)
+                                            break
+                                        }
+                                    }
+                                    found
+                                },
+                            }
+                            match target_idx {
+                                .Some(bi) => {
+                                    s.switch_to_index(bi)
+                                    s.buffers[s.active].sync()
+                                    s.buffers[s.active].caret = s.buffers[s.active].clamp_offset(byte_off)
+                                    s.buffers[s.active].goal_col = .None
+                                    s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+                                    if find_duplicate_buffer_warning(s) is .None {
+                                        s.set_status("Jumped to register ${rks}", false)
+                                    }
+                                },
+                                .None => s.set_status("Register ${rks} buffer is no longer available", true),
+                            }
+                        },
+                        .Text { .. } => s.set_status("Register ${rks} holds text, not a point", true),
+                    }
+                },
+                .None => s.set_status("Register ${rks} is empty", false),
+            }
+        },
+    }
+    .Redraw
+}
+
 priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     if s.overlay is .AvyJump {
         return handle_avy_key(mut s, code, key, mods)
+    }
+    if s.overlay is .RegisterKey { op } {
+        return handle_register_key(mut s, op, code, key, mods)
     }
     if is_ctrl(code, key, mods, 'c') {
         s.set_status("Use C-x C-c to exit", false)
@@ -4112,7 +4297,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
         .ExtCmdList => return handle_ext_cmd_list_key(mut s, code, key, mods),
         .ExtCmdEdit => return handle_ext_cmd_edit_key(mut s, code, key, mods),
         .TopMenu => return handle_top_menu_key(mut s, code, key, mods),
-        .None | .AvyJump => .Redraw,
+        .None | .AvyJump | .RegisterKey { .. } => .Redraw,
     }
 }
 
@@ -4255,6 +4440,11 @@ priv fn handle_ctrl_x_r_key(mut s: EditorState, code: u32, key: u32, mods: u8) -
     if m == 0u8 && code == 'c' { return s.execute_command(.ClearRectangle) }
     if m == 0u8 && code == 'o' { return s.execute_command(.OpenRectangle) }
     if m == 0u8 && code == 'd' { return s.execute_command(.DeleteRectangle) }
+    if m == 0u8 && code == ' ' { return s.execute_command(.PointToRegister) }
+    if m == 0u8 && (code == 's' || code == 'S') { return s.execute_command(.CopyToRegister) }
+    if m == 0u8 && (code == 'i' || code == 'I') { return s.execute_command(.InsertRegister) }
+    if m == 0u8 && (code == 'j' || code == 'J') { return s.execute_command(.JumpToRegister) }
+    if m == 0u8 && (code == 'l' || code == 'L') { return s.execute_command(.ListRegisters) }
     s.set_status("Unknown C-x r binding", true)
     .Redraw
 }

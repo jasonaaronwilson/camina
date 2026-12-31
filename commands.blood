@@ -111,11 +111,16 @@ pub enum CommandId {
     NarrowToBlock,
     UndoTreeVisualize,
     UndoTreeNextBranch,
+    PointToRegister,
+    CopyToRegister,
+    InsertRegister,
+    JumpToRegister,
+    ListRegisters,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(87u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(92u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -203,6 +208,11 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 84u32, title: "narrow-to-block", hint: "Narrow to enclosing top-level block and its comments", shortcut: "C-x n d", group: "Buffer" })
     cmds.push(tui.CommandSpec { id: 85u32, title: "undo-tree-visualize", hint: "Toggle branching undo-tree visualizer in the left panel", shortcut: "C-c u", group: "Edit" })
     cmds.push(tui.CommandSpec { id: 86u32, title: "undo-tree-next-branch", hint: "Cycle to the next sibling timeline branch in undo-tree", shortcut: "", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 87u32, title: "point-to-register", hint: "Save current file position in a register (a-z, 0-9)", shortcut: "C-x r SPC", group: "Register" })
+    cmds.push(tui.CommandSpec { id: 88u32, title: "copy-to-register", hint: "Copy active region text to a register (a-z, 0-9)", shortcut: "C-x r s", group: "Register" })
+    cmds.push(tui.CommandSpec { id: 89u32, title: "insert-register", hint: "Insert text stored in a register at point", shortcut: "C-x r i", group: "Register" })
+    cmds.push(tui.CommandSpec { id: 90u32, title: "jump-to-register", hint: "Jump to file position stored in a register", shortcut: "C-x r j", group: "Register" })
+    cmds.push(tui.CommandSpec { id: 91u32, title: "list-registers", hint: "List occupied registers in a buffer", shortcut: "C-x r l", group: "Register" })
     cmds
 }
 
@@ -296,6 +306,11 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         84u32 => .Some(.NarrowToBlock),
         85u32 => .Some(.UndoTreeVisualize),
         86u32 => .Some(.UndoTreeNextBranch),
+        87u32 => .Some(.PointToRegister),
+        88u32 => .Some(.CopyToRegister),
+        89u32 => .Some(.InsertRegister),
+        90u32 => .Some(.JumpToRegister),
+        91u32 => .Some(.ListRegisters),
         _ => .None,
     }
 }
@@ -411,6 +426,11 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "narrow-to-block" | "narrow-to-defun" => .Some(.NarrowToBlock),
         "undo-tree-visualize" | "undo-tree" => .Some(.UndoTreeVisualize),
         "undo-tree-next-branch" => .Some(.UndoTreeNextBranch),
+        "point-to-register" => .Some(.PointToRegister),
+        "copy-to-register" => .Some(.CopyToRegister),
+        "insert-register" => .Some(.InsertRegister),
+        "jump-to-register" => .Some(.JumpToRegister),
+        "list-registers" => .Some(.ListRegisters),
         _ => .None,
     }
 }

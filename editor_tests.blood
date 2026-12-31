@@ -2839,9 +2839,8 @@ test "M-x shell, compile, grep-find, and M-! shell-command with ANSI rendering a
         type_ascii(mut s, "echo hi")
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
         let sent_ok = std.sync.Shared.with_mutex(slot) { st =>
-            st.sent_inputs.len() == 2u64
-                && std.text.contains(st.sent_inputs[0u64].1, "$$PWD")
-                && std.text.starts_with(st.sent_inputs[1u64].1, "echo hi\n")
+            st.sent_inputs.len() == 1u64
+                && st.sent_inputs[0u64].1 == "echo hi\n"
         }
         assert sent_ok
         draw_and_audit(mut app, mut s, "shell-100x28")
@@ -4903,5 +4902,51 @@ test "shell mode TAB completes filenames, directories, and common prefixes" {
         s.buffers[s.active].caret = s.buffers[s.active].text_len()
         let _ = press_key(mut s, terminal.KEY_TAB, 0u8)
         assert s.buffers[s.active].text_view() == "$ cat .hidden "
+    }
+}
+
+test "shell password prompts open masked minibuffer and never echo or store secrets" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        assert is_shell_password_prompt("[sudo] password for alice: ")
+        assert is_shell_password_prompt("Enter passphrase for key '/home/a/.ssh/id_ed25519':")
+        assert is_shell_password_prompt("Password:")
+        assert is_shell_password_prompt("Enter PIN: ")
+        assert !is_shell_password_prompt("$ ls")
+        assert !is_shell_password_prompt("password = 123")
+        assert !is_shell_password_prompt("Enter command:")
+
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        let b = Buffer.new(1u64, "*shell*", .None, "")
+        b.kind = .Shell
+        b.process_running = true
+        b.append_ansi_chunk("[sudo] password for alice: ")
+        s.buffers[s.active] = move b
+
+        open_shell_password_prompt(mut s, 1u64, "[sudo] password for alice:")
+        assert s.overlay is .PasswordPrompt { .. }
+
+        type_ascii(mut s, "s3cr3t")
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "shell-password")
+        let mb = app.row(23u64)
+        assert std.text.contains(mb, "[sudo] password for alice:")
+        assert std.text.contains(mb, "******")
+        assert !std.text.contains(mb, "s3cr3t")
+
+        // Submit clears secret, never echoes to buffer or history
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .None
+        assert s.password_buf == ""
+        assert !std.text.contains(s.buffers[s.active].text_view(), "s3cr3t")
+        assert s.buffers[s.active].shell_history.len() == 0u64
+
+        // C-g cancels and wipes password_buf
+        open_shell_password_prompt(mut s, 1u64, "Password:")
+        type_ascii(mut s, "abc")
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        assert s.overlay is .None
+        assert s.password_buf == ""
     }
 }

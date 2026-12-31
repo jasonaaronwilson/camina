@@ -82,6 +82,7 @@ pub enum OverlayKind {
     AvyJump,
     RegisterKey { op: RegisterOp },
     BrowseKillRing,
+    PasswordPrompt { buf_id: u64 },
 }
 
 /// One recorded keyboard event inside an Emacs-style keyboard macro.
@@ -170,6 +171,8 @@ pub struct EditorState {
     pub kill_filter: str = "",
     pub kill_selected: u64 = 0u64,
     pub last_was_bol: bool = false,
+    pub password_buf: str = "",
+    pub password_label: str = "Password: ",
     pub killed_rectangle: Vec<str> = [],
     priv last_was_kill: bool,
     pub search_match: Option<(u64, u64)>,
@@ -2318,7 +2321,7 @@ pub fn EditorState.open_shell(mut s: EditorState) needs { Subproc } {
             let started = Subproc.start_shell(bid, cwd)
             s.buffers[idx].process_running = started
             if started {
-                let _ = Subproc.send_input(bid, SHELL_PROMPT_CMD)
+                s.set_status("Shell started — Enter sends line, infinite scrollback", false)
             } else {
                 s.set_status("Subprocess unavailable", true)
             }
@@ -2329,7 +2332,6 @@ pub fn EditorState.open_shell(mut s: EditorState) needs { Subproc } {
     let started = Subproc.start_shell(bid, cwd)
     s.buffers[s.active].process_running = started
     if started {
-        let _ = Subproc.send_input(bid, SHELL_PROMPT_CMD)
         s.set_status("Shell started — Enter sends line, infinite scrollback", false)
     } else {
         s.buffers[s.active].append_ansi_chunk("Subprocess runner unavailable.\n")
@@ -2447,6 +2449,12 @@ pub fn EditorState.drain_subproc_events(mut s: EditorState) -> bool needs { Subp
                     s.buffers[idx].append_ansi_chunk(data)
                     if idx == s.active {
                         s.buffers[idx].ensure_cursor_visible(ew, eh, wm)
+                        if (s.buffers[idx].kind is .Shell) && s.buffers[idx].process_running && (s.overlay is .None) {
+                            let line = shell_trailing_prompt_line(mut s.buffers[idx])
+                            if is_shell_password_prompt(line) {
+                                open_shell_password_prompt(mut s, buf_id, line)
+                            }
+                        }
                     }
                     changed = true
                 }
@@ -2535,6 +2543,7 @@ priv fn close_overlay(mut s: EditorState) {
     s.pending_mkdir_buf_idx = 0u64
     s.pending_mkdir_reopen_find = false
     s.avy = AvyState.empty()
+    s.password_buf = ""
 }
 
 priv fn cancel_all(mut s: EditorState) {
@@ -4039,7 +4048,86 @@ priv fn handle_browse_kill_ring_key(mut s: EditorState, code: u32, key: u32, mod
     .Redraw
 }
 
+priv fn shell_trailing_prompt_line(mut b: Buffer) -> str {
+    b.sync()
+    let txt = b.text_view()
+    let pm = std.num.min<u64>(b.process_mark, txt.len())
+    let bs: [u8] = txt
+    let ls = pm
+    while ls > 0u64 && bs[ls - 1u64] != '\n' {
+        ls -= 1u64
+    }
+    txt[ls..pm].clone()
+}
+
+/// Returns true when the shell's current partial prompt line looks like a password/passphrase prompt.
+pub fn is_shell_password_prompt(raw: str) -> bool {
+    let trimmed = raw.trim()
+    let n = trimmed.len()
+    if n < 4u64 { return false }
+    let bs: [u8] = trimmed
+    if bs[n - 1u64] != ':' {
+        return false
+    }
+    let lower = std.text.with_capacity(n)
+    for i in 0u64..n {
+        let b = bs[i]
+        lower.push_byte(if b >= 'A' && b <= 'Z' { b + 32u8 } else { b })
+    }
+    std.text.contains(lower, "password")
+        || std.text.contains(lower, "passphrase")
+        || std.text.contains(lower, "passcode")
+        || lower == "pin:"
+        || std.text.contains(lower, " pin:")
+}
+
+priv fn open_shell_password_prompt(mut s: EditorState, buf_id: u64, prompt_line: str) {
+    s.prefix = .None
+    s.last_was_kill = false
+    s.password_buf = ""
+    let trimmed = prompt_line.trim()
+    s.password_label = if trimmed.len() > 0u64 { "${trimmed} " } else { "Password: " }
+    s.overlay = .PasswordPrompt { buf_id }
+    s.set_status("", false)
+}
+
+priv fn handle_password_prompt_key(mut s: EditorState, buf_id: u64, code: u32, key: u32, mods: u8) -> tui.Action needs { Subproc } {
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        s.password_buf = ""
+        close_overlay(mut s)
+        s.set_status("Password prompt canceled", false)
+        return .Redraw
+    }
+    if is_return_key(code, key, mods) {
+        let secret = s.password_buf.clone()
+        s.password_buf = ""
+        close_overlay(mut s)
+        let _ = Subproc.send_input(buf_id, "${secret}\n")
+        if find_buffer_by_id(s.buffers, buf_id) is .Some(idx) {
+            s.buffers[idx].append_ansi_chunk("\n")
+        }
+        s.set_status("", false)
+        return .Redraw
+    }
+    if code == terminal.KEY_BACKSPACE && mod_bits(mods) == 0u8 {
+        if s.password_buf.len() > 0u64 {
+            let pl = s.password_buf.len()
+            let prev = std.text.prev_grapheme(s.password_buf, pl)
+            s.password_buf = s.password_buf[0u64..prev].clone()
+        }
+        return .Redraw
+    }
+    if is_printable_scalar(code, mods) {
+        s.password_buf.push(std.text.from_scalar(code))
+        return .Redraw
+    }
+    .Redraw
+}
+
 priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
+    if s.overlay is .PasswordPrompt { buf_id } {
+        return handle_password_prompt_key(mut s, buf_id, code, key, mods)
+    }
     if s.overlay is .AvyJump {
         return handle_avy_key(mut s, code, key, mods)
     }
@@ -4409,7 +4497,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
         .ExtCmdList => return handle_ext_cmd_list_key(mut s, code, key, mods),
         .ExtCmdEdit => return handle_ext_cmd_edit_key(mut s, code, key, mods),
         .TopMenu => return handle_top_menu_key(mut s, code, key, mods),
-        .None | .AvyJump | .RegisterKey { .. } | .BrowseKillRing => .Redraw,
+        .None | .AvyJump | .RegisterKey { .. } | .BrowseKillRing | .PasswordPrompt { .. } => .Redraw,
     }
 }
 
@@ -4759,6 +4847,25 @@ priv fn shell_tab_complete_filename(mut s: EditorState) needs { std.sys.Fs } {
         summary.push("  …")
     }
     s.set_status(summary, false)
+}
+
+priv fn shell_format_command_payload(raw_line: str) -> str {
+    let trimmed = raw_line.trim()
+    if trimmed.len() == 0u64 {
+        return SHELL_PROMPT_CMD.clone()
+    }
+    if shell_is_exit_cmd(trimmed) {
+        return "${trimmed}\n"
+    }
+    let has_comment = std.text.contains(trimmed, "#")
+    let ends_sep = std.text.ends_with(trimmed, ";") || std.text.ends_with(trimmed, "&")
+    if has_comment {
+        "${trimmed}\n${SHELL_PROMPT_CMD}"
+    } else if ends_sep {
+        "${trimmed} ${SHELL_PROMPT_CMD}"
+    } else {
+        "${trimmed}; ${SHELL_PROMPT_CMD}"
+    }
 }
 
 priv fn shell_record_history(mut b: Buffer, raw_line: str) {
@@ -5113,12 +5220,17 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         match s.buffers[s.active].kind {
             .Shell => {
                 if s.buffers[s.active].process_running && s.buffers[s.active].caret >= s.buffers[s.active].process_mark {
+                    let at_shell_prompt = std.text.ends_with(shell_trailing_prompt_line(mut s.buffers[s.active]), "$ ")
                     if s.buffers[s.active].take_shell_input() is .Some(line) {
-                        shell_record_history(mut s.buffers[s.active], line)
-                        let payload = if shell_is_exit_cmd(line) {
-                            line
+                        if at_shell_prompt {
+                            shell_record_history(mut s.buffers[s.active], line)
+                        }
+                        let payload = if at_shell_prompt {
+                            let t = line.trim()
+                            if shell_is_exit_cmd(t) { "${t}\n" } else { "${t}\n" }
                         } else {
-                            "${line}${SHELL_PROMPT_CMD}"
+                            let t = line.trim()
+                            "${t}\n"
                         }
                         let _ = Subproc.send_input(s.buffers[s.active].id, payload)
                     }
@@ -5193,7 +5305,7 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     .Redraw
 }
 
-priv fn handle_ctrl_c_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action {
+priv fn handle_ctrl_c_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { Subproc } {
     s.prefix = .None
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         s.set_status("Quit", false)
@@ -5239,7 +5351,12 @@ priv fn handle_ctrl_c_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         return .Redraw
     }
     if is_ctrl(code, key, mods, 'c') {
-        s.set_status("Use C-x C-c to exit", false)
+        if (s.buffers[s.active].kind is .Shell) && s.buffers[s.active].process_running {
+            let _ = Subproc.send_input(s.buffers[s.active].id, "\u{3}")
+            s.set_status("Sent C-c", false)
+        } else {
+            s.set_status("Use C-x C-c to exit", false)
+        }
         return .Redraw
     }
     s.set_status("Unknown C-c binding", true)
@@ -5377,7 +5494,7 @@ pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mod
             },
         }
     }
-    if was_recording && s.macro_recording && !s.macro_playing && !is_ctrl(code, key, mods, 'g') {
+    if was_recording && s.macro_recording && !s.macro_playing && !is_ctrl(code, key, mods, 'g') && !(s.overlay is .PasswordPrompt { .. }) {
         s.macro_buf.push(MacroKey { code, key, mods })
     }
     act

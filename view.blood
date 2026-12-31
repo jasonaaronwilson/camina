@@ -1567,11 +1567,14 @@ priv fn draw_minibuffer(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme,
         .RenameBuffer => "Rename buffer: ",
         .NewThemePrompt => "New theme name: ",
         .ISearch { forward, .. } => if forward { "I-search: " } else { "I-search backward: " },
+        .PasswordPrompt { .. } => s.password_label,
         _ => "",
     }
     let lw = ui.tokens.str_width_with(label, s.width_method).to_u16()
     let input_w = if vw > lw + 2u16 { vw - lw - 2u16 } else { 1u16 }
-    s.prompt_input.sync_scroll(input_w, 1u16)
+    if !(s.overlay is .PasswordPrompt { .. }) {
+        s.prompt_input.sync_scroll(input_w, 1u16)
+    }
     let y_off: i16 = if vh > 0u16 { (vh - 1u16).to_i16() } else { 0i16 }
 
     v.overlay(
@@ -1587,13 +1590,25 @@ priv fn draw_minibuffer(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme,
     ) { mut v =>
         v.row(width: .Fill, height: .fixed(1u16), background: th.raised, padding: .x(1u8)) { mut v =>
             v.text(label, foreground: th.accent.foreground, bold: true)
-            tui.text_input(
-                mut v,
-                "minibuf_input",
-                mut s.prompt_input,
-                "",
-                .{ width: .Fill, foreground: th.text.foreground, background: th.raised },
-            )
+            if s.overlay is .PasswordPrompt { .. } {
+                let dots = std.text.with_capacity(s.password_buf.len())
+                let pos = 0u64
+                while pos < s.password_buf.len() {
+                    let next = std.text.next_grapheme(s.password_buf, pos)
+                    if next <= pos { break }
+                    dots.push_byte('*')
+                    pos = next
+                }
+                v.text(dots, foreground: th.text.foreground, background: th.raised)
+            } else {
+                tui.text_input(
+                    mut v,
+                    "minibuf_input",
+                    mut s.prompt_input,
+                    "",
+                    .{ width: .Fill, foreground: th.text.foreground, background: th.raised },
+                )
+            }
         }
     }
 }
@@ -1658,7 +1673,7 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
             .ExtCmdList => draw_ext_cmd_list_modal(s, mut v, th, vw, vh),
             .ExtCmdEdit => draw_ext_cmd_edit_modal(mut s, mut v, th, vw, vh),
             .TopMenu => draw_top_menu_overlay(s, mut v, th),
-            .WriteFile | .GotoLine | .SetTabWidthPrompt | .SetFillColumnPrompt | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .RenameBuffer | .NewThemePrompt | .ISearch { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
+            .WriteFile | .GotoLine | .SetTabWidthPrompt | .SetFillColumnPrompt | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .RenameBuffer | .NewThemePrompt | .ISearch { .. } | .PasswordPrompt { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
             .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmSaveThemeOnQuit | .ConfirmMakeDir | .AvyJump | .RegisterKey { .. } | .BrowseKillRing => (),
         }
     }

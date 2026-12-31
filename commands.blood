@@ -107,11 +107,12 @@ pub enum CommandId {
     AvyGotoLine,
     NarrowToRegion,
     Widen,
+    IeditMode,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(83u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(84u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -195,6 +196,7 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 80u32, title: "avy-goto-line", hint: "Jump to a visible line using overlay labels", shortcut: "C-c l", group: "Navigation" })
     cmds.push(tui.CommandSpec { id: 81u32, title: "narrow-to-region", hint: "Restrict editing view to active region", shortcut: "C-x n n", group: "Buffer" })
     cmds.push(tui.CommandSpec { id: 82u32, title: "widen", hint: "Remove narrowing and restore full buffer view", shortcut: "C-x n w", group: "Buffer" })
+    cmds.push(tui.CommandSpec { id: 83u32, title: "iedit-mode", hint: "Edit all identical occurrences simultaneously", shortcut: "C-;", group: "Edit" })
     cmds
 }
 
@@ -284,6 +286,7 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         80u32 => .Some(.AvyGotoLine),
         81u32 => .Some(.NarrowToRegion),
         82u32 => .Some(.Widen),
+        83u32 => .Some(.IeditMode),
         _ => .None,
     }
 }
@@ -395,6 +398,7 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "avy-goto-line" => .Some(.AvyGotoLine),
         "narrow-to-region" => .Some(.NarrowToRegion),
         "widen" => .Some(.Widen),
+        "iedit-mode" | "iedit" => .Some(.IeditMode),
         _ => .None,
     }
 }

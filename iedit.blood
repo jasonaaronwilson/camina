@@ -1,0 +1,214 @@
+/// Synchronized in-buffer occurrence editing (`iedit-mode`, `C-;`).
+namespace emax
+
+/// One byte range inside the accessible buffer tracked by `iedit`.
+@derive(Copy, std.Eq, std.Show)
+pub struct IeditOccurrence {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Active `iedit` session state for the active buffer.
+pub struct IeditState {
+    pub active: bool = false,
+    pub buffer_id: u64 = 0u64,
+    pub active_idx: u64 = 0u64,
+    pub occs: Vec<IeditOccurrence> = [],
+    pub whole_word: bool = true,
+}
+
+/// Creates an inactive `IeditState`.
+pub fn IeditState.empty() -> IeditState {
+    IeditState {
+        active: false,
+        buffer_id: 0u64,
+        active_idx: 0u64,
+        occs: [],
+        whole_word: true,
+    }
+}
+
+priv fn iedit_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Returns the `(start, end)` byte range of the identifier/word under or touching `caret`.
+pub fn iedit_word_at(text: str, caret: u64) -> Option<(u64, u64)> {
+    let bs: [u8] = text
+    let n = bs.len()
+    if n == 0u64 { return .None }
+    let pos = std.num.min<u64>(caret, n)
+    let anchor = if pos < n && iedit_is_word_byte(bs[pos]) {
+        pos
+    } else if pos > 0u64 && iedit_is_word_byte(bs[pos - 1u64]) {
+        pos - 1u64
+    } else {
+        return .None
+    }
+    let lo = anchor
+    while lo > 0u64 && iedit_is_word_byte(bs[lo - 1u64]) {
+        lo -= 1u64
+    }
+    let hi = anchor + 1u64
+    while hi < n && iedit_is_word_byte(bs[hi]) {
+        hi += 1u64
+    }
+    if hi > lo { .Some((lo, hi)) } else { .None }
+}
+
+/// Finds all non-overlapping occurrences of `needle` inside `text`.
+/// When `whole_word` is true, requires non-word boundaries on both sides.
+pub fn iedit_find_occurrences(text: str, needle: str, whole_word: bool) -> Vec<IeditOccurrence> {
+    let out = Vec.with_capacity<IeditOccurrence>(8u64)
+    let nlen = needle.len()
+    let tlen = text.len()
+    if nlen == 0u64 || nlen > tlen { return out }
+    let bs: [u8] = text
+    let nb: [u8] = needle
+    let i = 0u64
+    let limit = tlen - nlen
+    while i <= limit {
+        let matched = true
+        for k in 0u64..nlen {
+            if bs[i + k] != nb[k] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            let ok_left = !whole_word || i == 0u64 || !iedit_is_word_byte(bs[i - 1u64])
+            let ok_right = !whole_word || (i + nlen) >= tlen || !iedit_is_word_byte(bs[i + nlen])
+            if ok_left && ok_right {
+                out.push(IeditOccurrence { start: i, end: i + nlen })
+                i += nlen
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Returns the index of the occurrence containing `caret` (inclusive), if any.
+pub fn iedit_find_active_idx(occs: Vec<IeditOccurrence>, caret: u64) -> Option<u64> {
+    for i in 0u64..occs.len() {
+        let o = occs[i]
+        if caret >= o.start && caret <= o.end {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Collects `(rel_lo, rel_hi, is_active)` spans for buffer line `[ls..le]`.
+pub fn collect_line_iedit_spans(
+    iedit: IeditState,
+    buf_id: u64,
+    ls: u64,
+    le: u64,
+) -> Vec<(u64, u64, bool)> {
+    let out = Vec.with_capacity<(u64, u64, bool)>(4u64)
+    if !iedit.active || iedit.buffer_id != buf_id || le <= ls {
+        return out
+    }
+    for i in 0u64..iedit.occs.len() {
+        let o = iedit.occs[i]
+        if o.end > ls && o.start < le {
+            let lo = std.num.max<u64>(o.start, ls) - ls
+            let hi = std.num.min<u64>(o.end, le) - ls
+            if hi > lo {
+                out.push((lo, hi, i == iedit.active_idx))
+            }
+        }
+    }
+    out
+}
+
+/// Synchronizes all sibling `iedit` occurrences after an edit in the active occurrence.
+pub fn sync_iedit_after_edit(
+    mut iedit: IeditState,
+    mut buf: Buffer,
+    prev_len: u64,
+    prev_caret: u64,
+    prev_occ: IeditOccurrence,
+    active_idx: u64,
+) {
+    if !iedit.active || iedit.buffer_id != buf.id {
+        return
+    }
+    buf.sync()
+    let new_len = buf.text_len()
+    let delta: i64 = new_len.to_i64() - prev_len.to_i64()
+    if delta == 0i64 {
+        if iedit_find_active_idx(iedit.occs, buf.caret) is .Some(ni) {
+            iedit.active_idx = ni
+        }
+        return
+    }
+    if prev_caret < prev_occ.start || prev_caret > prev_occ.end {
+        // Edit happened outside the active occurrence; stop iedit cleanly to avoid corrupting offsets.
+        iedit.active = false
+        iedit.occs.clear()
+        return
+    }
+    let old_occ_len = prev_occ.end - prev_occ.start
+    let new_occ_len_i = old_occ_len.to_i64() + delta
+    if new_occ_len_i < 0i64 {
+        iedit.active = false
+        iedit.occs.clear()
+        return
+    }
+    let new_start = prev_occ.start
+    let new_end = new_start + new_occ_len_i.to_u64()
+    if new_end > new_len {
+        iedit.active = false
+        iedit.occs.clear()
+        return
+    }
+    let new_word = buf.text_view()[new_start..new_end].clone()
+
+    // Shift occurrences after active_idx by delta first so we can address their true current offsets.
+    let n = iedit.occs.len()
+    let cur_occs = Vec.with_capacity<IeditOccurrence>(n)
+    for i in 0u64..n {
+        let o = iedit.occs[i]
+        if i < active_idx {
+            cur_occs.push(o)
+        } else if i == active_idx {
+            cur_occs.push(IeditOccurrence { start: new_start, end: new_end })
+        } else {
+            let s_shifted = (o.start.to_i64() + delta).to_u64()
+            let e_shifted = (o.end.to_i64() + delta).to_u64()
+            cur_occs.push(IeditOccurrence { start: s_shifted, end: e_shifted })
+        }
+    }
+
+    // Apply replacement to every sibling occurrence from highest offset down to lowest.
+    let saved_caret = buf.caret
+    let rev_i = n
+    while rev_i > 0u64 {
+        rev_i -= 1u64
+        if rev_i != active_idx {
+            let o = cur_occs[rev_i]
+            let _ = buf.replace_range_keep_caret(o.start, o.end, new_word.clone())
+            if o.end <= saved_caret {
+                let d: i64 = new_word.len().to_i64() - (o.end - o.start).to_i64()
+                saved_caret = (saved_caret.to_i64() + d).to_u64()
+            }
+        }
+    }
+    buf.caret = buf.clamp_offset(saved_caret)
+
+    // Recompute final shifted offsets for every occurrence.
+    let running_shift: i64 = 0i64
+    let new_wlen = new_word.len().to_i64()
+    for i in 0u64..n {
+        let o = iedit.occs[i]
+        let ns = (o.start.to_i64() + running_shift).to_u64()
+        let ne = ns + new_wlen.to_u64()
+        let old_wlen = (o.end - o.start).to_i64()
+        iedit.occs[i] = IeditOccurrence { start: ns, end: ne }
+        running_shift += new_wlen - old_wlen
+    }
+    iedit.active_idx = active_idx
+}

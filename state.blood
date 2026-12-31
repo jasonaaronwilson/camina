@@ -218,6 +218,7 @@ pub struct EditorState {
     pub ext_cmd_draft: ExtCmdDraft = ExtCmdDraft.empty(),
     pub dabbrev: DabbrevState = DabbrevState {},
     pub avy: AvyState = AvyState.empty(),
+    pub iedit: IeditState = IeditState.empty(),
     priv mouse_selecting: bool = false,
     priv mouse_anchor: u64 = 0u64,
     priv last_git_cwd: Option<str> = .None,
@@ -2542,6 +2543,12 @@ priv fn cancel_all(mut s: EditorState) {
     if s.macro_playing {
         s.macro_playing = false
     }
+    if s.iedit.active {
+        s.iedit = IeditState.empty()
+        s.last_was_kill = false
+        s.set_status("iedit exited", false)
+        return
+    }
     s.buffers[s.active].clear_mark()
     s.last_was_kill = false
     s.set_status("Quit", false)
@@ -3282,6 +3289,7 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             if s.buffers[s.active].kind is .Image | .Hexl {
                 s.set_status("Narrow not available in this buffer", false)
             } else if s.buffers[s.active].narrow_to_region() {
+                s.iedit = IeditState.empty()
                 sync_other_pane_after_edit(mut s)
                 s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
                 s.set_status("Narrowed to region (C-x n w to widen)", false)
@@ -3293,6 +3301,7 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         },
         .Widen => {
             if s.buffers[s.active].widen() {
+                s.iedit = IeditState.empty()
                 sync_other_pane_after_edit(mut s)
                 s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
                 s.set_status("Buffer widened", false)
@@ -3300,6 +3309,10 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
                 s.set_status("Buffer is not narrowed", false)
             }
             s.last_was_kill = false
+            .Redraw
+        },
+        .IeditMode => {
+            toggle_iedit(mut s)
             .Redraw
         },
     }
@@ -4234,9 +4247,70 @@ priv fn handle_meta_g_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     .Redraw
 }
 
+priv fn toggle_iedit(mut s: EditorState) {
+    s.last_was_kill = false
+    if s.iedit.active {
+        s.iedit = IeditState.empty()
+        s.set_status("iedit exited", false)
+        return
+    }
+    if s.buffers[s.active].kind is .Image | .Hexl {
+        s.set_status("iedit not available in this buffer", false)
+        return
+    }
+    s.buffers[s.active].sync()
+    let caret = s.buffers[s.active].caret
+    let (needle, whole_word) = match s.buffers[s.active].selection_range() {
+        .Some((lo, hi)) => {
+            let txt = s.buffers[s.active].text_view()[lo..hi].clone()
+            (txt, false)
+        },
+        .None => {
+            match iedit_word_at(s.buffers[s.active].text_view().clone(), caret) {
+                .Some((lo, hi)) => {
+                    let txt = s.buffers[s.active].text_view()[lo..hi].clone()
+                    (txt, true)
+                },
+                .None => {
+                    s.set_status("iedit: no symbol at point", false)
+                    return
+                },
+            }
+        },
+    }
+    let occs = iedit_find_occurrences(s.buffers[s.active].text_view().clone(), needle, whole_word)
+    if occs.len() == 0u64 {
+        s.set_status("iedit: no occurrences found", false)
+        return
+    }
+    let active_idx = match iedit_find_active_idx(occs, caret) {
+        .Some(i) => i,
+        .None => 0u64,
+    }
+    let count = occs.len()
+    s.iedit = IeditState {
+        active: true,
+        buffer_id: s.buffers[s.active].id,
+        active_idx,
+        occs,
+        whole_word,
+    }
+    s.buffers[s.active].clear_mark()
+    s.set_status("iedit: ${count} occurrences (C-; or C-g to exit)", false)
+}
+
 priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     if is_ctrl(code, key, mods, 'g') {
         cancel_all(mut s)
+        return .Redraw
+    }
+    if mod_bits(mods) == terminal.MOD_CTRL && code == ';' {
+        toggle_iedit(mut s)
+        return .Redraw
+    }
+    if s.iedit.active && code == terminal.KEY_ESCAPE && mod_bits(mods) == 0u8 {
+        s.iedit = IeditState.empty()
+        s.set_status("iedit exited", false)
         return .Redraw
     }
     if is_ctrl(code, key, mods, 'c') {
@@ -4274,6 +4348,18 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     let m = mod_bits(mods)
     let is_kill = false
     let handled = true
+    let iedit_was = s.iedit.active && s.iedit.buffer_id == s.buffers[s.active].id && s.iedit.active_idx < s.iedit.occs.len()
+    let iedit_prev_len = if iedit_was { s.buffers[s.active].text_len() } else { 0u64 }
+    let iedit_prev_caret = if iedit_was { s.buffers[s.active].caret } else { 0u64 }
+    let iedit_idx = if iedit_was {
+        match iedit_find_active_idx(s.iedit.occs, iedit_prev_caret) {
+            .Some(i) => i,
+            .None => s.iedit.active_idx,
+        }
+    } else {
+        0u64
+    }
+    let iedit_prev_occ = if iedit_was { s.iedit.occs[iedit_idx] } else { IeditOccurrence { start: 0u64, end: 0u64 } }
 
     if is_ctrl(code, key, mods, 'f') || (code == terminal.KEY_RIGHT && m == 0u8) {
         s.buffers[s.active].move_forward_char()
@@ -4478,6 +4564,9 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
 
     if !is_kill { s.last_was_kill = false }
     s.dabbrev.active = false
+    if handled && iedit_was {
+        sync_iedit_after_edit(mut s.iedit, mut s.buffers[s.active], iedit_prev_len, iedit_prev_caret, iedit_prev_occ, iedit_idx)
+    }
     if handled {
         sync_other_pane_after_edit(mut s)
     }

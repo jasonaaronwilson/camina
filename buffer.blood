@@ -879,6 +879,26 @@ pub fn Buffer.insert_text(mut b: Buffer, text: str) -> bool {
     apply_replace(mut b, p, p, text.clone())
 }
 
+/// Replaces bytes `[start..end)` with `text` while keeping the caret anchored logically.
+pub fn Buffer.replace_range_keep_caret(mut b: Buffer, start: u64, end: u64, move text: str) -> bool {
+    b.sync()
+    let prev_caret = b.caret
+    let ins_len = text.len()
+    let old_len = if end > start { end - start } else { 0u64 }
+    let ok = apply_replace(mut b, start, end, move text)
+    if ok {
+        let next_caret = if prev_caret <= start {
+            prev_caret
+        } else if prev_caret >= end {
+            (prev_caret.to_i64() + ins_len.to_i64() - old_len.to_i64()).to_u64()
+        } else {
+            start + ins_len
+        }
+        b.caret = clamp_char_offset(b.cache, next_caret)
+    }
+    ok
+}
+
 /// Inserts a newline at the caret and keeps the caret before the inserted newline (`C-o`).
 pub fn Buffer.insert_open_line(mut b: Buffer) -> bool {
     b.sync()

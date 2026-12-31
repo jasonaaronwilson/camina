@@ -4387,3 +4387,61 @@ test "narrow-to-region and widen restrict editing, preserve full save, and show 
         assert s.buffers[s.active].caret == 16u64
     }
 }
+
+test "iedit-mode renames all occurrences in real time and respects narrow-to-region" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 12u16
+        let src = "let x = 0;\nfn f() {\n  let x = 1;\n  let y = x + x;\n  let xy = 2;\n}\n"
+        let src_len = src.len()
+        s.buffers[s.active] = Buffer.new(1u64, "ie.txt", .None, src)
+
+        assert command_from_name("iedit-mode") is .Some(.IeditMode)
+        assert command_from_name("iedit") is .Some(.IeditMode)
+
+        // Narrow to inside `fn f() { ... }` (starts at offset 11 "fn f()")
+        s.buffers[s.active].mark = .Some(11u64)
+        s.buffers[s.active].caret = src_len
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'n', 0u8)
+        let _ = press_key(mut s, 'n', 0u8)
+        assert s.buffers[s.active].is_narrowed
+
+        // Move caret to middle occurrence of `x` (line "  let y = x + x;")
+        let mid_x = 32u64
+        assert s.buffers[s.active].text_view()[mid_x..mid_x + 1u64] == "x"
+        s.buffers[s.active].caret = mid_x + 1u64
+
+        // Activate iedit with C-;
+        let _ = press_key(mut s, ';', terminal.MOD_CTRL)
+        assert s.iedit.active
+        assert s.iedit.occs.len() == 3u64
+        assert s.iedit.active_idx == 1u64
+
+        // Modeline displays both Narrow and Iedit
+        let app = tui.TestApp.new<Msg>(80u16, 12u16)
+        draw_and_audit(mut app, mut s, "iedit-narrow")
+        let modeline = app.row(10u64)
+        assert std.text.contains(modeline, "Narrow")
+        assert std.text.contains(modeline, "Iedit")
+
+        // Backspace 'x' and type "val": all 3 occurrences change simultaneously, `xy` is untouched
+        let _ = press_key(mut s, terminal.KEY_BACKSPACE, 0u8)
+        let _ = press_key(mut s, 'v', 0u8)
+        let _ = press_key(mut s, 'a', 0u8)
+        let _ = press_key(mut s, 'l', 0u8)
+        assert s.buffers[s.active].text_view() == "fn f() {\n  let val = 1;\n  let y = val + val;\n  let xy = 2;\n}\n"
+
+        // Single keystroke C-; exits iedit
+        let _ = press_key(mut s, ';', terminal.MOD_CTRL)
+        assert !s.iedit.active
+        assert s.status_msg == "iedit exited"
+
+        // Widening shows outer `let x = 0;` was completely untouched
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'n', 0u8)
+        let _ = press_key(mut s, 'w', 0u8)
+        assert s.buffers[s.active].text_view() == "let x = 0;\nfn f() {\n  let val = 1;\n  let y = val + val;\n  let xy = 2;\n}\n"
+    }
+}

@@ -3386,7 +3386,7 @@ test "top bar side panels, cascading menu, and MRU buffer tabs with overflow" {
         assert s.handle_msg(.ToggleRightPanel) is .Redraw
         assert s.right_panel_open
         draw_and_audit(mut app, mut s, "topbar-panels")
-        assert app.contains("Left Panel")
+        assert app.contains("Undo Tree")
         assert app.contains("Right Panel")
         assert s.handle_msg(.ToggleLeftPanel) is .Redraw
         assert s.handle_msg(.ToggleRightPanel) is .Redraw
@@ -4485,5 +4485,58 @@ test "narrow-to-block narrows to top-level brace blocks and defuns with attached
         s.buffers[s.active].caret = idx_plus
         let _ = s.execute_command(.NarrowToBlock)
         assert s.buffers[s.active].text_view() == ";; Add two\n(defun add (a b)\n  (+ a b))\n"
+    }
+}
+
+test "undo-tree preserves alternate branches, renders ASCII tree in left panel, and jumps between timelines" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 100u16
+        s.viewport_rows = 24u16
+        s.buffers[s.active] = Buffer.new(1u64, "tree.txt", .None, "base\n")
+        assert command_from_name("undo-tree-visualize") is .Some(.UndoTreeVisualize)
+        assert command_from_name("undo-tree") is .Some(.UndoTreeVisualize)
+        assert command_from_name("undo-tree-next-branch") is .Some(.UndoTreeNextBranch)
+
+        // Branch 1: insert "alpha"
+        let _ = s.buffers[s.active].insert_text("alpha ")
+        assert s.buffers[s.active].text_view() == "alpha base\n"
+        assert s.buffers[s.active].undo_tree.node_count() == 2u64
+
+        // Undo back to node 0 ("base\n")
+        assert s.buffers[s.active].undo()
+        assert s.buffers[s.active].text_view() == "base\n"
+        assert !s.buffers[s.active].is_dirty()
+
+        // Branch 2: insert "beta" — branch 1 ("alpha") is NOT lost!
+        let _ = s.buffers[s.active].insert_text("beta ")
+        assert s.buffers[s.active].text_view() == "beta base\n"
+        assert s.buffers[s.active].undo_tree.node_count() == 3u64
+        assert s.buffers[s.active].undo_tree.nodes[0].children.len() == 2u64
+
+        // Open left panel with C-c u and verify Undo Tree + diff render
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'u', 0u8)
+        assert s.left_panel_open
+        let app = tui.TestApp.new<Msg>(100u16, 24u16)
+        draw_and_audit(mut app, mut s, "undo-tree")
+        let full_frame = std.text.with_capacity(2400u64)
+        for r in 0u64..24u64 {
+            full_frame.push(app.row(r))
+            full_frame.push("\n")
+        }
+        assert std.text.contains(full_frame, "Undo Tree")
+        assert std.text.contains(full_frame, "#0 init")
+        assert std.text.contains(full_frame, "#1")
+        assert std.text.contains(full_frame, "#2")
+        assert std.text.contains(full_frame, "Diff:")
+
+        // Switch to sibling branch ("alpha base\n") via undo-tree-next-branch
+        let _ = s.execute_command(.UndoTreeNextBranch)
+        assert s.buffers[s.active].text_view() == "alpha base\n"
+
+        // Jump directly to branch 2 via Msg.JumpUndoNode
+        let _ = s.handle_msg(Msg.JumpUndoNode { node_id: 2u64 })
+        assert s.buffers[s.active].text_view() == "beta base\n"
     }
 }

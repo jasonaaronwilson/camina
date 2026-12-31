@@ -109,11 +109,13 @@ pub enum CommandId {
     Widen,
     IeditMode,
     NarrowToBlock,
+    UndoTreeVisualize,
+    UndoTreeNextBranch,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(85u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(87u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -199,6 +201,8 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 82u32, title: "widen", hint: "Remove narrowing and restore full buffer view", shortcut: "C-x n w", group: "Buffer" })
     cmds.push(tui.CommandSpec { id: 83u32, title: "iedit-mode", hint: "Edit all identical occurrences simultaneously", shortcut: "C-;", group: "Edit" })
     cmds.push(tui.CommandSpec { id: 84u32, title: "narrow-to-block", hint: "Narrow to enclosing top-level block and its comments", shortcut: "C-x n d", group: "Buffer" })
+    cmds.push(tui.CommandSpec { id: 85u32, title: "undo-tree-visualize", hint: "Toggle branching undo-tree visualizer in the left panel", shortcut: "C-c u", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 86u32, title: "undo-tree-next-branch", hint: "Cycle to the next sibling timeline branch in undo-tree", shortcut: "", group: "Edit" })
     cmds
 }
 
@@ -290,6 +294,8 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         82u32 => .Some(.Widen),
         83u32 => .Some(.IeditMode),
         84u32 => .Some(.NarrowToBlock),
+        85u32 => .Some(.UndoTreeVisualize),
+        86u32 => .Some(.UndoTreeNextBranch),
         _ => .None,
     }
 }
@@ -403,6 +409,8 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "widen" => .Some(.Widen),
         "iedit-mode" | "iedit" => .Some(.IeditMode),
         "narrow-to-block" | "narrow-to-defun" => .Some(.NarrowToBlock),
+        "undo-tree-visualize" | "undo-tree" => .Some(.UndoTreeVisualize),
+        "undo-tree-next-branch" => .Some(.UndoTreeNextBranch),
         _ => .None,
     }
 }

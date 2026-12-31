@@ -34,6 +34,7 @@ pub enum Msg {
     RunMenuItem { idx: u64 },
     OpenBufferOverflow,
     SubprocPoll,
+    JumpUndoNode { node_id: u64 },
 }
 
 /// Active Emacs key prefix state.
@@ -3338,6 +3339,22 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             s.last_was_kill = false
             .Redraw
         },
+        .UndoTreeVisualize => {
+            s.left_panel_open = !s.left_panel_open
+            s.set_status(if s.left_panel_open { "Undo tree opened (click node to jump)" } else { "Undo tree closed" }, false)
+            .Redraw
+        },
+        .UndoTreeNextBranch => {
+            if s.buffers[s.active].undo_tree_next_branch() {
+                s.iedit = IeditState.empty()
+                sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+                s.set_status("Undo tree: node #${s.buffers[s.active].undo_tree.current}", false)
+            } else {
+                s.set_status("No alternate branch at this node", false)
+            }
+            .Redraw
+        },
     }
 }
 
@@ -4635,6 +4652,11 @@ priv fn handle_ctrl_c_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         open_avy(mut s, .Line)
         return .Redraw
     }
+    if mod_bits(mods) == 0u8 && (code == 'u' || code == 'U') {
+        s.left_panel_open = !s.left_panel_open
+        s.set_status(if s.left_panel_open { "Undo tree opened (click node to jump)" } else { "Undo tree closed" }, false)
+        return .Redraw
+    }
     if is_ctrl(code, key, mods, 'c') {
         s.set_status("Use C-x C-c to exit", false)
         return .Redraw
@@ -4840,6 +4862,16 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
         .InstallVsxRow { idx } => handle_install_theme_msg(mut s, .InstallVsxRow { idx }),
         .SearchVsxNow => handle_install_theme_msg(mut s, .SearchVsxNow),
         .ToggleLeftPanel => { s.left_panel_open = !s.left_panel_open; .Redraw },
+        .JumpUndoNode { node_id } => {
+            if s.buffers[s.active].undo_tree_jump(node_id) {
+                s.iedit = IeditState.empty()
+                sync_other_pane_after_edit(mut s)
+                let (ew, eh) = s.editor_dims()
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+                s.set_status("Undo tree: node #${node_id}", false)
+            }
+            .Redraw
+        },
         .ToggleRightPanel => { s.right_panel_open = !s.right_panel_open; .Redraw },
         .ToggleTopMenu => {
             if s.overlay is .TopMenu {

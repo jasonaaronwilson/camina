@@ -201,11 +201,11 @@ pub fn draw_top_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16
     }
 }
 
-/// Renders a collapsible placeholder side panel on the left or right edge.
-pub fn draw_side_panel(mut v: tui.View<Msg>, th: tui.Theme, is_left: bool, panel_w: u16) {
+/// Renders the left Undo Tree panel or collapsible right placeholder side panel.
+pub fn draw_side_panel(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, is_left: bool, panel_w: u16) {
     if panel_w == 0u16 { return }
     let key = if is_left { "left_panel" } else { "right_panel" }
-    let title = if is_left { "Left Panel" } else { "Right Panel" }
+    let title = if is_left { "Undo Tree" } else { "Right Panel" }
     let close_msg = if is_left { Msg.ToggleLeftPanel } else { Msg.ToggleRightPanel }
     v.col_keyed(key, width: .fixed(panel_w), height: .Fill, background: th.raised, border: .Single, border_color: th.border, padding: .x(1u8), clip: true) { mut v =>
         v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
@@ -217,7 +217,63 @@ pub fn draw_side_panel(mut v: tui.View<Msg>, th: tui.Theme, is_left: bool, panel
             }
         }
         v.divider(foreground: th.border, border: .Single)
-        v.text("Empty panel", foreground: th.faint.foreground)
+        if !is_left {
+            v.text("Empty panel", foreground: th.faint.foreground)
+            return
+        }
+        let tree = s.buffers[s.active].undo_tree
+        let rows = build_undo_tree_rows(tree)
+        let diffs = build_undo_diff_preview(tree, 6u64)
+        let total_rows = rows.len()
+        let avail = if s.viewport_rows > 6u16 { (s.viewport_rows - 6u16).to_u64() } else { 4u64 }
+        let diff_reserve = if diffs.len() > 0u64 { diffs.len() + 2u64 } else { 0u64 }
+        let tree_cap = if avail > diff_reserve { avail - diff_reserve } else { 2u64 }
+        let cur_row = 0u64
+        for ri in 0u64..total_rows {
+            if rows[ri].is_current {
+                cur_row = ri
+                break
+            }
+        }
+        let start = if total_rows > tree_cap && cur_row >= tree_cap {
+            cur_row + 1u64 - tree_cap
+        } else {
+            0u64
+        }
+        let end = std.num.min<u64>(total_rows, start + tree_cap)
+        for ri in start..end {
+            let r = rows[ri]
+            let row_bg = if r.is_current { th.selected } else { th.raised }
+            let m_fg = if r.is_current {
+                th.accent.foreground
+            } else if r.is_saved {
+                th.ok.foreground
+            } else {
+                th.quiet.foreground
+            }
+            let l_fg = if r.is_current { th.text.foreground } else { th.quiet.foreground }
+            v.indexed(r.node_id) { mut v =>
+                v.row_keyed("ut_row", width: .Fill, height: .fixed(1u16), background: row_bg, hover_background: th.selected, gap: 0u8) { mut v =>
+                    v.on_click(Msg.JumpUndoNode { node_id: r.node_id })
+                    if r.prefix.len() > 0u64 {
+                        v.text(r.prefix, foreground: th.faint.foreground, background: row_bg)
+                    }
+                    v.text("${r.marker} ", foreground: m_fg, background: row_bg, bold: r.is_current || r.is_saved)
+                    v.text_untrusted(r.label, foreground: l_fg, background: row_bg, bold: r.is_current)
+                }
+            }
+        }
+        v.spacer(.Fill, .Fill)
+        if diffs.len() > 0u64 {
+            v.divider(foreground: th.border, border: .Single)
+            v.text("Diff:", foreground: th.title.foreground, bold: true)
+            for di in 0u64..diffs.len() {
+                let d = diffs[di]
+                let prefix = if d.is_add { "+ " } else { "- " }
+                let fg = if d.is_add { th.ok.foreground } else { th.danger.foreground }
+                v.text_untrusted("${prefix}${d.text}", foreground: fg)
+            }
+        }
     }
 }
 

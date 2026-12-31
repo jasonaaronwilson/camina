@@ -1,0 +1,247 @@
+/// Branching undo-tree history and ASCII tree layout for the left side panel.
+namespace emax
+
+priv const UNDO_TREE_MAX_NODES: u64 = 128u64
+
+/// One snapshot node in a buffer's branching undo history graph.
+pub struct UndoNode {
+    pub id: u64,
+    pub parent: Option<u64>,
+    pub children: Vec<u64>,
+    pub text: str,
+    pub caret: u64,
+    pub label: str,
+}
+
+/// Per-buffer branching undo tree (preserves alternate timelines after undo + edit).
+pub struct UndoTree {
+    pub nodes: Vec<UndoNode>,
+    pub current: u64,
+    pub saved_node: Option<u64>,
+    pub enabled: bool = true,
+}
+
+/// One formatted line in the ASCII undo tree panel.
+pub struct UndoTreeRow {
+    pub node_id: u64,
+    pub prefix: str,
+    pub marker: str,
+    pub label: str,
+    pub is_current: bool,
+    pub is_saved: bool,
+}
+
+/// One line in the compact node diff preview.
+pub struct UndoDiffLine {
+    pub is_add: bool,
+    pub text: str,
+}
+
+/// Creates a new `UndoTree` rooted at `initial_text`.
+pub fn UndoTree.new(initial_text: str, caret: u64) -> UndoTree {
+    let nodes = Vec.with_capacity<UndoNode>(16u64)
+    nodes.push(UndoNode {
+        id: 0u64,
+        parent: .None,
+        children: Vec.new<u64>(),
+        text: initial_text.clone(),
+        caret,
+        label: "init",
+    })
+    UndoTree {
+        nodes,
+        current: 0u64,
+        saved_node: .Some(0u64),
+        enabled: true,
+    }
+}
+
+/// Records a new state as a child of `current` (never discarding existing redo branches).
+pub fn UndoTree.record(mut t: UndoTree, new_text: str, caret: u64, del_len: u64, ins_len: u64) {
+    if !t.enabled { return }
+    if t.nodes.len() == 0u64 { return }
+    let cur = t.current
+    if cur < t.nodes.len() && t.nodes[cur].text == new_text {
+        t.nodes[cur].caret = caret
+        return
+    }
+    if t.nodes.len() >= UNDO_TREE_MAX_NODES {
+        return
+    }
+    let id = t.nodes.len()
+    let lbl = if del_len > 0u64 && ins_len > 0u64 {
+        "~${del_len}+${ins_len}"
+    } else if ins_len > 0u64 {
+        "+${ins_len}b"
+    } else if del_len > 0u64 {
+        "-${del_len}b"
+    } else {
+        "edit"
+    }
+    t.nodes.push(UndoNode {
+        id,
+        parent: .Some(cur),
+        children: Vec.new<u64>(),
+        text: new_text.clone(),
+        caret,
+        label: lbl,
+    })
+    if cur < t.nodes.len() {
+        t.nodes[cur].children.push(id)
+    }
+    t.current = id
+}
+
+/// Steps to the parent node, returning the target node ID if one exists.
+pub fn UndoTree.step_undo(mut t: UndoTree) -> Option<u64> {
+    if t.current >= t.nodes.len() { return .None }
+    match t.nodes[t.current].parent {
+        .Some(p) => {
+            t.current = p
+            .Some(p)
+        },
+        .None => .None,
+    }
+}
+
+/// Steps to the most recent child node, returning the target node ID if one exists.
+pub fn UndoTree.step_redo(mut t: UndoTree) -> Option<u64> {
+    if t.current >= t.nodes.len() { return .None }
+    let ch_len = t.nodes[t.current].children.len()
+    if ch_len == 0u64 { return .None }
+    let next = t.nodes[t.current].children[ch_len - 1u64]
+    t.current = next
+    .Some(next)
+}
+
+/// Cycles to the next sibling branch of `current` (if `current` has a parent with >=2 children).
+pub fn UndoTree.next_branch(mut t: UndoTree) -> Option<u64> {
+    if t.current >= t.nodes.len() { return .None }
+    let .Some(p) = t.nodes[t.current].parent else { return .None }
+    if p >= t.nodes.len() { return .None }
+    let sibs = t.nodes[p].children.len()
+    if sibs < 2u64 { return .None }
+    let pos = 0u64
+    for i in 0u64..sibs {
+        if t.nodes[p].children[i] == t.current {
+            pos = i
+            break
+        }
+    }
+    let target = t.nodes[p].children[(pos + 1u64) % sibs]
+    t.current = target
+    .Some(target)
+}
+
+/// Marks the current node as matching the saved state on disk.
+pub fn UndoTree.mark_saved(mut t: UndoTree) {
+    t.saved_node = .Some(t.current)
+}
+
+/// Whether the current node differs from the saved node.
+pub fn UndoTree.is_dirty(t: UndoTree) -> bool {
+    match t.saved_node {
+        .Some(s) => t.current != s,
+        .None => true,
+    }
+}
+
+/// Total number of nodes recorded in the tree.
+pub fn UndoTree.node_count(t: UndoTree) -> u64 {
+    t.nodes.len()
+}
+
+priv fn push_tree_dfs(
+    t: UndoTree,
+    node_id: u64,
+    branch_prefix: str,
+    is_last: bool,
+    is_root: bool,
+    mut rows: Vec<UndoTreeRow>,
+) {
+    if node_id >= t.nodes.len() { return }
+    let is_cur = node_id == t.current
+    let is_sav = t.saved_node is .Some(s) && s == node_id
+    let pfx = if is_root {
+        ""
+    } else if is_last {
+        "${branch_prefix}└─"
+    } else {
+        "${branch_prefix}├─"
+    }
+    let marker = if is_cur { "*" } else if is_sav { "s" } else { "o" }
+    let lbl = "#${node_id} ${t.nodes[node_id].label}"
+    rows.push(UndoTreeRow {
+        node_id,
+        prefix: pfx,
+        marker,
+        label: lbl,
+        is_current: is_cur,
+        is_saved: is_sav,
+    })
+    let child_prefix = if is_root {
+        ""
+    } else if is_last {
+        "${branch_prefix}  "
+    } else {
+        "${branch_prefix}│ "
+    }
+    let cn = t.nodes[node_id].children.len()
+    for i in 0u64..cn {
+        let cid = t.nodes[node_id].children[i]
+        push_tree_dfs(t, cid, child_prefix.clone(), i + 1u64 == cn, false, mut rows)
+    }
+}
+
+/// Flattens the undo tree into display rows with ASCII/box-drawing branch connectors.
+pub fn build_undo_tree_rows(t: UndoTree) -> Vec<UndoTreeRow> {
+    let rows = Vec.with_capacity<UndoTreeRow>(t.nodes.len())
+    if t.nodes.len() == 0u64 { return rows }
+    push_tree_dfs(t, 0u64, "", true, true, mut rows)
+    rows
+}
+
+priv fn split_lines_simple(s: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(16u64)
+    let bs: [u8] = s
+    let n = bs.len()
+    let pos = 0u64
+    while pos <= n {
+        let nl = std.bytes.find_byte(bs, pos, n, '\n')
+        out.push(s[pos..nl].clone())
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    out
+}
+
+/// Computes a compact line-level diff between `current`'s parent and `current`.
+pub fn build_undo_diff_preview(t: UndoTree, max_lines: u64) -> Vec<UndoDiffLine> {
+    let out = Vec.with_capacity<UndoDiffLine>(8u64)
+    if max_lines == 0u64 || t.current >= t.nodes.len() { return out }
+    let .Some(pid) = t.nodes[t.current].parent else { return out }
+    if pid >= t.nodes.len() { return out }
+    let old_lines = split_lines_simple(t.nodes[pid].text)
+    let new_lines = split_lines_simple(t.nodes[t.current].text)
+    let on = old_lines.len()
+    let nn = new_lines.len()
+    let common = std.num.min<u64>(on, nn)
+    for i in 0u64..common {
+        if out.len() >= max_lines { return out }
+        if old_lines[i] != new_lines[i] {
+            out.push(UndoDiffLine { is_add: false, text: old_lines[i].clone() })
+            if out.len() < max_lines {
+                out.push(UndoDiffLine { is_add: true, text: new_lines[i].clone() })
+            }
+        }
+    }
+    for i in common..on {
+        if out.len() >= max_lines { return out }
+        out.push(UndoDiffLine { is_add: false, text: old_lines[i].clone() })
+    }
+    for i in common..nn {
+        if out.len() >= max_lines { return out }
+        out.push(UndoDiffLine { is_add: true, text: new_lines[i].clone() })
+    }
+    out
+}

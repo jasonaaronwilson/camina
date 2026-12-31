@@ -55,6 +55,7 @@ pub struct Buffer {
     pub is_narrowed: bool = false,
     priv narrow_prefix: str = "",
     priv narrow_suffix: str = "",
+    pub undo_tree: UndoTree = UndoTree.new("", 0u64),
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {
@@ -246,6 +247,7 @@ pub fn Buffer.new(id: u64, move name: str, path: Option<str>, move raw_text: str
         ansi_state: AnsiState.new(),
     }
     b.sync()
+    b.undo_tree = UndoTree.new(b.cache.clone(), 0u64)
     move b
 }
 
@@ -316,6 +318,7 @@ pub fn Buffer.mark_saved(mut b: Buffer, path: str, move new_name: str) {
     b.name = move new_name
     b.dirty = false
     b.saved_undo_len = .Some(b.doc.undo_len())
+    b.undo_tree.mark_saved()
 }
 
 /// Replaces buffer contents with freshly read disk text (resetting history and cursor).
@@ -339,6 +342,7 @@ pub fn Buffer.replace_all_from_disk(mut b: Buffer, move raw_text: str) {
     b.narrow_suffix = ""
     b.cache_valid = false
     b.sync()
+    b.undo_tree = UndoTree.new(b.cache.clone(), 0u64)
 }
 
 /// Restricts the visible and editable portion of the buffer to bytes `[lo..hi)`.
@@ -880,6 +884,17 @@ priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bo
     b.goal_col = .None
     b.recenter_phase = 0u8
     b.dirty = true
+    let full_now = if b.is_narrowed {
+        let full = std.text.with_capacity(b.narrow_prefix.len() + b.cache.len() + b.narrow_suffix.len())
+        full.push(b.narrow_prefix)
+        full.push(b.cache)
+        full.push(b.narrow_suffix)
+        full
+    } else {
+        b.cache.clone()
+    }
+    let caret_full = if b.is_narrowed { b.narrow_prefix.len() + b.caret } else { b.caret }
+    b.undo_tree.record(full_now, caret_full, delta.deleted_len, delta.inserted_len)
     true
 }
 
@@ -1149,14 +1164,74 @@ priv fn step_history(mut b: Buffer, redo: bool) -> bool {
     true
 }
 
-/// Undoes the last document edit (`C-/` or `C-_`).
-pub fn Buffer.undo(mut b: Buffer) -> bool {
-    step_history(mut b, false)
+priv fn restore_undo_node(mut b: Buffer, node_id: u64) -> bool {
+    if node_id >= b.undo_tree.nodes.len() { return false }
+    b.sync()
+    let txt = b.undo_tree.nodes[node_id].text.clone()
+    let target_caret = b.undo_tree.nodes[node_id].caret
+    let old_lines = b.line_starts.len()
+    let cur_len = b.cache.len()
+    // Find first differing byte to keep git gutter marks aligned across undo/redo/branch jumps.
+    let old_bs: [u8] = b.cache
+    let new_bs: [u8] = txt
+    let min_len = std.num.min<u64>(old_bs.len(), new_bs.len())
+    let diff_at = 0u64
+    while diff_at < min_len && old_bs[diff_at] == new_bs[diff_at] {
+        diff_at += 1u64
+    }
+    let edit_line = b.line_of_offset(diff_at)
+    let at_line_start = edit_line < old_lines && diff_at == b.line_starts[edit_line]
+
+    b.undo_tree.current = node_id
+    b.is_narrowed = false
+    b.narrow_prefix = ""
+    b.narrow_suffix = ""
+    let rev = b.doc.rev()
+    let sel = ui.doc.Selection { anchor: 0u64, caret: cur_len }
+    if b.doc.apply(rev, ui.doc.Edit.Replace { selection: sel, text: move txt }) is .Some(delta) {
+        b.last_delta = .Some(delta)
+    } else {
+        b.last_delta = .None
+    }
+    b.cache_valid = false
+    b.sync()
+    shift_git_marks(mut b, old_lines, b.line_starts.len(), edit_line, at_line_start)
+    b.caret = clamp_char_offset(b.cache, target_caret)
+    b.mark = .None
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+    b.dirty = b.undo_tree.is_dirty()
+    b.saved_undo_len = if b.dirty { .None } else { .Some(0u64) }
+    true
 }
 
-/// Redoes the last undone document edit (`M-_`).
+/// Jumps directly to any node in the buffer's branching undo tree.
+pub fn Buffer.undo_tree_jump(mut b: Buffer, node_id: u64) -> bool {
+    restore_undo_node(mut b, node_id)
+}
+
+/// Switches to the next sibling timeline branch in the undo tree, if one exists.
+pub fn Buffer.undo_tree_next_branch(mut b: Buffer) -> bool {
+    match b.undo_tree.next_branch() {
+        .Some(id) => restore_undo_node(mut b, id),
+        .None => false,
+    }
+}
+
+/// Undoes the last document edit (`C-/` or `C-_`), preserving alternate branches in `undo_tree`.
+pub fn Buffer.undo(mut b: Buffer) -> bool {
+    match b.undo_tree.step_undo() {
+        .Some(id) => restore_undo_node(mut b, id),
+        .None => false,
+    }
+}
+
+/// Redoes the most recent child branch in `undo_tree` (`M-_`).
 pub fn Buffer.redo(mut b: Buffer) -> bool {
-    step_history(mut b, true)
+    match b.undo_tree.step_redo() {
+        .Some(id) => restore_undo_node(mut b, id),
+        .None => false,
+    }
 }
 
 priv fn match_at_ci(hay: [u8], pos: u64, needle: [u8]) -> bool {

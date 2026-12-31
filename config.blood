@@ -1241,6 +1241,8 @@ pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
                             }
                         }
                         validated.highlight_trailing_ws = mdef.highlight_trailing_ws
+                        validated.auto_fill = mdef.auto_fill
+                        validated.truncate_lines = mdef.truncate_lines
                         validated.line_numbers = mdef.line_numbers
                         validated.hl_line = mdef.hl_line
                         if mdef.theme is .Some(mt) {

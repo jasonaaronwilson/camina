@@ -421,6 +421,65 @@ priv fn draw_ansi_editor_line(
     }
 }
 
+priv fn draw_gutter_row_cell(
+    mut v: tui.View<Msg>,
+    th: tui.Theme,
+    ov: ThemeOverrides,
+    buf: Buffer,
+    show_ln: bool,
+    show_tilde: bool,
+    gutter_w: u64,
+    ln: u64,
+    is_first_seg: bool,
+    is_hl: bool,
+    row_bg: ui.tokens.PackedColor,
+    past_eof: bool,
+) {
+    if gutter_w == 0u64 { return }
+    let has_git = buf.has_git_marks()
+    if past_eof {
+        if show_tilde {
+            v.text("~", width: .fixed(gutter_w.to_u16()), height: .fixed(1u16), foreground: th.faint.foreground, background: th.sunken)
+        } else {
+            v.spacer(.fixed(gutter_w.to_u16()), .fixed(1u16))
+        }
+        return
+    }
+    if has_git {
+        let git_col_w: u16 = if show_ln { 1u16 } else { 2u16 }
+        if is_first_seg {
+            let m = buf.git_line_mark(ln)
+            if !(m is .None) {
+                let txt = if show_ln { gutter_git_glyph(m) } else { "${gutter_git_glyph(m)} " }
+                v.text(txt, width: .fixed(git_col_w), height: .fixed(1u16), foreground: gutter_git_color(m, th, ov), background: row_bg, bold: true)
+            } else {
+                let txt = if show_ln { " " } else { "  " }
+                v.text(txt, width: .fixed(git_col_w), height: .fixed(1u16), background: row_bg)
+            }
+        } else {
+            let txt = if show_ln { " " } else { "  " }
+            v.text(txt, width: .fixed(git_col_w), height: .fixed(1u16), background: row_bg)
+        }
+    }
+    if show_ln {
+        let num_w: u64 = if has_git { gutter_w - 1u64 } else { gutter_w }
+        if is_first_seg {
+            let fg = if is_hl { th.text.foreground } else { th.faint.foreground }
+            let num_s = "${ln + 1u64}"
+            let pad = if num_w > num_s.len() + 1u64 { num_w - num_s.len() - 1u64 } else { 0u64 }
+            let label = std.text.with_capacity(num_w)
+            for _ in 0u64..pad { label.push_byte(' ') }
+            label.push(num_s)
+            label.push_byte(' ')
+            v.text(label, width: .fixed(num_w.to_u16()), height: .fixed(1u16), foreground: fg, background: row_bg, bold: is_hl)
+        } else {
+            let blank = std.text.with_capacity(num_w)
+            for _ in 0u64..num_w { blank.push_byte(' ') }
+            v.text(blank, width: .fixed(num_w.to_u16()), height: .fixed(1u16), background: row_bg)
+        }
+    }
+}
+
 priv fn draw_active_editor_pane(
     mut s: EditorState,
     mut v: tui.View<Msg>,
@@ -462,6 +521,177 @@ priv fn draw_active_editor_pane(
     let show_tilde = s.show_gutter_tilde
     let highlight_tws = eff.highlight_trailing_ws
     let tab_width = eff.tab_width
+    let truncate_lines = eff.truncate_lines
+    if !truncate_lines {
+        v.keyed(pane_key) { mut v =>
+            v.col(width: .Fill, height: row_h, background: th.base, clip: true) { mut v =>
+                let lexer = syntax.start(lang_hint)
+                let spans = Vec.with_capacity<syntax.Span>(64u64)
+                if use_syntax {
+                    let start_lex = if end_line <= 4000u64 {
+                        0u64
+                    } else if top_line > 200u64 {
+                        top_line - 200u64
+                    } else {
+                        0u64
+                    }
+                    let lex_ln = start_lex
+                    while lex_ln < top_line {
+                        let (ls0, le0) = s.buffers[idx].line_bounds(lex_ln)
+                        let ls_slice = s.buffers[idx].text_view()[ls0..le0]
+                        let pos0 = 0u64
+                        let line_n0 = ls_slice.len()
+                        while pos0 < line_n0 {
+                            let run0 = syntax.next(mut lexer, ls_slice, pos0)
+                            if run0.end <= pos0 { break }
+                            pos0 = run0.end
+                        }
+                        if line_n0 == 0u64 {
+                            let _ = syntax.next(mut lexer, ls_slice, 0u64)
+                        }
+                        lex_ln += 1u64
+                    }
+                }
+
+                let rows_used = 0u64
+                let ln = top_line
+                while rows_used < editor_h && ln < total_lines {
+                    let (ls, le) = s.buffers[idx].line_bounds(ln)
+                    let line_slice = s.buffers[idx].text_view()[ls..le]
+                    if use_syntax {
+                        spans.clear()
+                        syntax.lex_line(mut lexer, line_slice, mut spans)
+                    }
+                    let has_tab = line_has_tab(line_slice)
+                    let disp_line = if has_tab { expand_tabs_line(line_slice.clone(), tab_width, wm) } else { line_slice.clone() }
+                    let segs = wrap_line_segments(disp_line, pane_w, wm)
+                    let sel_line = clamp_line_range(sel_opt, ls, le)
+                    let search_line = clamp_line_range(search_opt, ls, le)
+                    let eff_sel = if has_tab { map_range_for_tabs(line_slice, sel_line, tab_width, wm) } else { sel_line }
+                    let eff_search = if has_tab { map_range_for_tabs(line_slice, search_line, tab_width, wm) } else { search_line }
+                    let disp_caret_off = if ln == caret_line {
+                        let rel_caret = if s.buffers[idx].caret > ls { s.buffers[idx].caret - ls } else { 0u64 }
+                        if has_tab { orig_byte_to_expanded(line_slice, rel_caret, tab_width, wm) } else { rel_caret }
+                    } else {
+                        0u64
+                    }
+                    let caret_seg_idx = 0u64
+                    if ln == caret_line {
+                        for si in 0u64..segs.len() {
+                            let (slo, shi, cont) = segs[si]
+                            if disp_caret_off >= slo && (disp_caret_off < shi || !cont) {
+                                caret_seg_idx = si
+                                break
+                            }
+                            caret_seg_idx = si
+                        }
+                    }
+                    for si in 0u64..segs.len() {
+                        if rows_used >= editor_h { break }
+                        let (seg_lo, seg_hi, has_cont) = segs[si]
+                        let is_hl = ln == caret_line
+                        let row_g_bg = if is_hl { gutter_hl } else { th.sunken }
+                        let row_bg = if is_hl { hl_bg } else { th.base }
+                        let seg_slice = disp_line[seg_lo..seg_hi]
+                        let seg_sel: Option<(u64, u64)> = match eff_sel {
+                            .Some((mlo, mhi)) => {
+                                let lo = std.num.max<u64>(mlo, seg_lo)
+                                let hi = std.num.min<u64>(mhi, seg_hi)
+                                if hi > lo { .Some((lo - seg_lo, hi - seg_lo)) } else { .None }
+                            },
+                            .None => .None,
+                        }
+                        let seg_search: Option<(u64, u64)> = match eff_search {
+                            .Some((mlo, mhi)) => {
+                                let lo = std.num.max<u64>(mlo, seg_lo)
+                                let hi = std.num.min<u64>(mhi, seg_hi)
+                                if hi > lo { .Some((lo - seg_lo, hi - seg_lo)) } else { .None }
+                            },
+                            .None => .None,
+                        }
+                        v.row(width: .Fill, height: .fixed(1u16), background: row_bg) { mut v =>
+                            draw_gutter_row_cell(mut v, th, gutter_ov, s.buffers[idx], show_ln, show_tilde, gutter_w, ln, si == 0u64, is_hl, row_g_bg, false)
+                            let seg_pane_w = if has_cont && pane_w > 1u64 { pane_w - 1u64 } else { pane_w }
+                            if ln == caret_line && si == caret_seg_idx {
+                                let rel_c_bytes = if disp_caret_off > seg_lo { disp_caret_off - seg_lo } else { 0u64 }
+                                let seg_caret_col = ui.tokens.str_width_range_with(seg_slice, 0u64, std.num.min<u64>(rel_c_bytes, seg_slice.len()), wm, 0u64)
+                                let opts = tui.InputOptions {
+                                    foreground: th.text.foreground,
+                                    background: hl_bg,
+                                    cursor_col: seg_caret_col.to_u32(),
+                                    cursor_row: 0u32,
+                                    scroll_x: 0u32,
+                                    scroll_y: 0u32,
+                                    width: .Fill,
+                                    height: .fixed(1u16),
+                                    multiline: false,
+                                }
+                                v.input_box("editor_buf", seg_slice, opts)
+                                if use_syntax {
+                                    for k in 0..spans.len() {
+                                        let sp = spans[k]
+                                        if sp.end > sp.start && !(sp.tone is .Plain | .Space) {
+                                            let raw_lo = if has_tab { orig_byte_to_expanded(line_slice, sp.start, tab_width, wm) } else { sp.start }
+                                            let raw_hi = if has_tab { orig_byte_to_expanded(line_slice, sp.end, tab_width, wm) } else { sp.end }
+                                            let lo = std.num.max<u64>(raw_lo, seg_lo)
+                                            let hi = std.num.min<u64>(raw_hi, seg_hi)
+                                            if hi > lo {
+                                                let st = tone_style(sp.tone, th, ov)
+                                                emit_clipped_span(mut v, seg_lo, lo, hi, st, seg_search)
+                                            }
+                                        }
+                                    }
+                                }
+                                if highlight_tws && !has_cont {
+                                    let tws_lo = trailing_ws_start(disp_line)
+                                    let lo = std.num.max<u64>(tws_lo, seg_lo)
+                                    if lo < seg_hi {
+                                        let tws_st = tui.Style { foreground: th.base, background: th.danger.foreground }
+                                        emit_clipped_span(mut v, seg_lo, lo, seg_hi, tws_st, seg_search)
+                                    }
+                                }
+                                if seg_sel is .Some((slo, shi)) {
+                                    emit_clipped_span(mut v, 0u64, slo, shi, tui.Style { background: th.selected }, seg_search)
+                                }
+                                if seg_search is .Some((lo, hi)) {
+                                    let hi_st = tui.Style { foreground: th.base, background: th.warn.foreground, bold: true }
+                                    v.input_span(lo.to_u32(), (hi - lo).to_u32(), hi_st)
+                                }
+                            } else {
+                                let seg_spans = Vec.with_capacity<syntax.Span>(16u64)
+                                if use_syntax {
+                                    for k in 0..spans.len() {
+                                        let sp = spans[k]
+                                        let raw_lo = if has_tab { orig_byte_to_expanded(line_slice, sp.start, tab_width, wm) } else { sp.start }
+                                        let raw_hi = if has_tab { orig_byte_to_expanded(line_slice, sp.end, tab_width, wm) } else { sp.end }
+                                        let lo = std.num.max<u64>(raw_lo, seg_lo)
+                                        let hi = std.num.min<u64>(raw_hi, seg_hi)
+                                        if hi > lo {
+                                            seg_spans.push(syntax.Span { start: lo - seg_lo, end: hi - seg_lo, tone: sp.tone })
+                                        }
+                                    }
+                                }
+                                draw_static_editor_line(mut v, th, ov, seg_slice.clone(), use_syntax, seg_spans, 0u64, seg_pane_w, wm, seg_sel, seg_search, highlight_tws && !has_cont, tab_width)
+                            }
+                            if has_cont {
+                                v.text("\\", width: .fixed(1u16), height: .fixed(1u16), foreground: th.faint.foreground, background: row_bg)
+                            }
+                        }
+                        rows_used += 1u64
+                    }
+                    ln += 1u64
+                }
+                while rows_used < editor_h {
+                    v.row(width: .Fill, height: .fixed(1u16), background: th.base) { mut v =>
+                        draw_gutter_row_cell(mut v, th, gutter_ov, s.buffers[idx], show_ln, show_tilde, gutter_w, 0u64, false, false, th.sunken, true)
+                        v.spacer(.Fill, .fixed(1u16))
+                    }
+                    rows_used += 1u64
+                }
+            }
+        }
+        return
+    }
     v.row(width: .Fill, height: row_h, background: th.base) { mut v =>
         draw_gutter(mut v, th, gutter_ov, s.buffers[idx], show_ln, show_tilde, gutter_w, editor_h, top_line, total_lines, caret_line, true, gutter_hl)
 
@@ -758,7 +988,14 @@ priv fn draw_modeline(
     let max_lp = if vw > 2u64 { vw - 2u64 } else { 0u64 }
     let left_pad_u64 = std.num.min<u64>(std.num.min<u64>(gutter_w, max_lp), 255u64)
     let pos_str = "Ln ${line + 1u64}, Col ${col + 1u64} (${pct}%)"
-    let mode_str = "(${lang})"
+    let mode_inner = lang.clone()
+    if eff.auto_fill {
+        mode_inner.push(" Fill")
+    }
+    if eff.truncate_lines {
+        mode_inner.push(" Trunc")
+    }
+    let mode_str = "(${mode_inner})"
     let inner_w = vw.saturating_sub(left_pad_u64 + 1u64)
     let mark_extra = if is_active && has_mark { 7u64 } else { 0u64 }
     let pfx_extra = if pfx.len() > 0u64 { ui.tokens.str_width_with(pfx, wm) + 1u64 } else { 0u64 }

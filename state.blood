@@ -509,6 +509,8 @@ pub fn EditorState.effective_settings_for(s: EditorState, idx: u64) -> Effective
         tab_width: 4u64,
         indent_with_tabs: false,
         fill_column: s.fill_column,
+        auto_fill: false,
+        truncate_lines: false,
         highlight_trailing_ws: true,
         line_numbers: s.show_line_numbers,
         hl_line: s.show_hl_line,
@@ -523,6 +525,8 @@ pub fn EditorState.effective_settings_for(s: EditorState, idx: u64) -> Effective
         if mo.tab_width is .Some(v) { eff.tab_width = v }
         if mo.indent_with_tabs is .Some(v) { eff.indent_with_tabs = v }
         if mo.fill_column is .Some(v) { eff.fill_column = v }
+        if mo.auto_fill is .Some(v) { eff.auto_fill = v }
+        if mo.truncate_lines is .Some(v) { eff.truncate_lines = v }
         if mo.highlight_trailing_ws is .Some(v) { eff.highlight_trailing_ws = v }
         if mo.line_numbers is .Some(v) { eff.line_numbers = v }
         if mo.hl_line is .Some(v) { eff.hl_line = v }
@@ -532,6 +536,8 @@ pub fn EditorState.effective_settings_for(s: EditorState, idx: u64) -> Effective
     if lo.tab_width is .Some(v) { eff.tab_width = v }
     if lo.indent_with_tabs is .Some(v) { eff.indent_with_tabs = v }
     if lo.fill_column is .Some(v) { eff.fill_column = v }
+    if lo.auto_fill is .Some(v) { eff.auto_fill = v }
+    if lo.truncate_lines is .Some(v) { eff.truncate_lines = v }
     if lo.highlight_trailing_ws is .Some(v) { eff.highlight_trailing_ws = v }
     if lo.line_numbers is .Some(v) { eff.line_numbers = v }
     if lo.hl_line is .Some(v) { eff.hl_line = v }
@@ -696,12 +702,16 @@ pub fn EditorState.fill_paragraph_active(mut s: EditorState) {
     let eff = s.effective_settings_for(s.active)
     match s.buffers[s.active].fill_paragraph(eff.fill_column, s.width_method) {
         .Filled => {
+            s.buffers[s.active].scroll_x = 0u64
             sync_other_pane_after_edit(mut s)
             let (ew, eh) = s.editor_dims()
             s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
             s.set_status("Filled paragraph", false)
         },
         .Unchanged => {
+            s.buffers[s.active].scroll_x = 0u64
+            let (ew, eh) = s.editor_dims()
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
             s.set_status("Paragraph already filled", false)
         },
         .NothingToFill => {
@@ -1913,13 +1923,15 @@ pub fn EditorState.show_mode_settings(mut s: EditorState) {
     let mode_name = s.buffers[s.active].major_mode.display_name()
     let tab_kind = if eff.indent_with_tabs { "tabs" } else { "spaces" }
     let tws_s = if eff.highlight_trailing_ws { "on" } else { "off" }
+    let af_s = if eff.auto_fill { "on" } else { "off" }
+    let trunc_s = if eff.truncate_lines { "on" } else { "off" }
     let ln_s = if eff.line_numbers { "on" } else { "off" }
     let hl_s = if eff.hl_line { "on" } else { "off" }
     let theme_s = match eff.theme {
         .Some(t) => t,
         .None => s.active_theme_name.clone(),
     }
-    s.set_status("${mode_name}: tab=${eff.tab_width} (${tab_kind}) fill=${eff.fill_column} tws=${tws_s} ln=${ln_s} hl=${hl_s} theme=${theme_s}", false)
+    s.set_status("${mode_name}: tab=${eff.tab_width} (${tab_kind}) fill=${eff.fill_column} af=${af_s} trunc=${trunc_s} tws=${tws_s} ln=${ln_s} hl=${hl_s} theme=${theme_s}", false)
 }
 
 /// Opens a read-only `hexl-mode` hex dump buffer for the active buffer or file on disk.
@@ -2981,6 +2993,23 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             s.open_ext_cmd_new()
             .Redraw
         },
+        .AutoFillMode => {
+            let cur = s.effective_settings_for(s.active).auto_fill
+            let next = !cur
+            s.buffers[s.active].local_mode_overrides.auto_fill = .Some(next)
+            s.set_status(if next { "Auto-fill mode on (buffer-local)" } else { "Auto-fill mode off (buffer-local)" }, false)
+            .Redraw
+        },
+        .ToggleTruncateLines => {
+            let cur = s.effective_settings_for(s.active).truncate_lines
+            let next = !cur
+            s.buffers[s.active].local_mode_overrides.truncate_lines = .Some(next)
+            if !next {
+                s.buffers[s.active].scroll_x = 0u64
+            }
+            s.set_status(if next { "Truncate lines on (horizontal scroll)" } else { "Truncate lines off (soft wrap)" }, false)
+            .Redraw
+        },
     }
 }
 
@@ -3959,6 +3988,12 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         } else {
             let ch = std.text.from_scalar(code)
             let _ = s.buffers[s.active].insert_text(ch)
+            let eff = s.effective_settings_for(s.active)
+            if eff.auto_fill {
+                if s.buffers[s.active].auto_fill_wrap_line(eff.fill_column, wm, eff.tab_width) {
+                    s.buffers[s.active].scroll_x = 0u64
+                }
+            }
             s.status_msg = ""
             s.status_is_err = false
         }

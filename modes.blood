@@ -171,6 +171,8 @@ pub struct ModeOverrides {
     @std.Json(omit_empty) pub tab_width: Option<u64> = .None,
     @std.Json(omit_empty) pub indent_with_tabs: Option<bool> = .None,
     @std.Json(omit_empty) pub fill_column: Option<u64> = .None,
+    @std.Json(omit_empty) pub auto_fill: Option<bool> = .None,
+    @std.Json(omit_empty) pub truncate_lines: Option<bool> = .None,
     @std.Json(omit_empty) pub highlight_trailing_ws: Option<bool> = .None,
     @std.Json(omit_empty) pub line_numbers: Option<bool> = .None,
     @std.Json(omit_empty) pub hl_line: Option<bool> = .None,
@@ -192,6 +194,8 @@ pub fn ModeOverrides.duplicate(o: ModeOverrides) -> ModeOverrides {
         tab_width: o.tab_width,
         indent_with_tabs: o.indent_with_tabs,
         fill_column: o.fill_column,
+        auto_fill: o.auto_fill,
+        truncate_lines: o.truncate_lines,
         highlight_trailing_ws: o.highlight_trailing_ws,
         line_numbers: o.line_numbers,
         hl_line: o.hl_line,
@@ -204,6 +208,8 @@ pub fn ModeOverrides.merge_from(mut dst: ModeOverrides, src: ModeOverrides) {
     if src.tab_width is .Some(v) { dst.tab_width = .Some(v) }
     if src.indent_with_tabs is .Some(v) { dst.indent_with_tabs = .Some(v) }
     if src.fill_column is .Some(v) { dst.fill_column = .Some(v) }
+    if src.auto_fill is .Some(v) { dst.auto_fill = .Some(v) }
+    if src.truncate_lines is .Some(v) { dst.truncate_lines = .Some(v) }
     if src.highlight_trailing_ws is .Some(v) { dst.highlight_trailing_ws = .Some(v) }
     if src.line_numbers is .Some(v) { dst.line_numbers = .Some(v) }
     if src.hl_line is .Some(v) { dst.hl_line = .Some(v) }
@@ -221,6 +227,8 @@ pub struct EffectiveModeSettings {
     pub tab_width: u64,
     pub indent_with_tabs: bool,
     pub fill_column: u64,
+    pub auto_fill: bool,
+    pub truncate_lines: bool,
     pub highlight_trailing_ws: bool,
     pub line_numbers: bool,
     pub hl_line: bool,
@@ -916,4 +924,122 @@ pub fn Buffer.fill_paragraph(mut b: Buffer, fill_col: u64, wm: ui.tokens.WidthMe
         .Text => fill_paragraph_text(mut b, eff_col, wm),
         _ => .UnsupportedMode,
     }
+}
+
+/// Wraps the current line at a word boundary when the caret passes `fill_col` (`auto-fill-mode`).
+/// Preserves leading indentation and updates the caret to stay at the same character.
+pub fn Buffer.auto_fill_wrap_line(mut b: Buffer, fill_col: u64, wm: ui.tokens.WidthMethod, tab_width: u64) -> bool {
+    b.sync()
+    let eff_col = if fill_col == 0u64 { 70u64 } else { fill_col }
+    let line_idx = b.line_of_offset(clamp_char_offset(b.cache, b.caret))
+    let (ls, le) = b.line_bounds(line_idx)
+    if b.caret <= ls { return false }
+    let rel_caret = std.num.min<u64>(b.caret - ls, le - ls)
+    let line = b.cache[ls..le]
+    let cur_col = visual_col_with_tabs(line, rel_caret, tab_width, wm)
+    if cur_col <= eff_col {
+        return false
+    }
+    let lead_end = leading_ws_end(line)
+    if rel_caret <= lead_end {
+        return false
+    }
+    let bs: [u8] = line
+    let best_lo: Option<u64> = .None
+    let best_hi = 0u64
+    let first_lo: Option<u64> = .None
+    let first_hi = 0u64
+    let i = lead_end
+    let col = visual_col_with_tabs(line, lead_end, tab_width, wm)
+    while i < rel_caret {
+        if is_ws_byte(bs[i]) {
+            let ws_lo = i
+            let ws_col = col
+            while i < rel_caret && is_ws_byte(bs[i]) {
+                if bs[i] == '\t' {
+                    col += tab_stop_width(col, tab_width)
+                } else {
+                    col += 1u64
+                }
+                i += 1u64
+            }
+            let ws_hi = i
+            if first_lo is .None {
+                first_lo = .Some(ws_lo)
+                first_hi = ws_hi
+            }
+            if ws_col <= eff_col {
+                best_lo = .Some(ws_lo)
+                best_hi = ws_hi
+            }
+        } else {
+            let next = std.text.next_grapheme(line, i)
+            let stop = if next <= i { i + 1u64 } else if next > rel_caret { rel_caret } else { next }
+            col += ui.tokens.cluster_width_with(line, i, stop, wm)
+            i = stop
+        }
+    }
+    let (break_lo, break_hi) = match best_lo {
+        .Some(lo) => (lo, best_hi),
+        .None => match first_lo {
+            .Some(lo) => (lo, first_hi),
+            .None => return false,
+        },
+    }
+    let lead_ws = line[0u64..lead_end].clone()
+    let tail_len = rel_caret - break_hi
+    let repl = "\n${lead_ws}"
+    let repl_len = repl.len()
+    if !apply_replace(mut b, ls + break_lo, ls + break_hi, move repl) {
+        return false
+    }
+    b.caret = clamp_char_offset(b.cache, ls + break_lo + repl_len + tail_len)
+    b.goal_col = .None
+    true
+}
+
+/// Splits a tab-expanded single line into visual wrap segments `(byte_start, byte_end, has_cont)`
+/// fitting within `wrap_w` cells, reserving the last column for `\` on continuation rows.
+pub fn wrap_line_segments(line: str, wrap_w: u64, wm: ui.tokens.WidthMethod) -> Vec<(u64, u64, bool)> {
+    let out = Vec.with_capacity<(u64, u64, bool)>(2u64)
+    let n = line.len()
+    if n == 0u64 || wrap_w == 0u64 {
+        out.push((0u64, n, false))
+        return out
+    }
+    let total_w = ui.tokens.str_width_range_with(line, 0u64, n, wm, 0u64)
+    if total_w <= wrap_w {
+        out.push((0u64, n, false))
+        return out
+    }
+    let row_max = if wrap_w > 1u64 { wrap_w - 1u64 } else { 1u64 }
+    let pos = 0u64
+    while pos < n {
+        let rem_w = ui.tokens.str_width_range_with(line, pos, n, wm, 0u64)
+        if rem_w <= wrap_w {
+            out.push((pos, n, false))
+            break
+        }
+        let seg_start = pos
+        let col = 0u64
+        while pos < n {
+            let next = std.text.next_grapheme(line, pos)
+            let stop = if next <= pos { pos + 1u64 } else if next > n { n } else { next }
+            let cw = ui.tokens.cluster_width_with(line, pos, stop, wm)
+            if col > 0u64 && col + cw > row_max {
+                break
+            }
+            col += cw
+            pos = stop
+            if col >= row_max {
+                break
+            }
+        }
+        if pos <= seg_start {
+            let next = std.text.next_grapheme(line, seg_start)
+            pos = if next <= seg_start { seg_start + 1u64 } else { next }
+        }
+        out.push((seg_start, pos, pos < n))
+    }
+    out
 }

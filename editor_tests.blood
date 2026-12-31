@@ -3925,3 +3925,83 @@ test "external commands config, wizard (new/edit/delete), cursor preservation, a
         assert s3.palette_matches.len() == 0u64
     }
 }
+
+test "fill-paragraph resets horizontal scroll and auto-fill-mode wraps while typing" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 50u16
+        s.viewport_rows = 24u16
+        s.create_named_buffer("notes.md")
+        let long_line = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen"
+        let _ = s.buffers[s.active].insert_text(long_line)
+        let (ew, eh) = s.editor_dims()
+        s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+        assert s.buffers[s.active].scroll_x > 0u64
+
+        // M-q fills and shifts horizontal scroll back over to 0
+        s.buffers[s.active].local_mode_overrides.fill_column = .Some(40u64)
+        s.fill_paragraph_active()
+        assert s.buffers[s.active].scroll_x == 0u64
+
+        // auto-fill-mode wraps automatically while typing and preserves indent
+        let s2 = EditorState.new()
+        s2.viewport_cols = 80u16
+        s2.viewport_rows = 24u16
+        assert apply_config_json(mut s2, "{\"modes\":{\"markdown\":{\"auto_fill\":true,\"fill_column\":20}}}") is .None
+        s2.create_named_buffer("wrap.md")
+        assert s2.effective_settings_for(s2.active).auto_fill
+        type_ascii(mut s2, "  alpha beta gamma delta")
+        let txt = buffer_text_str(mut s2.buffers[s2.active])
+        assert txt == "  alpha beta gamma\n  delta"
+        let (wl, wc) = s2.buffers[s2.active].caret_line_col(.Unicode)
+        assert wl == 1u64
+        assert wc == 7u64
+
+        // M-x auto-fill-mode toggles buffer-local auto_fill off
+        let _ = s2.execute_command(.AutoFillMode)
+        assert !s2.effective_settings_for(s2.active).auto_fill
+    }
+}
+
+test "continuation-line soft wrap, toggle-truncate-lines, and minor modes in modeline" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let segs_short = wrap_line_segments("hello", 20u64, .Unicode)
+        assert segs_short.len() == 1u64
+        assert !segs_short[0u64].2
+
+        let segs_long = wrap_line_segments("abcdefghij", 4u64, .Unicode)
+        assert segs_long.len() >= 3u64
+        assert segs_long[0u64].2
+        assert !segs_long[segs_long.len() - 1u64].2
+
+        let s = EditorState.new()
+        s.viewport_cols = 40u16
+        s.viewport_rows = 12u16
+        s.create_named_buffer("long.md")
+        let _ = s.buffers[s.active].insert_text("12345678901234567890123456789012345678901234567890")
+        s.buffers[s.active].caret = 0u64
+
+        // Default is soft wrap (truncate_lines == false) with continuation backslash
+        assert !s.effective_settings_for(s.active).truncate_lines
+        let app = tui.TestApp.new<Msg>(40u16, 12u16)
+        draw_and_audit(mut app, mut s, "soft-wrap-default")
+        assert app.contains("\\")
+
+        // M-x toggle-truncate-lines switches to horizontal scroll and shows Trunc in modeline
+        let _ = s.execute_command(.ToggleTruncateLines)
+        assert s.effective_settings_for(s.active).truncate_lines
+        let wide_app = tui.TestApp.new<Msg>(80u16, 12u16)
+        draw_and_audit(mut wide_app, mut s, "truncate-lines-on")
+        assert wide_app.contains("(Markdown Trunc)")
+
+        // M-x auto-fill-mode shows Fill in modeline alongside Trunc
+        let _ = s.execute_command(.AutoFillMode)
+        draw_and_audit(mut wide_app, mut s, "minor-modes-modeline")
+        assert wide_app.contains("(Markdown Fill Trunc)")
+
+        // show-mode-settings reports af=on and trunc=on
+        let _ = s.execute_command(.ShowModeSettings)
+        assert s.status_msg.contains("af=on")
+        assert s.status_msg.contains("trunc=on")
+    }
+}

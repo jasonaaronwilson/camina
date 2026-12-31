@@ -736,6 +736,9 @@ priv fn draw_modeline(
         if pfx.len() > 0u64 {
             v.text(pfx, foreground: th.accent.foreground, bold: true)
         }
+        if s.macro_recording && is_active {
+            v.text("Def", foreground: th.danger.foreground, bold: true)
+        }
         v.text(pos_str, foreground: pos_fg)
         v.text(mode_str, foreground: if is_active { th.quiet.foreground } else { th.faint.foreground })
         v.text(eol, foreground: th.faint.foreground)

@@ -59,6 +59,9 @@ pub enum CommandId {
     NewTheme,
     CustomizeTheme,
     InstallTheme,
+    StartKbdMacro,
+    EndKbdMacro,
+    CallLastKbdMacro,
     ExecuteExtendedCommand,
     KeyboardQuit,
     ForwardChar,
@@ -83,7 +86,7 @@ pub enum CommandId {
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(55u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(58u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -139,6 +142,9 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 52u32, title: "new-theme", hint: "Create a new custom named theme", shortcut: "", group: "View" })
     cmds.push(tui.CommandSpec { id: 53u32, title: "customize-theme", hint: "Customize theme colors with picker and preview", shortcut: "", group: "View" })
     cmds.push(tui.CommandSpec { id: 54u32, title: "install-theme", hint: "Search and import VS Code themes from Open VSX", shortcut: "", group: "View" })
+    cmds.push(tui.CommandSpec { id: 55u32, title: "start-kbd-macro", hint: "Begin recording a keyboard macro", shortcut: "C-x (", group: "Macro" })
+    cmds.push(tui.CommandSpec { id: 56u32, title: "end-kbd-macro", hint: "Finish recording the keyboard macro", shortcut: "C-x )", group: "Macro" })
+    cmds.push(tui.CommandSpec { id: 57u32, title: "call-last-kbd-macro", hint: "Execute the last recorded keyboard macro", shortcut: "C-x e", group: "Macro" })
     cmds
 }
 
@@ -200,6 +206,9 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         52u32 => .Some(.NewTheme),
         53u32 => .Some(.CustomizeTheme),
         54u32 => .Some(.InstallTheme),
+        55u32 => .Some(.StartKbdMacro),
+        56u32 => .Some(.EndKbdMacro),
+        57u32 => .Some(.CallLastKbdMacro),
         _ => .None,
     }
 }
@@ -263,6 +272,9 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "new-theme" => .Some(.NewTheme),
         "customize-theme" => .Some(.CustomizeTheme),
         "install-theme" => .Some(.InstallTheme),
+        "start-kbd-macro" => .Some(.StartKbdMacro),
+        "end-kbd-macro" => .Some(.EndKbdMacro),
+        "call-last-kbd-macro" => .Some(.CallLastKbdMacro),
         "execute-extended-command" | "command-palette" => .Some(.ExecuteExtendedCommand),
         "keyboard-quit" => .Some(.KeyboardQuit),
         "forward-char" => .Some(.ForwardChar),

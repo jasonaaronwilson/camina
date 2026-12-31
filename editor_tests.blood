@@ -3431,3 +3431,87 @@ test "image viewer metadata parsing and read-only view" {
         assert app.contains("image/png")
     }
 }
+
+test "keyboard macros C-x ( C-x ) C-x e with numeric prefix argument Ctrl-1 Ctrl-5" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+        assert command_from_name("start-kbd-macro") is .Some(.StartKbdMacro)
+        assert command_from_name("end-kbd-macro") is .Some(.EndKbdMacro)
+        assert command_from_name("call-last-kbd-macro") is .Some(.CallLastKbdMacro)
+        assert command_from_id(55u32) is .Some(.StartKbdMacro)
+        assert command_from_id(56u32) is .Some(.EndKbdMacro)
+        assert command_from_id(57u32) is .Some(.CallLastKbdMacro)
+
+        let s = EditorState.new()
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+
+        // Start recording with C-x (
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '(', 0u8)
+        assert s.macro_recording
+        draw_and_audit(mut app, mut s, "macro-recording")
+        assert app.contains("Def")
+
+        // Record typing "x"
+        type_ascii(mut s, "x")
+
+        // End recording with C-x )
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, ')', 0u8)
+        assert !s.macro_recording
+        assert s.last_macro.len() == 1u64
+
+        // Replay 15 times with Ctrl-1 Ctrl-5 C-x e (1 + 15 = 16 'x's)
+        let _ = press_key(mut s, '1', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '5', terminal.MOD_CTRL)
+        assert s.prefix_arg is .Some(15u64)
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'e', 0u8)
+        assert s.prefix_arg is .None
+        assert buffer_text_str(mut s.buffers[0u64]) == "xxxxxxxxxxxxxxxx"
+
+        // C-g cancels an active macro recording
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '(', 0u8)
+        assert s.macro_recording
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        assert !s.macro_recording
+
+        // Stops early when an error occurs during replay (e.g. C-x ( -> typing "a" -> M-x goto-line "bad" -> Enter)
+        let s2 = EditorState.new()
+        let _ = press_key(mut s2, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s2, '(', 0u8)
+        type_ascii(mut s2, "a")
+        let _ = press_key(mut s2, 'g', terminal.MOD_ALT)
+        let _ = press_key(mut s2, 'g', 0u8)
+        type_ascii(mut s2, "bad")
+        let _ = press_key(mut s2, terminal.KEY_ENTER, 0u8)
+        let _ = press_key(mut s2, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s2, ')', 0u8)
+        let _ = press_key(mut s2, '5', terminal.MOD_CTRL)
+        let _ = press_key(mut s2, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s2, 'e', 0u8)
+        assert s2.status_is_err
+        // Ran only ONCE (stopped on error), so buffer has "aa" not "aaaaaa"
+        assert buffer_text_str(mut s2.buffers[0u64]) == "aa"
+
+        // Kitty bare Shift press + Shift+9 still triggers C-x (
+        let s3 = EditorState.new()
+        let _ = press_key(mut s3, 'x', terminal.MOD_CTRL)
+        let _ = s3.handle_key_event(57441u32, 0u32, terminal.MOD_SHIFT, terminal.KEY_PRESS)
+        let _ = s3.handle_key_event('9', 0u32, terminal.MOD_SHIFT, terminal.KEY_PRESS)
+        assert s3.macro_recording
+        type_ascii(mut s3, "z")
+        // Ending macro via M-x end-kbd-macro strips M-x end...<Enter> from last_macro
+        let _ = press_key(mut s3, 'x', terminal.MOD_ALT)
+        type_ascii(mut s3, "end-kbd-macro")
+        let _ = press_key(mut s3, terminal.KEY_ENTER, 0u8)
+        assert !s3.macro_recording
+        assert s3.overlay is .None
+        assert s3.last_macro.len() == 1u64
+        let _ = press_key(mut s3, '3', terminal.MOD_CTRL)
+        let _ = press_key(mut s3, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s3, 'e', 0u8)
+        assert s3.overlay is .None
+        assert buffer_text_str(mut s3.buffers[0u64]) == "zzzz"
+    }
+}

@@ -929,13 +929,52 @@ pub fn EditorState.switch_to_index(mut s: EditorState, idx: u64) {
     s.touch_buffer_mru(s.buffers[s.active].id)
     s.search_match = .None
     s.last_was_kill = false
+    if find_duplicate_buffer_warning(s) is .Some(w) {
+        s.set_status(move w, true)
+    }
 }
 
-priv fn find_buffer_by_path(buffers: Vec<Buffer>, norm_path: str) -> Option<u64> {
+priv fn canonical_buf_path(raw: str, home_dir: Option<str>, cwd_dir: Option<str>) -> str {
+    let norm = normalize_user_path(raw, home_dir)
+    if norm.len() == 0u64 { return "" }
+    if !norm.starts_with("/") {
+        if cwd_dir is .Some(cwd) {
+            let c = cwd.trim()
+            if c.len() > 0u64 && c.starts_with("/") {
+                return std.path.normalize("${c}/${norm}")
+            }
+        }
+    }
+    norm
+}
+
+priv fn find_buffer_by_path(buffers: Vec<Buffer>, norm_path: str, home_dir: Option<str>, cwd_dir: Option<str>) -> Option<u64> {
+    let want = canonical_buf_path(norm_path, home_dir, cwd_dir)
     let n = buffers.len()
     for i in 0..n {
         if buffers[i].path is .Some(p) {
-            if p == norm_path { return .Some(i) }
+            if p == norm_path || canonical_buf_path(p, home_dir, cwd_dir) == want {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_duplicate_buffer_warning(s: EditorState) -> Option<str> {
+    let n = s.buffers.len()
+    for i in 0u64..n {
+        if s.buffers[i].path is .Some(pi) {
+            let ci = canonical_buf_path(pi, s.home_dir, s.cwd_dir)
+            if ci.len() == 0u64 { continue }
+            for j in (i + 1u64)..n {
+                if s.buffers[j].path is .Some(pj) {
+                    if canonical_buf_path(pj, s.home_dir, s.cwd_dir) == ci {
+                        let disp = shorten_home_path(ci, s.home_dir)
+                        return .Some("Warning: duplicate buffers for ${disp} (${s.buffers[i].name}, ${s.buffers[j].name})")
+                    }
+                }
+            }
         }
     }
     .None
@@ -969,15 +1008,18 @@ pub fn EditorState.open_path(mut s: EditorState, raw_path: str) needs { std.sys.
         s.set_status("Empty path", true)
         return
     }
-    let norm = normalize_user_path(trimmed, s.home_dir)
+    let norm = canonical_buf_path(trimmed, s.home_dir, s.cwd_dir)
     if norm.len() == 0u64 {
         s.set_status("Empty path", true)
         return
     }
-    if find_buffer_by_path(s.buffers, norm) is .Some(existing) {
+    if find_buffer_by_path(s.buffers, norm, s.home_dir, s.cwd_dir) is .Some(existing) {
         s.switch_to_index(existing)
         let nm = s.buffers[existing].name.clone()
-        s.set_status("Switched to ${nm}", false)
+        match find_duplicate_buffer_warning(s) {
+            .Some(w) => s.set_status(move w, true),
+            .None => s.set_status("Switched to ${nm}", false),
+        }
         return
     }
     let exists = try {
@@ -1081,6 +1123,9 @@ pub fn EditorState.open_path(mut s: EditorState, raw_path: str) needs { std.sys.
     s.search_match = .None
     s.last_was_kill = false
     s.set_status(move status, is_err)
+    if find_duplicate_buffer_warning(s) is .Some(w) {
+        s.set_status(move w, true)
+    }
 }
 
 /// Loads all command-line file arguments in order, focusing the first opened file.

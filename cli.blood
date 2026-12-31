@@ -328,7 +328,7 @@ pub fn apply_cli_options(mut s: EditorState, opts: CliOptions, default_cfg_path:
         let fa = opts.files[i]
         if fa.line is .Some(line_1) {
             let norm = normalize_user_path(fa.path, s.home_dir)
-            if find_buffer_by_path(s.buffers, norm) is .Some(idx) {
+            if find_buffer_by_path(s.buffers, norm, s.home_dir, s.cwd_dir) is .Some(idx) {
                 s.buffers[idx].goto_line(line_1)
                 if fa.col is .Some(col_1) {
                     let cur_line = s.buffers[idx].line_of_offset(s.buffers[idx].caret)

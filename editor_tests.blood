@@ -4164,3 +4164,24 @@ test "mouse press-drag-release selects text and keeps selection after release" {
         assert s.buffers[s.active].selection_range() == .Some((1u64, 18u64))
     }
 }
+
+test "open_path deduplicates relative and absolute paths against cwd_dir and warns on duplicates" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        std.sys.Fs.make_dir_all("/repo")?
+        std.sys.write_text("/repo/Makefile", "all:\n\techo ok\n")?
+
+        let s = EditorState.new()
+        s.set_cwd_dir(.Some("/repo"))
+        s.open_path("Makefile")
+        assert s.buffers.len() == 1u64
+        s.open_path("/repo/Makefile")
+        assert s.buffers.len() == 1u64
+        assert s.buffers[s.active].name == "Makefile"
+
+        // Dynamic duplicate check warns if two buffers ever share the same path
+        s.buffers.push(Buffer.new(99u64, "Makefile<2>", .Some("/repo/Makefile"), "dup"))
+        s.switch_to_index(0u64)
+        assert s.status_is_err
+        assert s.status_msg.contains("duplicate buffers")
+    }
+}

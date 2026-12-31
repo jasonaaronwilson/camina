@@ -1,0 +1,277 @@
+/// Redesigned top bar with left/right side-panel buttons, a cascading menu tree
+/// (File / Edit / View / Tools), and MRU-ordered buffer tabs with a `...` overflow button.
+namespace emax
+
+/// One action item inside the top-bar menu dropdown.
+pub struct TopMenuItem {
+    pub label: str,
+    pub shortcut: str,
+    pub cmd: CommandId,
+}
+
+/// Returns the width of each collapsible side panel for viewport width `vw`.
+pub fn side_panel_width(vw: u16) -> u16 {
+    if vw >= 72u16 { 22u16 } else if vw >= 52u16 { 16u16 } else { 0u16 }
+}
+
+/// Number of top-level categories in the top-bar menu.
+pub fn top_menu_group_count() -> u64 {
+    4u64
+}
+
+priv fn top_menu_group_name(idx: u64) -> str {
+    match idx {
+        0u64 => "File",
+        1u64 => "Edit",
+        2u64 => "View",
+        _ => "Tools",
+    }
+}
+
+priv fn top_menu_items(group: u64) -> Vec<TopMenuItem> {
+    let out = Vec.with_capacity<TopMenuItem>(8u64)
+    match group {
+        0u64 => {
+            out.push(TopMenuItem { label: "Open...", shortcut: "C-x C-f", cmd: .FindFile })
+            out.push(TopMenuItem { label: "Save", shortcut: "C-x C-s", cmd: .SaveBuffer })
+            out.push(TopMenuItem { label: "Save As...", shortcut: "C-x C-w", cmd: .WriteFile })
+            out.push(TopMenuItem { label: "Save All", shortcut: "C-x s", cmd: .SaveSomeBuffers })
+            out.push(TopMenuItem { label: "Revert", shortcut: "", cmd: .RevertBuffer })
+            out.push(TopMenuItem { label: "New Buffer", shortcut: "", cmd: .NewBuffer })
+            out.push(TopMenuItem { label: "Kill Buffer", shortcut: "C-x k", cmd: .KillBuffer })
+            out.push(TopMenuItem { label: "Quit", shortcut: "C-x C-c", cmd: .Quit })
+        },
+        1u64 => {
+            out.push(TopMenuItem { label: "Undo", shortcut: "C-/", cmd: .Undo })
+            out.push(TopMenuItem { label: "Redo", shortcut: "M-_", cmd: .Redo })
+            out.push(TopMenuItem { label: "Copy", shortcut: "", cmd: .ClipboardCopy })
+            out.push(TopMenuItem { label: "Paste", shortcut: "", cmd: .ClipboardPaste })
+            out.push(TopMenuItem { label: "Fill Paragraph", shortcut: "M-q", cmd: .FillParagraph })
+            out.push(TopMenuItem { label: "Delete Spaces", shortcut: "M-\\", cmd: .DeleteHorizontalSpace })
+        },
+        2u64 => {
+            out.push(TopMenuItem { label: "Select Theme...", shortcut: "", cmd: .SelectTheme })
+            out.push(TopMenuItem { label: "Customize Theme...", shortcut: "", cmd: .CustomizeTheme })
+            out.push(TopMenuItem { label: "Install VS Code Theme...", shortcut: "", cmd: .InstallTheme })
+            out.push(TopMenuItem { label: "Line Numbers", shortcut: "", cmd: .ToggleLineNumbers })
+            out.push(TopMenuItem { label: "Highlight Line", shortcut: "", cmd: .HlLineMode })
+            out.push(TopMenuItem { label: "Split Below", shortcut: "C-x 2", cmd: .SplitWindowBelow })
+            out.push(TopMenuItem { label: "One Window", shortcut: "C-x 1", cmd: .DeleteOtherWindows })
+        },
+        _ => {
+            out.push(TopMenuItem { label: "Shell", shortcut: "", cmd: .Shell })
+            out.push(TopMenuItem { label: "Compile...", shortcut: "", cmd: .Compile })
+            out.push(TopMenuItem { label: "Grep-Find...", shortcut: "", cmd: .GrepFind })
+            out.push(TopMenuItem { label: "Shell Command...", shortcut: "M-!", cmd: .ShellCommand })
+            out.push(TopMenuItem { label: "Git Status", shortcut: "", cmd: .GitStatus })
+            out.push(TopMenuItem { label: "Git Diff", shortcut: "", cmd: .GitDiff })
+            out.push(TopMenuItem { label: "Command Palette", shortcut: "M-x", cmd: .ExecuteExtendedCommand })
+        },
+    }
+    out
+}
+
+/// Runs menu item `idx` inside the active menu group and closes the menu.
+pub fn handle_top_menu_run(mut s: EditorState, idx: u64) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+    let items = top_menu_items(s.menu_group)
+    s.overlay = .None
+    s.prefix = .None
+    if idx < items.len() {
+        return s.execute_command(items[idx].cmd)
+    }
+    .Redraw
+}
+
+/// Handles keyboard navigation while `OverlayKind.TopMenu` is open.
+pub fn handle_top_menu_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+    let m = mod_bits(mods)
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        s.overlay = .None
+        s.prefix = .None
+        return .Redraw
+    }
+    let g_count = top_menu_group_count()
+    let items = top_menu_items(s.menu_group)
+    let i_count = items.len()
+    if code == terminal.KEY_RIGHT || (m == 0u8 && code == 'l') {
+        s.menu_group = (s.menu_group + 1u64) % g_count
+        s.menu_item = 0u64
+        return .Redraw
+    }
+    if code == terminal.KEY_LEFT || (m == 0u8 && code == 'h') {
+        s.menu_group = (s.menu_group + g_count - 1u64) % g_count
+        s.menu_item = 0u64
+        return .Redraw
+    }
+    if i_count > 0u64 {
+        if code == terminal.KEY_DOWN || is_ctrl(code, key, mods, 'n') || (m == 0u8 && code == 'j') {
+            s.menu_item = (s.menu_item + 1u64) % i_count
+            return .Redraw
+        }
+        if code == terminal.KEY_UP || is_ctrl(code, key, mods, 'p') || (m == 0u8 && code == 'k') {
+            s.menu_item = (s.menu_item + i_count - 1u64) % i_count
+            return .Redraw
+        }
+        if (code == terminal.KEY_ENTER || is_ctrl(code, key, mods, 'j')) && m <= terminal.MOD_CTRL {
+            return handle_top_menu_run(mut s, s.menu_item)
+        }
+    }
+    .Redraw
+}
+
+/// Renders the redesigned top bar:
+/// `[◧] [Menu ▾] <MRU buffer tabs...> [...] [lang] N [◨]`
+pub fn draw_top_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16) {
+    let mru = s.mru_buffer_indices()
+    let n = mru.len()
+    let active_lang = s.buffers[s.active].major_mode.display_name()
+    let right_info = "[${active_lang}] ${n}"
+    let left_btn_bg = if s.left_panel_open { th.selected } else { th.raised }
+    let left_btn_fg = if s.left_panel_open { th.title.foreground } else { th.quiet.foreground }
+    let menu_open = s.overlay is .TopMenu
+    let menu_bg = if menu_open { th.selected } else { th.raised }
+    let menu_fg = if menu_open { th.title.foreground } else { th.text.foreground }
+    let right_btn_bg = if s.right_panel_open { th.selected } else { th.raised }
+    let right_btn_fg = if s.right_panel_open { th.title.foreground } else { th.quiet.foreground }
+
+    // Estimate horizontal budget for MRU tabs so remaining buffers collapse to `...`.
+    let fixed_left = 12u64 // `◧` (3) + ` Menu ▾ ` (8) + gap (1)
+    let info_w = if vw >= 52u16 { ui.tokens.str_width_with(right_info, s.width_method) + 1u64 } else { 0u64 }
+    let fixed_right = 4u64 + info_w // gap + `◨` (3) + info
+    let total_vw = vw.to_u64()
+    let avail = if total_vw > fixed_left + fixed_right { total_vw - fixed_left - fixed_right } else { 0u64 }
+
+    let used = 0u64
+    let shown = 0u64
+    for k in 0u64..n {
+        let bi = mru[k]
+        let suf_w = if s.buffers[bi].is_dirty() { 1u64 } else { 0u64 }
+        let tab_w = ui.tokens.str_width_with(s.buffers[bi].name, s.width_method) + suf_w + 3u64
+        let overflow_reserve = if k + 1u64 < n { 6u64 } else { 0u64 }
+        if k == 0u64 || used + tab_w + overflow_reserve <= avail {
+            used += tab_w
+            shown += 1u64
+        } else {
+            break
+        }
+    }
+    let has_overflow = shown < n
+
+    v.row_keyed("tabs", width: .Fill, height: .fixed(1u16), background: th.sunken, gap: 1u8) { mut v =>
+        v.box_keyed("btn_left_panel", background: left_btn_bg, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+            v.on_click(Msg.ToggleLeftPanel)
+            v.text("◧", foreground: left_btn_fg, bold: s.left_panel_open)
+        }
+        v.box_keyed("btn_menu", background: menu_bg, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+            v.on_click(Msg.ToggleTopMenu)
+            v.text("Menu ▾", foreground: menu_fg, bold: menu_open)
+        }
+        for k in 0u64..shown {
+            let bi = mru[k]
+            let is_active = bi == s.active
+            let bg = if is_active { th.selected } else { th.sunken }
+            let fg = if is_active { th.title.foreground } else { th.quiet.foreground }
+            let suf = if s.buffers[bi].is_dirty() { "*" } else { "" }
+            v.indexed(bi) { mut v =>
+                v.box_keyed("tab", background: bg, hover_background: th.raised, padding: .x(1u8)) { mut v =>
+                    v.on_click(Msg.SwitchTab { idx: bi })
+                    v.text_with_suffix(s.buffers[bi].name, suf, foreground: fg, bold: is_active)
+                }
+            }
+        }
+        if has_overflow {
+            v.box_keyed("tab_overflow", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.OpenBufferOverflow)
+                v.text("...", foreground: th.quiet.foreground)
+            }
+        }
+        v.spacer(.Fill, .fixed(1u16))
+        if vw >= 52u16 {
+            v.text(right_info, foreground: th.faint.foreground)
+        }
+        v.box_keyed("btn_right_panel", background: right_btn_bg, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+            v.on_click(Msg.ToggleRightPanel)
+            v.text("◨", foreground: right_btn_fg, bold: s.right_panel_open)
+        }
+    }
+}
+
+/// Renders a collapsible placeholder side panel on the left or right edge.
+pub fn draw_side_panel(mut v: tui.View<Msg>, th: tui.Theme, is_left: bool, panel_w: u16) {
+    if panel_w == 0u16 { return }
+    let key = if is_left { "left_panel" } else { "right_panel" }
+    let title = if is_left { "Left Panel" } else { "Right Panel" }
+    let close_msg = if is_left { Msg.ToggleLeftPanel } else { Msg.ToggleRightPanel }
+    v.col_keyed(key, width: .fixed(panel_w), height: .Fill, background: th.raised, border: .Single, border_color: th.border, padding: .x(1u8), clip: true) { mut v =>
+        v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+            v.text(title, foreground: th.title.foreground, bold: true)
+            v.spacer(.Fill, .fixed(1u16))
+            v.box_keyed("panel_close", background: th.raised, hover_background: th.selected, padding: .x(0u8)) { mut v =>
+                v.on_click(close_msg)
+                v.text("x", foreground: th.faint.foreground)
+            }
+        }
+        v.divider(foreground: th.border, border: .Single)
+        v.text("Empty panel", foreground: th.faint.foreground)
+    }
+}
+
+/// Renders the cascading `Menu ▾` dropdown overlay anchored beneath the top bar.
+pub fn draw_top_menu_overlay(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
+    let g_count = top_menu_group_count()
+    let g_sel = if s.menu_group < g_count { s.menu_group } else { 0u64 }
+    let items = top_menu_items(g_sel)
+    let i_sel = if items.len() == 0u64 { 0u64 } else if s.menu_item >= items.len() { items.len() - 1u64 } else { s.menu_item }
+
+    v.overlay(
+        "top_menu",
+        width: .fixed(46u16),
+        height: .Hug,
+        anchor: .Absolute,
+        offset_x: 3i16,
+        offset_y: 1i16,
+        background: th.overlay,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .x(0u8),
+        backdrop: true,
+        trap_focus: true,
+    ) { mut v =>
+        v.on_backdrop_click(Msg.DismissOverlay)
+        v.row(width: .Fill, height: .Hug, gap: 0u8) { mut v =>
+            // Left column: categories
+            v.col(width: .fixed(11u16), height: .Hug, background: th.sunken, padding: .x(1u8)) { mut v =>
+                for gi in 0u64..g_count {
+                    let is_g = gi == g_sel
+                    let bg = if is_g { th.selected } else { th.sunken }
+                    let fg = if is_g { th.title.foreground } else { th.quiet.foreground }
+                    v.indexed(gi) { mut v =>
+                        v.row_keyed("menu_grp", width: .Fill, height: .fixed(1u16), background: bg, hover_background: th.raised, gap: 0u8) { mut v =>
+                            v.on_click(Msg.SelectMenuGroup { idx: gi })
+                            v.text(top_menu_group_name(gi), foreground: fg, bold: is_g)
+                        }
+                    }
+                }
+            }
+            // Right column: items in selected category
+            v.col(width: .Fill, height: .Hug, background: th.overlay, padding: .x(1u8)) { mut v =>
+                for ii in 0u64..items.len() {
+                    let is_i = ii == i_sel
+                    let bg = if is_i { th.selected } else { th.overlay }
+                    let fg = if is_i { th.title.foreground } else { th.text.foreground }
+                    let item = items[ii]
+                    v.indexed(ii) { mut v =>
+                        v.row_keyed("menu_item", width: .Fill, height: .fixed(1u16), background: bg, hover_background: th.raised, gap: 1u8) { mut v =>
+                            v.on_click(Msg.RunMenuItem { idx: ii })
+                            v.text(item.label, foreground: fg, bold: is_i)
+                            v.spacer(.Fill, .fixed(1u16))
+                            if item.shortcut.len() > 0u64 {
+                                v.text(item.shortcut, foreground: th.faint.foreground)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

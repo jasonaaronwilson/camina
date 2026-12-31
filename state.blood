@@ -27,6 +27,12 @@ pub enum Msg {
     OpenInstallTheme,
     InstallVsxRow { idx: u64 },
     SearchVsxNow,
+    ToggleLeftPanel,
+    ToggleRightPanel,
+    ToggleTopMenu,
+    SelectMenuGroup { idx: u64 },
+    RunMenuItem { idx: u64 },
+    OpenBufferOverflow,
     SubprocPoll,
 }
 
@@ -62,6 +68,7 @@ pub enum OverlayKind {
     NewThemePrompt,
     CustomizeTheme,
     InstallTheme,
+    TopMenu,
 }
 
 /// One entry in the `C-x C-f` fuzzy file picker directory listing.
@@ -164,6 +171,11 @@ pub struct EditorState {
     pub theme_confirm_save: bool = false,
     pub vsx_results: Vec<VsxThemeResult> = [],
     pub vsx_selected: u64 = 0u64,
+    pub left_panel_open: bool = false,
+    pub right_panel_open: bool = false,
+    pub menu_group: u64 = 0u64,
+    pub menu_item: u64 = 0u64,
+    pub buffer_mru: Vec<u64> = [],
     pub custom_bindings: Vec<CustomBinding> = [],
     priv last_git_cwd: Option<str> = .None,
     priv last_clipboard_sent: Option<str> = .None,
@@ -489,7 +501,9 @@ pub fn EditorState.editor_dims(mut s: EditorState) -> (u64, u64) {
     let h = if !lay.split || (s.active_pane is .Top) { lay.top_h } else { lay.bot_h }
     let gw = s.gutter_width()
     let vw = s.viewport_cols.to_u64()
-    let w = if vw > gw { vw - gw } else { 1u64 }
+    let side_w = side_panel_width(s.viewport_cols).to_u64()
+    let used = gw + (if s.left_panel_open { side_w } else { 0u64 }) + (if s.right_panel_open { side_w } else { 0u64 })
+    let w = if vw > used { vw - used } else { 1u64 }
     (w, h)
 }
 
@@ -662,13 +676,61 @@ pub fn EditorState.has_dirty_buffer(s: EditorState) -> bool {
     false
 }
 
+/// Moves `buf_id` to the front of the MRU buffer order.
+pub fn EditorState.touch_buffer_mru(mut s: EditorState, buf_id: u64) {
+    let next = Vec.with_capacity<u64>(s.buffer_mru.len() + 1u64)
+    next.push(buf_id)
+    for i in 0u64..s.buffer_mru.len() {
+        let id = s.buffer_mru[i]
+        if id != buf_id {
+            next.push(id)
+        }
+    }
+    s.buffer_mru = next
+}
+
+/// Returns buffer indices in MRU order (active buffer first, then most recently used).
+pub fn EditorState.mru_buffer_indices(s: EditorState) -> Vec<u64> {
+    let n = s.buffers.len()
+    let out = Vec.with_capacity<u64>(n)
+    if n == 0u64 { return out }
+    let seen = Vec.filled<bool>(n, false)
+    if s.active < n {
+        out.push(s.active)
+        seen[s.active] = true
+    }
+    for i in 0u64..s.buffer_mru.len() {
+        if find_buffer_by_id(s.buffers, s.buffer_mru[i]) is .Some(bi) {
+            if !seen[bi] {
+                out.push(bi)
+                seen[bi] = true
+            }
+        }
+    }
+    if find_buffer_by_id(s.buffers, s.prev_buffer_id) is .Some(pi) {
+        if !seen[pi] {
+            out.push(pi)
+            seen[pi] = true
+        }
+    }
+    for i in 0u64..n {
+        if !seen[i] {
+            out.push(i)
+            seen[i] = true
+        }
+    }
+    out
+}
+
 /// Switches to buffer index `idx`, remembering the previous buffer id.
 pub fn EditorState.switch_to_index(mut s: EditorState, idx: u64) {
     if idx >= s.buffers.len() { return }
     if idx != s.active {
         s.prev_buffer_id = s.buffers[s.active].id
+        s.touch_buffer_mru(s.buffers[s.active].id)
         s.active = idx
     }
+    s.touch_buffer_mru(s.buffers[s.active].id)
     s.search_match = .None
     s.last_was_kill = false
 }
@@ -1052,8 +1114,10 @@ pub fn EditorState.create_named_buffer(mut s: EditorState, raw_name: str) {
     let name = unique_buffer_name(s.buffers, base, .None)
     let id = alloc_buffer_id(mut s)
     s.prev_buffer_id = s.buffers[s.active].id
+    s.touch_buffer_mru(s.buffers[s.active].id)
     s.buffers.push(Buffer.new(id, move name, .None, ""))
     s.active = s.buffers.len() - 1u64
+    s.touch_buffer_mru(id)
     s.search_match = .None
     s.last_was_kill = false
     let nm = s.buffers[s.active].name.clone()
@@ -1083,6 +1147,7 @@ pub fn EditorState.kill_active_buffer_force(mut s: EditorState) needs { Subproc 
         s.active = target
         s.prev_buffer_id = s.buffers[target].id
     }
+    s.touch_buffer_mru(s.buffers[s.active].id)
     if s.is_split && s.other_pane.buffer_id == killed_id {
         s.other_pane = snapshot_buffer_pane(s.buffers[s.active])
     }
@@ -1617,19 +1682,13 @@ pub fn EditorState.refresh_matches(mut s: EditorState) {
             s.palette_matches.clear()
             let n = s.buffers.len()
             if q.len() == 0u64 {
-                let prev_id = s.prev_buffer_id
-                let active_id = s.buffers[s.active].id
-                if prev_id != active_id {
-                    if find_buffer_by_id(s.buffers, prev_id) is .Some(pi) {
-                        s.palette_matches.push(pi)
-                    }
+                let mru = s.mru_buffer_indices()
+                for i in 1u64..mru.len() {
+                    s.palette_matches.push(mru[i])
                 }
-                for i in 0..n {
-                    if i != s.active && s.buffers[i].id != prev_id {
-                        s.palette_matches.push(i)
-                    }
+                if mru.len() > 0u64 {
+                    s.palette_matches.push(mru[0u64])
                 }
-                s.palette_matches.push(s.active)
             } else {
                 let scores = Vec.filled<i64>(n, 0i64)
                 for i in 0..n {
@@ -2676,6 +2735,9 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
     if s.overlay is .InstallTheme {
         return handle_install_theme_key(mut s, code, key, mods)
     }
+    if s.overlay is .TopMenu {
+        return handle_top_menu_key(mut s, code, key, mods)
+    }
     if s.overlay is .ConfirmSaveThemeOnQuit {
         if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
             cancel_all(mut s)
@@ -2958,6 +3020,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
             return handle_normal_dispatch(mut s, code, key, mods)
         },
         .InstallTheme => return handle_install_theme_key(mut s, code, key, mods),
+        .TopMenu => return handle_top_menu_key(mut s, code, key, mods),
         .None => .Redraw,
     }
 }
@@ -3410,6 +3473,28 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
         .OpenInstallTheme => { s.open_install_theme(); .Redraw },
         .InstallVsxRow { idx } => handle_install_theme_msg(mut s, .InstallVsxRow { idx }),
         .SearchVsxNow => handle_install_theme_msg(mut s, .SearchVsxNow),
+        .ToggleLeftPanel => { s.left_panel_open = !s.left_panel_open; .Redraw },
+        .ToggleRightPanel => { s.right_panel_open = !s.right_panel_open; .Redraw },
+        .ToggleTopMenu => {
+            if s.overlay is .TopMenu {
+                close_overlay(mut s)
+            } else {
+                s.prefix = .None
+                s.overlay = .TopMenu
+                s.menu_group = 0u64
+                s.menu_item = 0u64
+            }
+            .Redraw
+        },
+        .SelectMenuGroup { idx } => {
+            if (s.overlay is .TopMenu) && idx < top_menu_group_count() {
+                s.menu_group = idx
+                s.menu_item = 0u64
+            }
+            .Redraw
+        },
+        .RunMenuItem { idx } => handle_top_menu_run(mut s, idx),
+        .OpenBufferOverflow => s.execute_command(.SwitchBuffer),
         .SubprocPoll => {
             if s.drain_subproc_events() { .Redraw } else { .None }
         },

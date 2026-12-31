@@ -3331,3 +3331,63 @@ test "VS Code theme JSONC parser, Open VSX search parser, and install-theme loca
         assert dim_entry.overrides.faint is .Some(.Rgb { r: fr, g: fg, b: fb }) && (fr > 0x35u8 || fg > 0x35u8 || fb > 0x35u8)
     }
 }
+
+test "top bar side panels, cascading menu, and MRU buffer tabs with overflow" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        let (base_w, _base_h) = s.editor_dims()
+
+        // Create several buffers and visit them in a specific MRU order
+        s.create_named_buffer("alpha.txt")
+        s.create_named_buffer("beta.txt")
+        s.create_named_buffer("gamma.txt")
+        s.create_named_buffer("delta.txt")
+        s.create_named_buffer("epsilon.txt")
+        s.switch_to_index(1u64) // alpha.txt active, epsilon.txt most recent prior
+
+        let mru = s.mru_buffer_indices()
+        assert s.buffers[mru[0u64]].name == "alpha.txt"
+        assert s.buffers[mru[1u64]].name == "epsilon.txt"
+
+        // Render top bar with overflow `...`
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "topbar-mru")
+        assert app.contains("◧")
+        assert app.contains("Menu")
+        assert app.contains("alpha.txt")
+        assert app.contains("...")
+        assert app.contains("◨")
+
+        // Clicking `...` opens SwitchBuffer
+        assert s.handle_msg(.OpenBufferOverflow) is .Redraw
+        assert s.overlay is .SwitchBuffer
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+
+        // Toggle left and right side panels and verify editor_dims shrinks
+        assert s.handle_msg(.ToggleLeftPanel) is .Redraw
+        assert s.left_panel_open
+        let (lw, _lh) = s.editor_dims()
+        assert lw < base_w
+        assert s.handle_msg(.ToggleRightPanel) is .Redraw
+        assert s.right_panel_open
+        draw_and_audit(mut app, mut s, "topbar-panels")
+        assert app.contains("Left Panel")
+        assert app.contains("Right Panel")
+        assert s.handle_msg(.ToggleLeftPanel) is .Redraw
+        assert s.handle_msg(.ToggleRightPanel) is .Redraw
+
+        // Toggle top menu, switch to View group, open SelectTheme via RunMenuItem
+        assert s.handle_msg(.ToggleTopMenu) is .Redraw
+        assert s.overlay is .TopMenu
+        draw_and_audit(mut app, mut s, "topbar-menu")
+        assert app.contains("File")
+        assert app.contains("Open...")
+        assert s.handle_msg(.SelectMenuGroup { idx: 2u64 }) is .Redraw
+        draw_and_audit(mut app, mut s, "topbar-menu-view")
+        assert app.contains("Select Theme...")
+        assert s.handle_msg(.RunMenuItem { idx: 0u64 }) is .Redraw
+        assert s.overlay is .SelectTheme
+    }
+}

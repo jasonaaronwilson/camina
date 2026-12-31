@@ -51,27 +51,6 @@ priv fn emit_clipped_span<M>(
     }
 }
 
-priv fn draw_tab_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
-    let n = s.buffers.len()
-    let active_lang = s.buffers[s.active].major_mode.display_name()
-    v.row_keyed("tabs", width: .Fill, height: .fixed(1u16), background: th.sunken, padding: .x(1u8), gap: 1u8) { mut v =>
-        for i in 0..n {
-            let is_active = i == s.active
-            let bg = if is_active { th.selected } else { th.sunken }
-            let fg = if is_active { th.title.foreground } else { th.quiet.foreground }
-            let suf = if s.buffers[i].is_dirty() { "*" } else { "" }
-            v.indexed(i) { mut v =>
-                v.box_keyed("tab", background: bg, hover_background: th.raised, padding: .x(1u8)) { mut v =>
-                    v.on_click(Msg.SwitchTab { idx: i })
-                    v.text_with_suffix(s.buffers[i].name, suf, foreground: fg, bold: is_active)
-                }
-            }
-        }
-        v.spacer(.Fill, .fixed(1u16))
-        v.text("[${active_lang}] ${s.active + 1u64}/${n}", foreground: th.faint.foreground)
-    }
-}
-
 priv fn gutter_git_color(mark: GitLineMark, th: tui.Theme, ov: ThemeOverrides) -> ui.tokens.PackedColor {
     match mark {
         .Added => match ov.addition {
@@ -1071,30 +1050,41 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
     let lay = s.split_layout()
 
     let th = resolve_theme(s.theme_mode, s.theme_overrides, v.color_depth())
+    let panel_w = side_panel_width(vw)
     v.with_theme(th) { mut v =>
         v.col(width: .Fill, height: .Fill, background: th.base) { mut v =>
-            draw_tab_bar(s, mut v, th)
-            if !lay.split {
-                let aidx = s.active
-                let acaret = s.buffers[aidx].caret
-                draw_active_editor_pane(mut s, mut v, th, lay.top_h, false, "pane_top")
-                draw_modeline(mut s, mut v, th, aidx, acaret, true, "modeline_top")
-            } else {
-                let top_active = s.active_pane is .Top
-                let aidx = s.active
-                let acaret = s.buffers[aidx].caret
-                let oidx = s.other_buffer_index()
-                let ocaret = s.other_pane.caret
-                if top_active {
-                    draw_active_editor_pane(mut s, mut v, th, lay.top_h, true, "pane_top")
-                    draw_modeline(mut s, mut v, th, aidx, acaret, true, "modeline_top")
-                    draw_inactive_editor_pane(mut s, mut v, th, lay.bot_h)
-                    draw_modeline(mut s, mut v, th, oidx, ocaret, false, "modeline_bot")
-                } else {
-                    draw_inactive_editor_pane(mut s, mut v, th, lay.top_h)
-                    draw_modeline(mut s, mut v, th, oidx, ocaret, false, "modeline_top")
-                    draw_active_editor_pane(mut s, mut v, th, lay.bot_h, true, "pane_bot")
-                    draw_modeline(mut s, mut v, th, aidx, acaret, true, "modeline_bot")
+            draw_top_bar(s, mut v, th, vw)
+            v.row(width: .Fill, height: .Fill, gap: 0u8) { mut v =>
+                if s.left_panel_open && panel_w > 0u16 {
+                    draw_side_panel(mut v, th, true, panel_w)
+                }
+                v.col(width: .Fill, height: .Fill, background: th.base) { mut v =>
+                    if !lay.split {
+                        let aidx = s.active
+                        let acaret = s.buffers[aidx].caret
+                        draw_active_editor_pane(mut s, mut v, th, lay.top_h, false, "pane_top")
+                        draw_modeline(mut s, mut v, th, aidx, acaret, true, "modeline_top")
+                    } else {
+                        let top_active = s.active_pane is .Top
+                        let aidx = s.active
+                        let acaret = s.buffers[aidx].caret
+                        let oidx = s.other_buffer_index()
+                        let ocaret = s.other_pane.caret
+                        if top_active {
+                            draw_active_editor_pane(mut s, mut v, th, lay.top_h, true, "pane_top")
+                            draw_modeline(mut s, mut v, th, aidx, acaret, true, "modeline_top")
+                            draw_inactive_editor_pane(mut s, mut v, th, lay.bot_h)
+                            draw_modeline(mut s, mut v, th, oidx, ocaret, false, "modeline_bot")
+                        } else {
+                            draw_inactive_editor_pane(mut s, mut v, th, lay.top_h)
+                            draw_modeline(mut s, mut v, th, oidx, ocaret, false, "modeline_top")
+                            draw_active_editor_pane(mut s, mut v, th, lay.bot_h, true, "pane_bot")
+                            draw_modeline(mut s, mut v, th, aidx, acaret, true, "modeline_bot")
+                        }
+                    }
+                }
+                if s.right_panel_open && panel_w > 0u16 {
+                    draw_side_panel(mut v, th, false, panel_w)
                 }
             }
             draw_echo_area(s, mut v, th)
@@ -1104,6 +1094,7 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
             .SelectTheme => draw_select_theme_modal(s, mut v, th, vw, vh),
             .CustomizeTheme => draw_customize_theme_modal(mut s, mut v, th, vw, vh),
             .InstallTheme => draw_install_theme_modal(mut s, mut v, th, vw, vh),
+            .TopMenu => draw_top_menu_overlay(s, mut v, th),
             .WriteFile | .GotoLine | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .RenameBuffer | .NewThemePrompt | .ISearch { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
             .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmSaveThemeOnQuit | .ConfirmMakeDir => (),
         }

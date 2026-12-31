@@ -4775,3 +4775,64 @@ test "smartscan M-n and M-p hop between exact whole-word occurrences with wrapar
         assert s.status_msg == "'foo' (2/3)"
     }
 }
+
+test "trailing whitespace highlighting is off by default in shell buffers and on for .sh files" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        let sh_file = Buffer.new(1u64, "script.sh", .Some("/tmp/script.sh"), "echo hi  \n")
+        s.buffers[s.active] = sh_file
+        assert s.effective_settings_for(s.active).highlight_trailing_ws
+
+        let shell_buf = Buffer.new(2u64, "*shell*", .None, "$ ")
+        shell_buf.kind = .Shell
+        s.buffers.push(move shell_buf)
+        let si = s.buffers.len() - 1u64
+        assert !s.effective_settings_for(si).highlight_trailing_ws
+
+        // Explicit buffer-local override still turns it back on
+        s.buffers[si].local_mode_overrides.highlight_trailing_ws = .Some(true)
+        assert s.effective_settings_for(si).highlight_trailing_ws
+    }
+}
+
+test "shell mode M-p and M-n cycle command history and restore draft input" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        let b = Buffer.new(1u64, "*shell*", .None, "$ ")
+        b.kind = .Shell
+        b.process_running = true
+        b.process_mark = 2u64
+        b.caret = 2u64
+        s.buffers[s.active] = move b
+
+        // Record two commands + a consecutive duplicate
+        shell_record_history(mut s.buffers[s.active], "ls -la\n")
+        shell_record_history(mut s.buffers[s.active], "git status\n")
+        shell_record_history(mut s.buffers[s.active], "git status\n")
+        assert s.buffers[s.active].shell_history.len() == 2u64
+
+        // Type a draft, then M-p twice, then M-n twice to restore draft
+        type_ascii(mut s, "echo dr")
+        assert s.buffers[s.active].text_view() == "$ echo dr"
+
+        let _ = press_key(mut s, 'p', terminal.MOD_ALT)
+        assert s.buffers[s.active].text_view() == "$ git status"
+        assert s.status_msg == "History (2/2)"
+
+        let _ = press_key(mut s, 'p', terminal.MOD_ALT)
+        assert s.buffers[s.active].text_view() == "$ ls -la"
+        assert s.status_msg == "History (1/2)"
+
+        let _ = press_key(mut s, 'p', terminal.MOD_ALT)
+        assert s.status_msg == "Beginning of history"
+
+        let _ = press_key(mut s, 'n', terminal.MOD_ALT)
+        assert s.buffers[s.active].text_view() == "$ git status"
+
+        let _ = press_key(mut s, 'n', terminal.MOD_ALT)
+        assert s.buffers[s.active].text_view() == "$ echo dr"
+
+        let _ = press_key(mut s, 'n', terminal.MOD_ALT)
+        assert s.status_msg == "End of history"
+    }
+}

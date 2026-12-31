@@ -655,6 +655,9 @@ pub fn EditorState.effective_settings_for(s: EditorState, idx: u64) -> Effective
     if idx >= s.buffers.len() {
         return eff
     }
+    if s.buffers[idx].kind is .Shell | .ShellCommand | .Compile | .GrepFind {
+        eff.highlight_trailing_ws = false
+    }
     let mode = s.buffers[idx].major_mode
     if find_mode_config_index(s.mode_configs, mode) is .Some(mi) {
         let mo = s.mode_configs[mi].overrides
@@ -4640,6 +4643,76 @@ priv fn toggle_iedit(mut s: EditorState) {
     s.set_status("iedit: ${count} occurrences (C-; or C-g to exit)", false)
 }
 
+priv fn shell_record_history(mut b: Buffer, raw_line: str) {
+    let trimmed = raw_line.trim()
+    b.shell_hist_idx = .None
+    b.shell_hist_draft = ""
+    if trimmed.len() == 0u64 { return }
+    let n = b.shell_history.len()
+    if n > 0u64 && b.shell_history[n - 1u64] == trimmed {
+        return
+    }
+    b.shell_history.push(trimmed.clone())
+}
+
+priv fn shell_replace_input(mut b: Buffer, text: str) {
+    b.sync()
+    let mark = std.num.min<u64>(b.process_mark, b.text_len())
+    let end = b.text_len()
+    let _ = b.replace_range_keep_caret(mark, end, text.clone())
+    b.caret = b.text_len()
+    b.goal_col = .None
+}
+
+priv fn shell_history_step(mut s: EditorState, forward: bool) {
+    let n = s.buffers[s.active].shell_history.len()
+    if n == 0u64 {
+        s.set_status("No shell history", false)
+        return
+    }
+    if !forward {
+        let next_idx: u64 = match s.buffers[s.active].shell_hist_idx {
+            .None => {
+                s.buffers[s.active].sync()
+                let mark = std.num.min<u64>(s.buffers[s.active].process_mark, s.buffers[s.active].text_len())
+                let cur_end = s.buffers[s.active].text_len()
+                s.buffers[s.active].shell_hist_draft = s.buffers[s.active].text_view()[mark..cur_end].clone()
+                n - 1u64
+            },
+            .Some(i) => {
+                if i == 0u64 {
+                    s.set_status("Beginning of history", false)
+                    return
+                }
+                i - 1u64
+            },
+        }
+        s.buffers[s.active].shell_hist_idx = .Some(next_idx)
+        let cmd = s.buffers[s.active].shell_history[next_idx].clone()
+        shell_replace_input(mut s.buffers[s.active], cmd)
+        s.set_status("History (${next_idx + 1u64}/${n})", false)
+    } else {
+        match s.buffers[s.active].shell_hist_idx {
+            .None => s.set_status("End of history", false),
+            .Some(i) => {
+                if i + 1u64 < n {
+                    let next_idx = i + 1u64
+                    s.buffers[s.active].shell_hist_idx = .Some(next_idx)
+                    let cmd = s.buffers[s.active].shell_history[next_idx].clone()
+                    shell_replace_input(mut s.buffers[s.active], cmd)
+                    s.set_status("History (${next_idx + 1u64}/${n})", false)
+                } else {
+                    s.buffers[s.active].shell_hist_idx = .None
+                    let draft = s.buffers[s.active].shell_hist_draft.clone()
+                    s.buffers[s.active].shell_hist_draft = ""
+                    shell_replace_input(mut s.buffers[s.active], draft)
+                    s.set_status("", false)
+                }
+            },
+        }
+    }
+}
+
 priv fn smartscan_jump(mut s: EditorState, forward: bool) {
     if s.buffers[s.active].kind is .Image | .Hexl {
         s.set_status("smartscan not available in this buffer", false)
@@ -4832,9 +4905,17 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         open_browse_kill_ring(mut s)
         return .Redraw
     } else if is_alt(code, key, mods, 'n') {
-        smartscan_jump(mut s, true)
+        if s.buffers[s.active].kind is .Shell {
+            shell_history_step(mut s, true)
+        } else {
+            smartscan_jump(mut s, true)
+        }
     } else if is_alt(code, key, mods, 'p') {
-        smartscan_jump(mut s, false)
+        if s.buffers[s.active].kind is .Shell {
+            shell_history_step(mut s, false)
+        } else {
+            smartscan_jump(mut s, false)
+        }
     } else if is_alt_caret(code, mods) {
         if s.buffers[s.active].kind is .Hexl {
             s.set_status("Buffer is read-only (hexl-mode)", false)
@@ -4913,6 +4994,7 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
             .Shell => {
                 if s.buffers[s.active].process_running && s.buffers[s.active].caret >= s.buffers[s.active].process_mark {
                     if s.buffers[s.active].take_shell_input() is .Some(line) {
+                        shell_record_history(mut s.buffers[s.active], line)
                         let payload = if shell_is_exit_cmd(line) {
                             line
                         } else {

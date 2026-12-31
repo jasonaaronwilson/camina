@@ -56,6 +56,9 @@ pub struct Buffer {
     priv narrow_prefix: str = "",
     priv narrow_suffix: str = "",
     pub undo_tree: UndoTree = UndoTree.new("", 0u64),
+    pub shell_history: Vec<str> = [],
+    pub shell_hist_idx: Option<u64> = .None,
+    pub shell_hist_draft: str = "",
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {

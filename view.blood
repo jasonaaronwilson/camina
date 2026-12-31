@@ -642,7 +642,7 @@ priv fn draw_active_editor_pane(
                                         }
                                     }
                                 }
-                                if highlight_tws && !has_cont {
+                                if highlight_tws && !has_cont && disp_caret_off < disp_line.len() {
                                     let tws_lo = trailing_ws_start(disp_line)
                                     let lo = std.num.max<u64>(tws_lo, seg_lo)
                                     if lo < seg_hi {
@@ -788,7 +788,7 @@ priv fn draw_active_editor_pane(
                                     }
                                 }
                             }
-                            if highlight_tws {
+                            if highlight_tws && s.buffers[idx].caret < le {
                                 let tws_lo = trailing_ws_start(disp_line)
                                 if tws_lo < disp_line.len() {
                                     let tws_st = tui.Style { foreground: th.base, background: th.danger.foreground }

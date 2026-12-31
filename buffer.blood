@@ -1114,3 +1114,206 @@ pub fn Buffer.search_backward(mut b: Buffer, query: str, from: u64) -> Option<u6
     }
     .None
 }
+
+priv fn push_spaces(mut out: str, count: u64) {
+    for _ in 0u64..count {
+        out.push_byte(' ')
+    }
+}
+
+priv fn rect_bounds(mut b: Buffer, wm: ui.tokens.WidthMethod, tab_width: u64) -> Option<(u64, u64, u64, u64)> {
+    b.sync()
+    let .Some(m_raw) = b.mark else { return .None }
+    let m = clamp_char_offset(b.cache, m_raw)
+    let c = clamp_char_offset(b.cache, b.caret)
+    let ml = b.line_of_offset(m)
+    let cl = b.line_of_offset(c)
+    let (mls, mle) = b.line_bounds(ml)
+    let (cls, cle) = b.line_bounds(cl)
+    let mc = visual_col_with_tabs(b.cache[mls..mle], m - mls, tab_width, wm)
+    let cc = visual_col_with_tabs(b.cache[cls..cle], c - cls, tab_width, wm)
+    let start_line = std.num.min<u64>(ml, cl)
+    let end_line = std.num.max<u64>(ml, cl)
+    let min_col = std.num.min<u64>(mc, cc)
+    let max_col = std.num.max<u64>(mc, cc)
+    .Some((start_line, end_line, min_col, max_col))
+}
+
+priv fn slice_rect_row(line: str, min_col: u64, max_col: u64, wm: ui.tokens.WidthMethod, tab_width: u64) -> str {
+    let rect_w = max_col - min_col
+    let lo = offset_at_col_with_tabs(line, min_col, tab_width, wm)
+    let hi = offset_at_col_with_tabs(line, max_col, tab_width, wm)
+    let out = std.text.with_capacity(rect_w)
+    if lo < line.len() && hi > lo {
+        out.push(line[lo..hi])
+    }
+    let got_w = visual_col_with_tabs(out, out.len(), tab_width, wm)
+    if got_w < rect_w {
+        push_spaces(mut out, rect_w - got_w)
+    }
+    out
+}
+
+/// Copies the rectangle between mark and caret into a `Vec<str>` and clears the mark (`C-x r M-w`).
+pub fn Buffer.copy_rectangle(mut b: Buffer, wm: ui.tokens.WidthMethod, tab_width: u64) -> Option<Vec<str>> {
+    let .Some((start_line, end_line, min_col, max_col)) = rect_bounds(mut b, wm, tab_width) else {
+        return .None
+    }
+    let rows = Vec.with_capacity<str>(end_line - start_line + 1u64)
+    for ln in start_line..=end_line {
+        let (ls, le) = b.line_bounds(ln)
+        rows.push(slice_rect_row(b.cache[ls..le], min_col, max_col, wm, tab_width))
+    }
+    b.clear_mark()
+    .Some(move rows)
+}
+
+/// Kills the rectangle between mark and caret, returning the removed rows (`C-x r k`).
+pub fn Buffer.kill_rectangle(mut b: Buffer, wm: ui.tokens.WidthMethod, tab_width: u64) -> Option<Vec<str>> {
+    let .Some((start_line, end_line, min_col, max_col)) = rect_bounds(mut b, wm, tab_width) else {
+        return .None
+    }
+    let rows = Vec.with_capacity<str>(end_line - start_line + 1u64)
+    let (range_start, _) = b.line_bounds(start_line)
+    let (_, range_end) = b.line_bounds(end_line)
+    let out = std.text.with_capacity(range_end - range_start + 16u64)
+    for ln in start_line..=end_line {
+        if ln > start_line { out.push_byte('\n') }
+        let (ls, le) = b.line_bounds(ln)
+        let line = b.cache[ls..le]
+        rows.push(slice_rect_row(line, min_col, max_col, wm, tab_width))
+        if max_col > min_col {
+            let lo = offset_at_col_with_tabs(line, min_col, tab_width, wm)
+            let hi = offset_at_col_with_tabs(line, max_col, tab_width, wm)
+            if lo > 0u64 { out.push(line[0u64..lo]) }
+            if hi < line.len() { out.push(line[hi..line.len()]) }
+        } else {
+            out.push(line)
+        }
+    }
+    if max_col > min_col {
+        let _ = apply_replace(mut b, range_start, range_end, move out)
+        b.caret = b.offset_at_line_col(start_line, min_col, wm)
+        b.goal_col = .None
+    } else {
+        b.clear_mark()
+    }
+    .Some(move rows)
+}
+
+/// Deletes the rectangle between mark and caret without saving it (`C-x r d`).
+pub fn Buffer.delete_rectangle(mut b: Buffer, wm: ui.tokens.WidthMethod, tab_width: u64) -> bool {
+    !(b.kill_rectangle(wm, tab_width) is .None)
+}
+
+/// Replaces the rectangle between mark and caret with spaces (`C-x r c`).
+pub fn Buffer.clear_rectangle(mut b: Buffer, wm: ui.tokens.WidthMethod, tab_width: u64) -> bool {
+    let .Some((start_line, end_line, min_col, max_col)) = rect_bounds(mut b, wm, tab_width) else {
+        return false
+    }
+    if max_col <= min_col {
+        b.clear_mark()
+        return true
+    }
+    let rect_w = max_col - min_col
+    let (range_start, _) = b.line_bounds(start_line)
+    let (_, range_end) = b.line_bounds(end_line)
+    let out = std.text.with_capacity(range_end - range_start + rect_w * (end_line - start_line + 1u64))
+    for ln in start_line..=end_line {
+        if ln > start_line { out.push_byte('\n') }
+        let (ls, le) = b.line_bounds(ln)
+        let line = b.cache[ls..le]
+        let line_w = visual_col_with_tabs(line, line.len(), tab_width, wm)
+        if line_w <= min_col {
+            out.push(line)
+        } else {
+            let lo = offset_at_col_with_tabs(line, min_col, tab_width, wm)
+            let hi = offset_at_col_with_tabs(line, max_col, tab_width, wm)
+            if lo > 0u64 { out.push(line[0u64..lo]) }
+            push_spaces(mut out, rect_w)
+            if hi < line.len() { out.push(line[hi..line.len()]) }
+        }
+    }
+    let _ = apply_replace(mut b, range_start, range_end, move out)
+    b.caret = b.offset_at_line_col(start_line, min_col, wm)
+    b.goal_col = .None
+    true
+}
+
+/// Inserts spaces covering the rectangle between mark and caret, shifting text right (`C-x r o`).
+pub fn Buffer.open_rectangle(mut b: Buffer, wm: ui.tokens.WidthMethod, tab_width: u64) -> bool {
+    let .Some((start_line, end_line, min_col, max_col)) = rect_bounds(mut b, wm, tab_width) else {
+        return false
+    }
+    if max_col <= min_col {
+        b.clear_mark()
+        return true
+    }
+    let rect_w = max_col - min_col
+    let (range_start, _) = b.line_bounds(start_line)
+    let (_, range_end) = b.line_bounds(end_line)
+    let out = std.text.with_capacity(range_end - range_start + max_col * (end_line - start_line + 1u64))
+    for ln in start_line..=end_line {
+        if ln > start_line { out.push_byte('\n') }
+        let (ls, le) = b.line_bounds(ln)
+        let line = b.cache[ls..le]
+        let line_w = visual_col_with_tabs(line, line.len(), tab_width, wm)
+        if line_w < min_col {
+            out.push(line)
+            push_spaces(mut out, min_col - line_w + rect_w)
+        } else {
+            let lo = offset_at_col_with_tabs(line, min_col, tab_width, wm)
+            if lo > 0u64 { out.push(line[0u64..lo]) }
+            push_spaces(mut out, rect_w)
+            if lo < line.len() { out.push(line[lo..line.len()]) }
+        }
+    }
+    let _ = apply_replace(mut b, range_start, range_end, move out)
+    b.caret = b.offset_at_line_col(start_line, min_col, wm)
+    b.goal_col = .None
+    true
+}
+
+/// Inserts `rect` at the caret's column across consecutive lines (`C-x r y`), padding short lines
+/// and adding trailing lines as needed.
+pub fn Buffer.yank_rectangle(mut b: Buffer, rect: Vec<str>, wm: ui.tokens.WidthMethod, tab_width: u64) -> bool {
+    if rect.len() == 0u64 { return false }
+    b.sync()
+    let start_line = b.line_of_offset(clamp_char_offset(b.cache, b.caret))
+    let (start_ls, start_le) = b.line_bounds(start_line)
+    let start_col = visual_col_with_tabs(b.cache[start_ls..start_le], b.caret - start_ls, tab_width, wm)
+    let total_lines = b.line_count()
+    let end_line_existing = std.num.min<u64>(start_line + rect.len() - 1u64, total_lines - 1u64)
+    let (range_start, _) = b.line_bounds(start_line)
+    let (_, range_end) = b.line_bounds(end_line_existing)
+    let out = std.text.with_capacity(range_end - range_start + rect.len() * (start_col + 16u64))
+    for i in 0u64..rect.len() {
+        if i > 0u64 { out.push_byte('\n') }
+        let ln = start_line + i
+        if ln < total_lines {
+            let (ls, le) = b.line_bounds(ln)
+            let line = b.cache[ls..le]
+            let line_w = visual_col_with_tabs(line, line.len(), tab_width, wm)
+            if line_w < start_col {
+                out.push(line)
+                push_spaces(mut out, start_col - line_w)
+                out.push(rect[i])
+            } else {
+                let lo = offset_at_col_with_tabs(line, start_col, tab_width, wm)
+                if lo > 0u64 { out.push(line[0u64..lo]) }
+                out.push(rect[i])
+                if lo < line.len() { out.push(line[lo..line.len()]) }
+            }
+        } else {
+            push_spaces(mut out, start_col)
+            out.push(rect[i])
+        }
+    }
+    let _ = apply_replace(mut b, range_start, range_end, move out)
+    let last_line = start_line + rect.len() - 1u64
+    let last_w = visual_col_with_tabs(rect[rect.len() - 1u64], rect[rect.len() - 1u64].len(), tab_width, wm)
+    let (lls, lle) = b.line_bounds(last_line)
+    b.caret = lls + offset_at_col_with_tabs(b.cache[lls..lle], start_col + last_w, tab_width, wm)
+    b.goal_col = .None
+    true
+}

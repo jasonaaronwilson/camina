@@ -88,11 +88,17 @@ pub enum CommandId {
     SetFillColumn,
     ToggleTrailingWs,
     ResetModeSettings,
+    CopyRectangle,
+    KillRectangle,
+    YankRectangle,
+    ClearRectangle,
+    OpenRectangle,
+    DeleteRectangle,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(64u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(70u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -157,6 +163,12 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 61u32, title: "set-fill-column", hint: "Set buffer-local M-q fill column (20-400)", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 62u32, title: "toggle-trailing-ws", hint: "Toggle trailing whitespace highlighting for current buffer", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 63u32, title: "reset-mode-settings", hint: "Clear buffer-local mode setting overrides", shortcut: "", group: "Mode" })
+    cmds.push(tui.CommandSpec { id: 64u32, title: "copy-rectangle-as-kill", hint: "Copy rectangle between mark and point", shortcut: "C-x r M-w", group: "Rectangle" })
+    cmds.push(tui.CommandSpec { id: 65u32, title: "kill-rectangle", hint: "Kill rectangle between mark and point", shortcut: "C-x r k", group: "Rectangle" })
+    cmds.push(tui.CommandSpec { id: 66u32, title: "yank-rectangle", hint: "Yank last killed/copied rectangle at point", shortcut: "C-x r y", group: "Rectangle" })
+    cmds.push(tui.CommandSpec { id: 67u32, title: "clear-rectangle", hint: "Blank out rectangle with spaces", shortcut: "C-x r c", group: "Rectangle" })
+    cmds.push(tui.CommandSpec { id: 68u32, title: "open-rectangle", hint: "Insert spaces filling rectangle, shifting text right", shortcut: "C-x r o", group: "Rectangle" })
+    cmds.push(tui.CommandSpec { id: 69u32, title: "delete-rectangle", hint: "Delete rectangle without saving it", shortcut: "C-x r d", group: "Rectangle" })
     cmds
 }
 
@@ -227,6 +239,12 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         61u32 => .Some(.SetFillColumn),
         62u32 => .Some(.ToggleTrailingWs),
         63u32 => .Some(.ResetModeSettings),
+        64u32 => .Some(.CopyRectangle),
+        65u32 => .Some(.KillRectangle),
+        66u32 => .Some(.YankRectangle),
+        67u32 => .Some(.ClearRectangle),
+        68u32 => .Some(.OpenRectangle),
+        69u32 => .Some(.DeleteRectangle),
         _ => .None,
     }
 }
@@ -319,6 +337,12 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "set-fill-column" => .Some(.SetFillColumn),
         "toggle-trailing-ws" | "highlight-trailing-whitespace" => .Some(.ToggleTrailingWs),
         "reset-mode-settings" => .Some(.ResetModeSettings),
+        "copy-rectangle-as-kill" | "copy-rectangle" => .Some(.CopyRectangle),
+        "kill-rectangle" => .Some(.KillRectangle),
+        "yank-rectangle" | "paste-rectangle" => .Some(.YankRectangle),
+        "clear-rectangle" => .Some(.ClearRectangle),
+        "open-rectangle" => .Some(.OpenRectangle),
+        "delete-rectangle" => .Some(.DeleteRectangle),
         _ => .None,
     }
 }

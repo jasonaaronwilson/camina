@@ -41,6 +41,8 @@ pub enum Msg {
 pub enum Prefix {
     None,
     CtrlX,
+    CtrlXR,
+    CtrlXREsc,
     MetaG,
     Esc,
     Custom { first: KeyStroke },
@@ -144,6 +146,7 @@ pub struct EditorState {
     priv pending_mkdir_buf_idx: u64 = 0u64,
     priv pending_mkdir_reopen_find: bool = false,
     pub kill_ring: str,
+    pub killed_rectangle: Vec<str> = [],
     priv last_was_kill: bool,
     pub search_match: Option<(u64, u64)>,
     pub status_msg: str,
@@ -2791,6 +2794,81 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             s.set_status("Cleared buffer-local mode overrides", false)
             .Redraw
         },
+        .CopyRectangle => {
+            let tab_w = s.effective_settings_for(s.active).tab_width
+            if s.buffers[s.active].copy_rectangle(wm, tab_w) is .Some(rows) {
+                let n = rows.len()
+                s.killed_rectangle = move rows
+                s.set_status("Copied rectangle (${n} line(s))", false)
+            } else {
+                s.set_status("No mark set", false)
+            }
+            s.last_was_kill = false
+            .Redraw
+        },
+        .KillRectangle => {
+            let tab_w = s.effective_settings_for(s.active).tab_width
+            if s.buffers[s.active].kill_rectangle(wm, tab_w) is .Some(rows) {
+                let n = rows.len()
+                s.killed_rectangle = move rows
+                sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+                s.set_status("Killed rectangle (${n} line(s))", false)
+            } else {
+                s.set_status("No mark set", false)
+            }
+            s.last_was_kill = false
+            .Redraw
+        },
+        .YankRectangle => {
+            if s.killed_rectangle.len() == 0u64 {
+                s.set_status("No rectangle killed", false)
+            } else {
+                let tab_w = s.effective_settings_for(s.active).tab_width
+                let _ = s.buffers[s.active].yank_rectangle(s.killed_rectangle, wm, tab_w)
+                sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+                s.set_status("Yanked rectangle", false)
+            }
+            s.last_was_kill = false
+            .Redraw
+        },
+        .ClearRectangle => {
+            let tab_w = s.effective_settings_for(s.active).tab_width
+            if s.buffers[s.active].clear_rectangle(wm, tab_w) {
+                sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+                s.set_status("Cleared rectangle", false)
+            } else {
+                s.set_status("No mark set", false)
+            }
+            s.last_was_kill = false
+            .Redraw
+        },
+        .OpenRectangle => {
+            let tab_w = s.effective_settings_for(s.active).tab_width
+            if s.buffers[s.active].open_rectangle(wm, tab_w) {
+                sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+                s.set_status("Opened rectangle", false)
+            } else {
+                s.set_status("No mark set", false)
+            }
+            s.last_was_kill = false
+            .Redraw
+        },
+        .DeleteRectangle => {
+            let tab_w = s.effective_settings_for(s.active).tab_width
+            if s.buffers[s.active].delete_rectangle(wm, tab_w) {
+                sync_other_pane_after_edit(mut s)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+                s.set_status("Deleted rectangle", false)
+            } else {
+                s.set_status("No mark set", false)
+            }
+            s.last_was_kill = false
+            .Redraw
+        },
     }
 }
 
@@ -3489,7 +3567,47 @@ priv fn handle_ctrl_x_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         s.switch_other_window()
         return .Redraw
     }
+    if m == 0u8 && code == 'r' {
+        s.prefix = .CtrlXR
+        return .Redraw
+    }
     s.set_status("Unknown C-x binding", true)
+    .Redraw
+}
+
+priv fn handle_ctrl_x_r_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+    s.prefix = .None
+    if is_ctrl(code, key, mods, 'g') {
+        s.set_status("Quit", false)
+        return .Redraw
+    }
+    if code == terminal.KEY_ESCAPE && mod_bits(mods) == 0u8 {
+        s.prefix = .CtrlXREsc
+        return .Redraw
+    }
+    if is_alt(code, key, mods, 'w') {
+        return s.execute_command(.CopyRectangle)
+    }
+    let m = mod_bits(mods)
+    if m == 0u8 && code == 'k' { return s.execute_command(.KillRectangle) }
+    if m == 0u8 && code == 'y' { return s.execute_command(.YankRectangle) }
+    if m == 0u8 && code == 'c' { return s.execute_command(.ClearRectangle) }
+    if m == 0u8 && code == 'o' { return s.execute_command(.OpenRectangle) }
+    if m == 0u8 && code == 'd' { return s.execute_command(.DeleteRectangle) }
+    s.set_status("Unknown C-x r binding", true)
+    .Redraw
+}
+
+priv fn handle_ctrl_x_r_esc_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+    s.prefix = .None
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        s.set_status("Quit", false)
+        return .Redraw
+    }
+    if mod_bits(mods) == 0u8 && (code == 'w' || code == 'W') {
+        return s.execute_command(.CopyRectangle)
+    }
+    s.set_status("Unknown C-x r ESC binding", true)
     .Redraw
 }
 
@@ -3787,6 +3905,14 @@ pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mod
                         },
                     }
                 }
+            },
+            .CtrlXR => {
+                s.prefix_arg = .None
+                handle_ctrl_x_r_key(mut s, code, key, mods)
+            },
+            .CtrlXREsc => {
+                s.prefix_arg = .None
+                handle_ctrl_x_r_esc_key(mut s, code, key, mods)
             },
             .MetaG => {
                 s.prefix_arg = .None

@@ -743,6 +743,8 @@ priv fn draw_modeline(
     let pfx = if is_active {
         match s.prefix {
             .CtrlX => "C-x-",
+            .CtrlXR => "C-x r-",
+            .CtrlXREsc => "C-x r ESC-",
             .MetaG => "M-g-",
             .Esc => "ESC-",
             .Custom { first } => "${format_key_stroke(first)}-",

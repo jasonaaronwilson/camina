@@ -3664,3 +3664,90 @@ test "per-mode settings config, precedence, TAB, fill_column, and commands" {
         assert app.contains("Ln 2, Col 9")
     }
 }
+
+test "rectangle commands: copy, kill, yank, clear, open, delete via C-x r" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+        let s = EditorState.new()
+        let _ = s.buffers[s.active].insert_text("abcd\nefgh\nijkl")
+
+        // Mark (0, 1)='b', caret (2, 3)='l' -> rectangle ["bc", "fg", "jk"]
+        s.buffers[s.active].mark = .Some(1u64)
+        s.buffers[s.active].caret = s.buffers[s.active].line_starts[2u64] + 3u64
+
+        // C-x r M-w copies rectangle without modifying buffer
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'w', terminal.MOD_ALT)
+        assert buffer_text_str(mut s.buffers[s.active]) == "abcd\nefgh\nijkl"
+        assert s.killed_rectangle.len() == 3u64
+        assert s.killed_rectangle[0u64] == "bc"
+        assert s.killed_rectangle[1u64] == "fg"
+        assert s.killed_rectangle[2u64] == "jk"
+        assert s.buffers[s.active].mark is .None
+
+        // C-x r y yanks rectangle at caret (0, 4) -> appends columns to all 3 lines
+        s.buffers[s.active].caret = 4u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'y', 0u8)
+        assert buffer_text_str(mut s.buffers[s.active]) == "abcdbc\nefghfg\nijkljk"
+        assert s.buffers[s.active].undo()
+        assert buffer_text_str(mut s.buffers[s.active]) == "abcd\nefgh\nijkl"
+
+        // C-x r k kills rectangle and single undo restores it
+        s.buffers[s.active].mark = .Some(1u64)
+        s.buffers[s.active].caret = s.buffers[s.active].line_starts[2u64] + 3u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'k', 0u8)
+        assert buffer_text_str(mut s.buffers[s.active]) == "ad\neh\nil"
+        assert s.buffers[s.active].undo()
+        assert buffer_text_str(mut s.buffers[s.active]) == "abcd\nefgh\nijkl"
+
+        // C-x r c clears rectangle with spaces
+        s.buffers[s.active].mark = .Some(1u64)
+        s.buffers[s.active].caret = s.buffers[s.active].line_starts[2u64] + 3u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'c', 0u8)
+        assert buffer_text_str(mut s.buffers[s.active]) == "a  d\ne  h\ni  l"
+        assert s.buffers[s.active].undo()
+
+        // C-x r o opens rectangle (inserts spaces, shifting right)
+        s.buffers[s.active].mark = .Some(1u64)
+        s.buffers[s.active].caret = s.buffers[s.active].line_starts[2u64] + 3u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'o', 0u8)
+        assert buffer_text_str(mut s.buffers[s.active]) == "a  bcd\ne  fgh\ni  jkl"
+        assert s.buffers[s.active].undo()
+
+        // C-x r d deletes rectangle without overwriting killed_rectangle
+        s.buffers[s.active].mark = .Some(0u64)
+        s.buffers[s.active].caret = s.buffers[s.active].line_starts[1u64] + 1u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'd', 0u8)
+        assert buffer_text_str(mut s.buffers[s.active]) == "bcd\nfgh\nijkl"
+        assert s.killed_rectangle[0u64] == "bc"
+        assert s.buffers[s.active].undo()
+
+        // C-x r ESC w works as synonym for C-x r M-w
+        s.buffers[s.active].mark = .Some(0u64)
+        s.buffers[s.active].caret = s.buffers[s.active].line_starts[1u64] + 2u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        let _ = press_key(mut s, 'w', 0u8)
+        assert s.killed_rectangle.len() == 2u64
+        assert s.killed_rectangle[0u64] == "ab"
+        assert s.killed_rectangle[1u64] == "ef"
+
+        // Yank past EOF pads new lines with spaces
+        s.buffers[s.active].caret = s.buffers[s.active].line_starts[2u64] + 2u64
+        let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'r', 0u8)
+        let _ = press_key(mut s, 'y', 0u8)
+        assert buffer_text_str(mut s.buffers[s.active]) == "abcd\nefgh\nijabkl\n  ef"
+    }
+}

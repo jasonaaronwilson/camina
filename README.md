@@ -74,6 +74,7 @@ blood test
 | `C-l` | Recenter view (center / top / bottom) |
 | `C-SPC` / `C-x h` | Set mark / Mark whole buffer |
 | `C-k` / `C-w` / `M-w` / `C-y` | Kill line / Kill region / Copy region / Yank |
+| `C-x r M-w` / `C-x r k` / `C-x r y` | Copy / Kill / Yank rectangle (`c` clear, `o` open, `d` delete) |
 | `M-q` | Reflow paragraph in Markdown/Text modes |
 | `C-/` (`C-_`, `C-x u`) / `M-_` | Undo / Redo |
 | `C-g` | Cancel prefix, prompt, or mark |

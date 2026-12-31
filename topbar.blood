@@ -72,7 +72,7 @@ priv fn top_menu_items(group: u64) -> Vec<TopMenuItem> {
 }
 
 /// Runs menu item `idx` inside the active menu group and closes the menu.
-pub fn handle_top_menu_run(mut s: EditorState, idx: u64) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+pub fn handle_top_menu_run(mut s: EditorState, idx: u64) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     let items = top_menu_items(s.menu_group)
     s.overlay = .None
     s.prefix = .None
@@ -83,7 +83,7 @@ pub fn handle_top_menu_run(mut s: EditorState, idx: u64) -> tui.Action needs { s
 }
 
 /// Handles keyboard navigation while `OverlayKind.TopMenu` is open.
-pub fn handle_top_menu_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+pub fn handle_top_menu_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     let m = mod_bits(mods)
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         s.overlay = .None

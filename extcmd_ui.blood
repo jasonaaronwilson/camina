@@ -1,0 +1,636 @@
+/// External commands picker (`M-x external-commands`), New/Edit/Delete wizard modal,
+/// and synchronous execution handler with unique-line cursor preservation.
+namespace emax
+
+/// Draft form state for creating or editing an external command in `OverlayKind.ExtCmdEdit`.
+pub struct ExtCmdDraft {
+    pub old_name: Option<str> = .None,
+    pub name: str = "",
+    pub cmd: str = "",
+    pub input: ExtCmdInput = .None,
+    pub output: ExtCmdOutput = .Buffer,
+    pub save_first: bool = false,
+    pub modes_csv: str = "",
+    pub hint: str = "",
+    pub key_str: str = "",
+    pub field_idx: u64 = 0u64,
+}
+
+/// Returns an empty `ExtCmdDraft` for creating a new command.
+pub fn ExtCmdDraft.empty() -> ExtCmdDraft {
+    ExtCmdDraft {}
+}
+
+priv const EXT_WIZARD_FIELD_COUNT: u64 = 8u64
+
+/// Opens the `M-x external-commands` picker overlay.
+pub fn EditorState.open_ext_cmd_list(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .ExtCmdList
+    if s.ext_cmd_selected >= s.ext_cmds.len() {
+        s.ext_cmd_selected = 0u64
+    }
+}
+
+/// Opens the wizard to create a new external command.
+pub fn EditorState.open_ext_cmd_new(mut s: EditorState) {
+    s.prefix = .None
+    s.ext_cmd_draft = ExtCmdDraft.empty()
+    s.prompt_input.clear()
+    s.overlay = .ExtCmdEdit
+}
+
+/// Loads field `idx` of `s.ext_cmd_draft` into `s.prompt_input` if it is a text field.
+priv fn load_draft_field_into_prompt(mut s: EditorState) {
+    let f = s.ext_cmd_draft.field_idx
+    if f == 0u64 {
+        s.prompt_input.set_text(s.ext_cmd_draft.name.clone())
+    } else if f == 1u64 {
+        s.prompt_input.set_text(s.ext_cmd_draft.cmd.clone())
+    } else if f == 5u64 {
+        s.prompt_input.set_text(s.ext_cmd_draft.modes_csv.clone())
+    } else if f == 6u64 {
+        s.prompt_input.set_text(s.ext_cmd_draft.hint.clone())
+    } else if f == 7u64 {
+        s.prompt_input.set_text(s.ext_cmd_draft.key_str.clone())
+    }
+}
+
+/// Saves `s.prompt_input.text()` back into the currently focused text field of `s.ext_cmd_draft`.
+priv fn store_prompt_into_draft_field(mut s: EditorState) {
+    let f = s.ext_cmd_draft.field_idx
+    let txt = s.prompt_input.text()
+    if f == 0u64 {
+        s.ext_cmd_draft.name = txt
+    } else if f == 1u64 {
+        s.ext_cmd_draft.cmd = txt
+    } else if f == 5u64 {
+        s.ext_cmd_draft.modes_csv = txt
+    } else if f == 6u64 {
+        s.ext_cmd_draft.hint = txt
+    } else if f == 7u64 {
+        s.ext_cmd_draft.key_str = txt
+    }
+}
+
+priv fn draft_field_is_text(f: u64) -> bool {
+    f == 0u64 || f == 1u64 || f == 5u64 || f == 6u64 || f == 7u64
+}
+
+/// Opens the wizard pre-populated with external command `idx`.
+pub fn EditorState.open_ext_cmd_edit(mut s: EditorState, idx: u64) {
+    if idx >= s.ext_cmds.len() {
+        s.open_ext_cmd_new()
+        return
+    }
+    let e = s.ext_cmds[idx]
+    s.ext_cmd_draft = ExtCmdDraft {
+        old_name: .Some(e.name.clone()),
+        name: e.name.clone(),
+        cmd: e.cmd.clone(),
+        input: e.input,
+        output: e.output,
+        save_first: e.save_first,
+        modes_csv: format_ext_cmd_modes(e.modes),
+        hint: e.hint.clone(),
+        key_str: e.key_label.clone(),
+        field_idx: 0u64,
+    }
+    s.prompt_input.set_text(s.ext_cmd_draft.name.clone())
+    s.overlay = .ExtCmdEdit
+}
+
+/// Deletes the currently selected external command from memory and `~/.emax.json`.
+pub fn EditorState.delete_selected_ext_cmd(mut s: EditorState) needs { std.sys.Fs } {
+    if s.ext_cmds.len() == 0u64 || s.ext_cmd_selected >= s.ext_cmds.len() {
+        return
+    }
+    let name = s.ext_cmds[s.ext_cmd_selected].name.clone()
+    try {
+        let _ = s.ext_cmds.remove(s.ext_cmd_selected)?
+    } catch {
+        std.NotFound { .. } => (),
+    }
+    if s.ext_cmd_selected >= s.ext_cmds.len() && s.ext_cmds.len() > 0u64 {
+        s.ext_cmd_selected = s.ext_cmds.len() - 1u64
+    }
+    s.sync_palette_shortcuts()
+    match s.delete_config_ext_cmd(name) {
+        .Some(err) => s.set_status("Removed '${name}' (config error: ${err})", true),
+        .None => s.set_status("Deleted external command '${name}'", false),
+    }
+}
+
+/// Validates and saves `s.ext_cmd_draft` into `s.ext_cmds` and `~/.emax.json`.
+pub fn EditorState.save_ext_cmd_draft(mut s: EditorState) -> bool needs { std.sys.Fs } {
+    store_prompt_into_draft_field(mut s)
+    let name = s.ext_cmd_draft.name.trim()
+    let cmd_str = s.ext_cmd_draft.cmd.trim()
+    if name.len() == 0u64 {
+        s.set_status("Command name cannot be empty", true)
+        return false
+    }
+    if cmd_str.len() == 0u64 {
+        s.set_status("Shell command cannot be empty", true)
+        return false
+    }
+    let (modes, bad_mode) = parse_ext_modes_csv(s.ext_cmd_draft.modes_csv)
+    if bad_mode is .Some(bm) {
+        s.set_status("Unknown mode '${bm}'", true)
+        return false
+    }
+    let key_trim = s.ext_cmd_draft.key_str.trim()
+    let key_seq: Option<KeySeq> = .None
+    if key_trim.len() > 0u64 {
+        match parse_key_seq(key_trim) {
+            .Some(seq) => key_seq = .Some(seq),
+            .None => {
+                s.set_status("Invalid key sequence '${key_trim}'", true)
+                return false
+            },
+        }
+    }
+    let modes_def: Option<Vec<str>> = if modes.len() > 0u64 {
+        let ms = Vec.with_capacity<str>(modes.len())
+        for i in 0u64..modes.len() {
+            ms.push(modes[i].config_key().clone())
+        }
+        .Some(ms)
+    } else {
+        .None
+    }
+    let hint_trim = s.ext_cmd_draft.hint.trim()
+    let def = ExtCmdDef {
+        cmd: cmd_str.clone(),
+        input: if s.ext_cmd_draft.input is .None { .None } else { .Some(s.ext_cmd_draft.input.as_str()) },
+        output: if s.ext_cmd_draft.output is .Buffer { .None } else { .Some(s.ext_cmd_draft.output.as_str()) },
+        save_first: if s.ext_cmd_draft.save_first { .Some(true) } else { .None },
+        modes: modes_def,
+        key: if key_trim.len() > 0u64 { .Some(key_trim.clone()) } else { .None },
+        hint: if hint_trim.len() > 0u64 { .Some(hint_trim.clone()) } else { .None },
+    }
+    let old_name_opt: Option<str> = match s.ext_cmd_draft.old_name {
+        .Some(on) => .Some(on.clone()),
+        .None => .None,
+    }
+    // Remove old entry if renaming or replacing
+    let remove_low = match old_name_opt {
+        .Some(on) => lower_str_ascii(on.trim()),
+        .None => "",
+    }
+    let new_low = lower_str_ascii(name)
+    let ri = 0u64
+    while ri < s.ext_cmds.len() {
+        let el = lower_str_ascii(s.ext_cmds[ri].name)
+        if el == new_low || (remove_low.len() > 0u64 && el == remove_low) {
+            try {
+                let _ = s.ext_cmds.remove(ri)?
+            } catch {
+                std.NotFound { .. } => { ri += 1u64 },
+            }
+        } else {
+            ri += 1u64
+        }
+    }
+    let entry = ExtCmdEntry {
+        name: name.clone(),
+        cmd: cmd_str.clone(),
+        input: s.ext_cmd_draft.input,
+        output: s.ext_cmd_draft.output,
+        save_first: s.ext_cmd_draft.save_first,
+        modes,
+        key: key_seq,
+        key_label: key_trim.clone(),
+        hint: hint_trim.clone(),
+    }
+    s.ext_cmds.push(entry)
+    let en = s.ext_cmds.len()
+    for i in 1u64..en {
+        let j = i
+        while j > 0u64 && str_cmp_ci(s.ext_cmds[j - 1u64].name, s.ext_cmds[j].name) > 0i32 {
+            s.ext_cmds.swap(j - 1u64, j)
+            j -= 1u64
+        }
+    }
+    if find_ext_cmd_index(s.ext_cmds, name) is .Some(ni) {
+        s.ext_cmd_selected = ni
+    }
+    s.sync_palette_shortcuts()
+    let save_err = s.save_config_ext_cmd(name, old_name_opt, def)
+    s.overlay = .ExtCmdList
+    match save_err {
+        .Some(err) => s.set_status("Saved '${name}' in memory (config error: ${err})", true),
+        .None => s.set_status("Saved external command '${name}'", false),
+    }
+    true
+}
+
+priv fn open_ext_output_buffer(mut s: EditorState, name: str, text: str) {
+    let buf_name = "*ext: ${name}*"
+    if find_buffer_by_name(s.buffers, buf_name) is .Some(existing) {
+        let id = s.buffers[existing].id
+        s.buffers[existing] = Buffer.new_process(id, buf_name, .ShellCommand, text.clone())
+        s.switch_to_index(existing)
+    } else {
+        let id = alloc_buffer_id(mut s)
+        let buf = Buffer.new_process(id, buf_name, .ShellCommand, text.clone())
+        s.prev_buffer_id = s.buffers[s.active].id
+        s.touch_buffer_mru(s.buffers[s.active].id)
+        s.buffers.push(move buf)
+        s.active = s.buffers.len() - 1u64
+        s.touch_buffer_mru(id)
+    }
+}
+
+priv fn first_trimmed_line(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let end = std.bytes.find_byte(bs, 0u64, n, '\n')
+    s[0u64..end].trim().clone()
+}
+
+/// Executes external command `idx` synchronously against the active buffer.
+pub fn EditorState.run_ext_cmd_index(mut s: EditorState, idx: u64) needs { std.sys.Fs, Git, ExtCmd } {
+    if idx >= s.ext_cmds.len() {
+        return
+    }
+    let name = s.ext_cmds[idx].name.clone()
+    let raw_cmd = s.ext_cmds[idx].cmd.clone()
+    let inp = s.ext_cmds[idx].input
+    let outp = s.ext_cmds[idx].output
+    let save_first = s.ext_cmds[idx].save_first
+
+    let mode = s.buffers[s.active].major_mode
+    if !ext_cmd_allows_mode(s.ext_cmds[idx], mode) {
+        let allowed = format_ext_cmd_modes(s.ext_cmds[idx].modes)
+        s.set_status("Command '${name}' only runs in: ${allowed}", true)
+        return
+    }
+
+    if save_first && (s.buffers[s.active].path is .Some(_)) {
+        if !s.save_active() {
+            return
+        }
+    }
+    if (outp is .Reload) && !save_first && s.buffers[s.active].is_dirty() {
+        s.set_status("Buffer has unsaved changes; save first or enable save_first", true)
+        return
+    }
+
+    let wm = s.width_method
+    let tab_w = s.effective_settings_for(s.active).tab_width
+    let (old_line, raw_old_col) = s.buffers[s.active].caret_line_col(wm)
+    let (ols, ole) = s.buffers[s.active].line_bounds(old_line)
+    let old_col = if line_has_tab(s.buffers[s.active].text_view()[ols..ole]) {
+        visual_col_with_tabs(s.buffers[s.active].text_view()[ols..ole], s.buffers[s.active].caret - ols, tab_w, wm)
+    } else {
+        raw_old_col
+    }
+
+    let has_stdin = false
+    let stdin_text = ""
+    let range_lo = 0u64
+    let range_hi = 0u64
+    let is_region_replace = false
+    match inp {
+        .None => (),
+        .Buffer => {
+            has_stdin = true
+            let tv = s.buffers[s.active].text_view()
+            stdin_text = tv[0u64..tv.len()].clone()
+            range_lo = 0u64
+            range_hi = stdin_text.len()
+        },
+        .Region => {
+            let .Some((lo, hi)) = s.buffers[s.active].selection_range() else {
+                s.set_status("Command '${name}' requires an active region", true)
+                return
+            }
+            has_stdin = true
+            range_lo = lo
+            range_hi = hi
+            stdin_text = s.buffers[s.active].text_view()[lo..hi].clone()
+            is_region_replace = true
+        },
+        .RegionOrBuffer => {
+            has_stdin = true
+            match s.buffers[s.active].selection_range() {
+                .Some((lo, hi)) => {
+                    range_lo = lo
+                    range_hi = hi
+                    stdin_text = s.buffers[s.active].text_view()[lo..hi].clone()
+                    is_region_replace = true
+                },
+                .None => {
+                    let tv = s.buffers[s.active].text_view()
+                    stdin_text = tv[0u64..tv.len()].clone()
+                    range_lo = 0u64
+                    range_hi = stdin_text.len()
+                },
+            }
+        },
+    }
+
+    let file_opt: Option<str> = match s.buffers[s.active].path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let dir_opt: Option<str> = match file_opt {
+        .Some(p) => {
+            let parent = try { std.path.parent(p)? } catch { std.NotFound {} => "." }
+            .Some(if parent.len() == 0u64 { "." } else { parent })
+        },
+        .None => match s.cwd_dir {
+            .Some(c) => .Some(c.clone()),
+            .None => .Some("."),
+        },
+    }
+    let cwd = match dir_opt {
+        .Some(d) => d.clone(),
+        .None => ".",
+    }
+    let expanded = expand_ext_cmd_template(raw_cmd, file_opt, dir_opt, old_line + 1u64, old_col + 1u64)
+    let res = ExtCmd.run(cwd, expanded, stdin_text, has_stdin)
+    if !res.ok {
+        if res.timed_out {
+            s.set_status("Command '${name}' timed out", true)
+        } else if res.stderr.trim().len() > 0u64 {
+            let first = first_trimmed_line(res.stderr)
+            if res.stderr.contains("\n") {
+                open_ext_output_buffer(mut s, name, res.stderr)
+            }
+            s.set_status("${name} (exit ${res.exit_code}): ${first}", true)
+        } else {
+            s.set_status("Command '${name}' failed (exit ${res.exit_code})", true)
+        }
+        return
+    }
+
+    let (ew, eh) = s.editor_dims()
+    match outp {
+        .Buffer => {
+            let body = if res.stdout.len() > 0u64 { res.stdout } else { res.stderr }
+            open_ext_output_buffer(mut s, name, body)
+            s.set_status("Command '${name}' finished", false)
+        },
+        .Replace => {
+            if !has_stdin {
+                s.set_status("Command '${name}' uses output=replace with input=none", true)
+                return
+            }
+            if res.stdout == stdin_text {
+                s.set_status("${name}: no changes", false)
+                return
+            }
+            if is_region_replace {
+                let _ = apply_replace(mut s.buffers[s.active], range_lo, range_hi, res.stdout)
+            } else {
+                let old_full = stdin_text
+                let new_full = res.stdout
+                let (new_line, new_col) = preserve_cursor_after_replace(old_full, new_full, old_line, old_col, wm, tab_w)
+                let _ = apply_replace(mut s.buffers[s.active], 0u64, old_full.len(), new_full)
+                let (nls, nle) = s.buffers[s.active].line_bounds(new_line)
+                s.buffers[s.active].caret = nls + offset_at_col_with_tabs(s.buffers[s.active].text_view()[nls..nle], new_col, tab_w, wm)
+            }
+            sync_other_pane_after_edit(mut s)
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            s.set_status("${name}: replaced", false)
+        },
+        .Reload => {
+            let .Some(fp) = file_opt else {
+                s.set_status("Command '${name}' cannot reload unnamed buffer", true)
+                return
+            }
+            let old_full = s.buffers[s.active].text_view().clone()
+            let read_ok = false
+            let new_full = ""
+            try {
+                let txt = std.sys.Fs.read_text(fp)?
+                new_full = move txt
+                read_ok = true
+            } catch {
+                std.Malformed { .. } | std.sys.IoError { .. } => (),
+            }
+            if !read_ok {
+                s.set_status("Command '${name}' succeeded, but failed to reload ${fp}", true)
+                return
+            }
+            if new_full != old_full {
+                let (new_line, new_col) = preserve_cursor_after_replace(old_full, new_full, old_line, old_col, wm, tab_w)
+                s.buffers[s.active].replace_all_from_disk(move new_full)
+                let (nls, nle) = s.buffers[s.active].line_bounds(new_line)
+                s.buffers[s.active].caret = nls + offset_at_col_with_tabs(s.buffers[s.active].text_view()[nls..nle], new_col, tab_w, wm)
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+                refresh_buffer_git_marks(mut s, s.active)
+                sync_other_pane_after_edit(mut s)
+            }
+            s.set_status("${name}: reloaded", false)
+        },
+        .Insert => {
+            let _ = s.buffers[s.active].insert_text(res.stdout)
+            sync_other_pane_after_edit(mut s)
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
+            s.set_status("${name}: inserted", false)
+        },
+        .Echo => {
+            let msg = first_trimmed_line(res.stdout)
+            s.set_status(if msg.len() > 0u64 { msg } else { "${name}: ok" }, false)
+        },
+    }
+}
+
+/// Handles keyboard input while `OverlayKind.ExtCmdList` is open.
+pub fn handle_ext_cmd_list_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, ExtCmd } {
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        s.overlay = .None
+        return .Redraw
+    }
+    let m = mod_bits(mods)
+    let n = s.ext_cmds.len()
+    if n > 0u64 {
+        if code == terminal.KEY_DOWN || is_ctrl(code, key, mods, 'n') || (m == 0u8 && code == 'j') {
+            s.ext_cmd_selected = (s.ext_cmd_selected + 1u64) % n
+            return .Redraw
+        }
+        if code == terminal.KEY_UP || is_ctrl(code, key, mods, 'p') || (m == 0u8 && code == 'k') {
+            s.ext_cmd_selected = (s.ext_cmd_selected + n - 1u64) % n
+            return .Redraw
+        }
+        if is_return_key(code, key, mods) {
+            let idx = s.ext_cmd_selected
+            s.overlay = .None
+            s.run_ext_cmd_index(idx)
+            return .Redraw
+        }
+        if m == 0u8 && code == 'e' {
+            s.open_ext_cmd_edit(s.ext_cmd_selected)
+            return .Redraw
+        }
+        if m == 0u8 && code == 'd' {
+            s.delete_selected_ext_cmd()
+            return .Redraw
+        }
+    }
+    if m == 0u8 && code == 'n' {
+        s.open_ext_cmd_new()
+        return .Redraw
+    }
+    .Redraw
+}
+
+/// Handles keyboard input while `OverlayKind.ExtCmdEdit` wizard is open.
+pub fn handle_ext_cmd_edit_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs } {
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        s.overlay = .ExtCmdList
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 's') {
+        let _ = s.save_ext_cmd_draft()
+        return .Redraw
+    }
+    let m = mod_bits(mods)
+    let f = s.ext_cmd_draft.field_idx
+    let move_next = (code == terminal.KEY_TAB && m == 0u8) || code == terminal.KEY_DOWN || is_ctrl(code, key, mods, 'n')
+    let move_prev = (code == terminal.KEY_TAB && m == terminal.MOD_SHIFT) || code == terminal.KEY_UP || is_ctrl(code, key, mods, 'p')
+    if move_next {
+        store_prompt_into_draft_field(mut s)
+        s.ext_cmd_draft.field_idx = (f + 1u64) % EXT_WIZARD_FIELD_COUNT
+        load_draft_field_into_prompt(mut s)
+        return .Redraw
+    }
+    if move_prev {
+        store_prompt_into_draft_field(mut s)
+        s.ext_cmd_draft.field_idx = (f + EXT_WIZARD_FIELD_COUNT - 1u64) % EXT_WIZARD_FIELD_COUNT
+        load_draft_field_into_prompt(mut s)
+        return .Redraw
+    }
+    if !draft_field_is_text(f) {
+        let step_next = code == terminal.KEY_RIGHT || is_return_key(code, key, mods) || (m == 0u8 && code == ' ')
+        let step_prev = code == terminal.KEY_LEFT
+        if f == 2u64 {
+            if step_next { s.ext_cmd_draft.input = s.ext_cmd_draft.input.next() }
+            else if step_prev { s.ext_cmd_draft.input = s.ext_cmd_draft.input.prev() }
+        } else if f == 3u64 {
+            if step_next { s.ext_cmd_draft.output = s.ext_cmd_draft.output.next() }
+            else if step_prev { s.ext_cmd_draft.output = s.ext_cmd_draft.output.prev() }
+        } else if f == 4u64 {
+            if step_next || step_prev { s.ext_cmd_draft.save_first = !s.ext_cmd_draft.save_first }
+        }
+        return .Redraw
+    }
+    let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+    match act {
+        .Cancel => { s.overlay = .ExtCmdList },
+        .Submit => { let _ = s.save_ext_cmd_draft() },
+        .Changed | .None => { store_prompt_into_draft_field(mut s) },
+    }
+    .Redraw
+}
+
+/// Renders the `M-x external-commands` picker modal.
+pub fn draw_ext_cmd_list_modal(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16) {
+    let mw: u16 = std.num.min<u16>(72u16, if vw > 4u16 { vw - 4u16 } else { vw })
+    let mh: u16 = std.num.min<u16>(16u16, if vh > 4u16 { vh - 4u16 } else { vh })
+    let ox = ((if vw > mw { vw - mw } else { 0u16 }) / 2u16).to_i16()
+    let oy = ((if vh > mh { vh - mh } else { 0u16 }) / 2u16).to_i16()
+    v.overlay(
+        "extcmd_list",
+        width: .fixed(mw),
+        height: .fixed(mh),
+        anchor: .Absolute,
+        offset_x: ox,
+        offset_y: oy,
+        background: th.raised,
+        backdrop: true,
+        trap_focus: true,
+    ) { mut v =>
+        v.col(width: .Fill, height: .Fill, background: th.raised, border: .Rounded, border_color: th.accent.foreground, padding: .all(1u8), gap: 0u8) { mut v =>
+            v.text("External Commands (~/.emax.json)", foreground: th.title.foreground, bold: true)
+            v.spacer(.Fill, .fixed(1u16))
+            if s.ext_cmds.len() == 0u64 {
+                v.text("No external commands configured. Press n to add one.", foreground: th.quiet.foreground)
+            } else {
+                let max_rows = (if mh > 6u16 { mh - 6u16 } else { 0u16 }).to_u64()
+                let shown = std.num.min<u64>(s.ext_cmds.len(), max_rows)
+                for i in 0u64..shown {
+                    let e = s.ext_cmds[i]
+                    let is_sel = i == s.ext_cmd_selected
+                    let rbg = if is_sel { th.selected } else { th.raised }
+                    let rfg = if is_sel { th.title.foreground } else { th.text.foreground }
+                    let key_s = if e.key_label.len() > 0u64 { " [${e.key_label}]" } else { "" }
+                    let meta = "${e.input.as_str()}->${e.output.as_str()}${key_s}"
+                    v.row(width: .Fill, height: .fixed(1u16), background: rbg, gap: 1u8) { mut v =>
+                        v.text(e.name, foreground: rfg, bold: is_sel)
+                        v.text(meta, foreground: th.accent.foreground)
+                        v.text(e.cmd, foreground: th.quiet.foreground)
+                    }
+                }
+            }
+            v.spacer(.Fill, .Fill)
+            v.text("Enter: run  n: new  e: edit  d: delete  Esc: close", foreground: th.faint.foreground)
+        }
+    }
+}
+
+priv fn draw_wizard_row(mut v: tui.View<Msg>, th: tui.Theme, label: str, val: str, active: bool) {
+    let bg = if active { th.selected } else { th.raised }
+    let lfg = if active { th.accent.foreground } else { th.quiet.foreground }
+    v.row(width: .Fill, height: .fixed(1u16), background: bg, gap: 1u8) { mut v =>
+        v.text(label, width: .fixed(12u16), foreground: lfg, bold: active)
+        v.text(val, width: .Fill, foreground: th.text.foreground, bold: active)
+    }
+}
+
+priv fn draw_wizard_text_row(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, label: str, inactive_val: str, active: bool) {
+    let bg = if active { th.selected } else { th.raised }
+    let lfg = if active { th.accent.foreground } else { th.quiet.foreground }
+    v.row(width: .Fill, height: .fixed(1u16), background: bg, gap: 1u8) { mut v =>
+        v.text(label, width: .fixed(12u16), foreground: lfg, bold: active)
+        if active {
+            tui.text_input(
+                mut v,
+                "extcmd_field",
+                mut s.prompt_input,
+                "",
+                .{ width: .Fill, foreground: th.text.foreground, background: bg },
+            )
+        } else {
+            v.text(inactive_val, width: .Fill, foreground: th.text.foreground)
+        }
+    }
+}
+
+/// Renders the `OverlayKind.ExtCmdEdit` New/Edit external command wizard modal.
+pub fn draw_ext_cmd_edit_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16) {
+    let mw: u16 = std.num.min<u16>(72u16, if vw > 4u16 { vw - 4u16 } else { vw })
+    let mh: u16 = std.num.min<u16>(16u16, if vh > 4u16 { vh - 4u16 } else { vh })
+    let ox = ((if vw > mw { vw - mw } else { 0u16 }) / 2u16).to_i16()
+    let oy = ((if vh > mh { vh - mh } else { 0u16 }) / 2u16).to_i16()
+    let title = if s.ext_cmd_draft.old_name is .Some(_) { "Edit External Command" } else { "New External Command" }
+    let f = s.ext_cmd_draft.field_idx
+    v.overlay(
+        "extcmd_edit",
+        width: .fixed(mw),
+        height: .fixed(mh),
+        anchor: .Absolute,
+        offset_x: ox,
+        offset_y: oy,
+        background: th.raised,
+        backdrop: true,
+        trap_focus: true,
+    ) { mut v =>
+        v.col(width: .Fill, height: .Fill, background: th.raised, border: .Rounded, border_color: th.accent.foreground, padding: .all(1u8), gap: 0u8) { mut v =>
+            v.text(title, foreground: th.title.foreground, bold: true)
+            draw_wizard_text_row(mut s, mut v, th, "Name:", s.ext_cmd_draft.name, f == 0u64)
+            draw_wizard_text_row(mut s, mut v, th, "Command:", s.ext_cmd_draft.cmd, f == 1u64)
+            draw_wizard_row(mut v, th, "Input:", "< ${s.ext_cmd_draft.input.as_str()} >", f == 2u64)
+            draw_wizard_row(mut v, th, "Output:", "< ${s.ext_cmd_draft.output.as_str()} >", f == 3u64)
+            draw_wizard_row(mut v, th, "Save first:", if s.ext_cmd_draft.save_first { "< true >" } else { "< false >" }, f == 4u64)
+            draw_wizard_text_row(mut s, mut v, th, "Modes:", s.ext_cmd_draft.modes_csv, f == 5u64)
+            draw_wizard_text_row(mut s, mut v, th, "Hint:", s.ext_cmd_draft.hint, f == 6u64)
+            draw_wizard_text_row(mut s, mut v, th, "Key:", s.ext_cmd_draft.key_str, f == 7u64)
+            v.spacer(.Fill, .Fill)
+            v.text("Tab/Up/Down: field  Left/Right/Space: cycle  C-s/Enter: save  Esc: cancel", foreground: th.faint.foreground)
+        }
+    }
+}

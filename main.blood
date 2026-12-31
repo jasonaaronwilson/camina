@@ -15,7 +15,7 @@ priv fn write_cli_stdout(text: str) -> u8 needs { std.sys.Stdio } {
 
 pub fn main() -> u8 {
     let hub = SubprocHub.new()
-    provide { std.sys.Host, std.tasks.PoolTasks, GitLive, ClipboardLive, SubprocLive(hub), std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    provide { std.sys.Host, std.tasks.PoolTasks, GitLive, ClipboardLive, SubprocLive(hub), ExtCmdLive, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
         defer hub.release()
         defer hub.shutdown()
         match parse_cli_args(std.os.args()) {

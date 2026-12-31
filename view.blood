@@ -1190,6 +1190,8 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
             .SelectTheme => draw_select_theme_modal(s, mut v, th, vw, vh),
             .CustomizeTheme => draw_customize_theme_modal(mut s, mut v, th, vw, vh),
             .InstallTheme => draw_install_theme_modal(mut s, mut v, th, vw, vh),
+            .ExtCmdList => draw_ext_cmd_list_modal(s, mut v, th, vw, vh),
+            .ExtCmdEdit => draw_ext_cmd_edit_modal(mut s, mut v, th, vw, vh),
             .TopMenu => draw_top_menu_overlay(s, mut v, th),
             .WriteFile | .GotoLine | .SetTabWidthPrompt | .SetFillColumnPrompt | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .RenameBuffer | .NewThemePrompt | .ISearch { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
             .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmSaveThemeOnQuit | .ConfirmMakeDir => (),

@@ -1,0 +1,410 @@
+/// User-defined external commands configured under `"external_commands"` in `~/.emax.json`.
+namespace emax
+
+/// Input source passed on stdin to an external command.
+@derive(Copy, std.Eq, std.Show)
+pub enum ExtCmdInput {
+    None,
+    Buffer,
+    Region,
+    RegionOrBuffer,
+}
+
+/// Output action performed when an external command exits with status 0.
+@derive(Copy, std.Eq, std.Show)
+pub enum ExtCmdOutput {
+    Buffer,
+    Replace,
+    Reload,
+    Insert,
+    Echo,
+}
+
+/// Parses an `input` string from `~/.emax.json`.
+pub fn parse_ext_input(raw: str) -> Option<ExtCmdInput> {
+    let low = lower_str_ascii(raw.trim())
+    match low {
+        "none" | "" => .Some(.None),
+        "buffer" | "file" => .Some(.Buffer),
+        "region" | "selection" => .Some(.Region),
+        "region_or_buffer" | "region-or-buffer" | "auto" => .Some(.RegionOrBuffer),
+        _ => .None,
+    }
+}
+
+/// Canonical JSON/display name for an `ExtCmdInput`.
+pub fn ExtCmdInput.as_str(v: ExtCmdInput) -> str {
+    match v {
+        .None => "none",
+        .Buffer => "buffer",
+        .Region => "region",
+        .RegionOrBuffer => "region_or_buffer",
+    }
+}
+
+/// Cycles to the next `ExtCmdInput` option in the wizard.
+pub fn ExtCmdInput.next(v: ExtCmdInput) -> ExtCmdInput {
+    match v {
+        .None => .Buffer,
+        .Buffer => .Region,
+        .Region => .RegionOrBuffer,
+        .RegionOrBuffer => .None,
+    }
+}
+
+/// Cycles to the previous `ExtCmdInput` option in the wizard.
+pub fn ExtCmdInput.prev(v: ExtCmdInput) -> ExtCmdInput {
+    match v {
+        .None => .RegionOrBuffer,
+        .Buffer => .None,
+        .Region => .Buffer,
+        .RegionOrBuffer => .Region,
+    }
+}
+
+/// Parses an `output` string from `~/.emax.json`.
+pub fn parse_ext_output(raw: str) -> Option<ExtCmdOutput> {
+    let low = lower_str_ascii(raw.trim())
+    match low {
+        "new-buffer" | "new_buffer" | "buffer" | "" => .Some(.Buffer),
+        "replace" => .Some(.Replace),
+        "reload" => .Some(.Reload),
+        "insert" => .Some(.Insert),
+        "echo" => .Some(.Echo),
+        _ => .None,
+    }
+}
+
+/// Canonical JSON/display name for an `ExtCmdOutput`.
+pub fn ExtCmdOutput.as_str(v: ExtCmdOutput) -> str {
+    match v {
+        .Buffer => "new-buffer",
+        .Replace => "replace",
+        .Reload => "reload",
+        .Insert => "insert",
+        .Echo => "echo",
+    }
+}
+
+/// Cycles to the next `ExtCmdOutput` option in the wizard.
+pub fn ExtCmdOutput.next(v: ExtCmdOutput) -> ExtCmdOutput {
+    match v {
+        .Buffer => .Replace,
+        .Replace => .Reload,
+        .Reload => .Insert,
+        .Insert => .Echo,
+        .Echo => .Buffer,
+    }
+}
+
+/// Cycles to the previous `ExtCmdOutput` option in the wizard.
+pub fn ExtCmdOutput.prev(v: ExtCmdOutput) -> ExtCmdOutput {
+    match v {
+        .Buffer => .Echo,
+        .Replace => .Buffer,
+        .Reload => .Replace,
+        .Insert => .Reload,
+        .Echo => .Insert,
+    }
+}
+
+/// JSON schema for one entry under `"external_commands"` in `~/.emax.json`.
+@derive(std.Json)
+pub struct ExtCmdDef {
+    pub cmd: str = "",
+    @std.Json(omit_empty) pub input: Option<str> = .None,
+    @std.Json(omit_empty) pub output: Option<str> = .None,
+    @std.Json(omit_empty) pub save_first: Option<bool> = .None,
+    @std.Json(omit_empty) pub modes: Option<Vec<str>> = .None,
+    @std.Json(omit_empty) pub key: Option<str> = .None,
+    @std.Json(omit_empty) pub hint: Option<str> = .None,
+}
+
+/// Resolved external command stored on `EditorState`.
+pub struct ExtCmdEntry {
+    pub name: str,
+    pub cmd: str,
+    pub input: ExtCmdInput,
+    pub output: ExtCmdOutput,
+    pub save_first: bool,
+    pub modes: Vec<MajorMode>,
+    pub key: Option<KeySeq>,
+    pub key_label: str,
+    pub hint: str,
+}
+
+/// Result of running a synchronous external command.
+pub struct ExtCmdResult {
+    pub ok: bool,
+    pub timed_out: bool,
+    pub exit_code: i64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// Effect service for running user-defined external commands (mocked in headless tests).
+pub service ExtCmd {
+    fn run(cwd: str, shell_cmd: str, stdin_text: str, has_stdin: bool) -> ExtCmdResult from {};
+}
+
+/// Disabled `ExtCmd` layer for headless tests that don't invoke external processes.
+pub layer ExtCmdDisabled: ExtCmd {
+    fn run(_cwd: str, _shell_cmd: str, _stdin_text: str, _has_stdin: bool) -> ExtCmdResult {
+        ExtCmdResult {
+            ok: false,
+            timed_out: false,
+            exit_code: -1i64,
+            stdout: "",
+            stderr: "External commands disabled",
+        }
+    }
+}
+
+priv const EXT_CMD_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+/// Production `ExtCmd` layer executing commands via `/bin/sh -c` with a timeout.
+pub layer ExtCmdLive: ExtCmd needs { std.sys.Process, std.sys.Fs } {
+    fn run(cwd: str, shell_cmd: str, stdin_text: str, has_stdin: bool) -> ExtCmdResult {
+        let tmp_path = ""
+        let full_cmd = shell_cmd.clone()
+        if has_stdin {
+            tmp_path = "/tmp/emax-ext-stdin.tmp"
+            let wrote = try {
+                std.sys.write_text(tmp_path, stdin_text)?
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    return ExtCmdResult {
+                        ok: false,
+                        timed_out: false,
+                        exit_code: -1i64,
+                        stdout: "",
+                        stderr: "Failed to stage stdin: ${io_error_label(kind)}",
+                    }
+                },
+            }
+            if wrote {
+                full_cmd = "( ${shell_cmd} ) < ${shell_quote(tmp_path)}"
+            }
+        }
+        let args = Vec.with_capacity<str>(2u64)
+        args.push("-c")
+        args.push(full_cmd)
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = args
+        cmd.cwd = cwd.clone()
+        cmd.stdout = std.sys.Stream.Capture
+        cmd.stderr = std.sys.Stream.Capture
+        cmd.timeout_ns = EXT_CMD_TIMEOUT_NS
+        let res = try {
+            let out = std.sys.Process.run_status(cmd)?
+            let std.sys.Output { status, stdout, stderr, timed_out, .. } = move out
+            let exit_code = match status {
+                .Code { code } => code.to_u64().to_i64(),
+                .Signal { number } => 0i64 - number.to_u64().to_i64(),
+                .Unknown => -1i64,
+            }
+            ExtCmdResult {
+                ok: !timed_out && exit_code == 0i64,
+                timed_out,
+                exit_code,
+                stdout,
+                stderr,
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => ExtCmdResult {
+                ok: false,
+                timed_out: false,
+                exit_code: -1i64,
+                stdout: "",
+                stderr: io_error_label(kind),
+            },
+        }
+        if tmp_path.len() > 0u64 {
+            try {
+                std.sys.Fs.remove(tmp_path)?
+            } catch {
+                std.sys.IoError { .. } => (),
+            }
+        }
+        move res
+    }
+}
+
+/// POSIX single-quote escapes `s` for safe embedding inside `/bin/sh -c`.
+pub fn shell_quote(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.text.with_capacity(bs.len() + 2u64)
+    out.push_byte('\'')
+    for i in 0u64..bs.len() {
+        if bs[i] == '\'' {
+            out.push("'\\''")
+        } else {
+            out.push_byte(bs[i])
+        }
+    }
+    out.push_byte('\'')
+    out
+}
+
+/// Expands `{file}`, `{dir}`, `{line}`, and `{col}` placeholders in `cmd`.
+pub fn expand_ext_cmd_template(
+    cmd: str,
+    file_path: Option<str>,
+    dir_path: Option<str>,
+    line1: u64,
+    col1: u64,
+) -> str {
+    let f_val = match file_path {
+        .Some(p) => shell_quote(p),
+        .None => "''",
+    }
+    let d_val = match dir_path {
+        .Some(d) => shell_quote(d),
+        .None => "'.'",
+    }
+    let l_val = "${line1}"
+    let c_val = "${col1}"
+    let out = std.text.with_capacity(cmd.len() + 32u64)
+    let n = cmd.len()
+    let i = 0u64
+    while i < n {
+        if i + 6u64 <= n && cmd[i..(i + 6u64)] == "{file}" {
+            out.push(f_val)
+            i += 6u64
+        } else if i + 5u64 <= n && cmd[i..(i + 5u64)] == "{dir}" {
+            out.push(d_val)
+            i += 5u64
+        } else if i + 6u64 <= n && cmd[i..(i + 6u64)] == "{line}" {
+            out.push(l_val)
+            i += 6u64
+        } else if i + 5u64 <= n && cmd[i..(i + 5u64)] == "{col}" {
+            out.push(c_val)
+            i += 5u64
+        } else {
+            let bs: [u8] = cmd
+            out.push_byte(bs[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Splits `text` into lines without trailing `\n`.
+priv fn split_text_lines(text: str) -> Vec<str> {
+    let out = Vec.with_capacity<str>(16u64)
+    let bs: [u8] = text
+    let n = bs.len()
+    let start = 0u64
+    for i in 0u64..n {
+        if bs[i] == '\n' {
+            out.push(text[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(text[start..n].clone())
+    out
+}
+
+/// Returns the unique 0-based line index matching `needle`, if it occurs exactly once.
+priv fn find_unique_line(lines: Vec<str>, needle: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        if lines[i] == needle {
+            if found is .Some(_) {
+                return .None
+            }
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+/// Preserves `(old_line, old_col)` across a text replacement. If the old line text is non-empty
+/// and appears uniquely in both `old_text` and `new_text`, anchors to that exact line.
+pub fn preserve_cursor_after_replace(
+    old_text: str,
+    new_text: str,
+    old_line: u64,
+    old_col: u64,
+    wm: ui.tokens.WidthMethod,
+    tab_width: u64,
+) -> (u64, u64) {
+    let old_lines = split_text_lines(old_text)
+    let new_lines = split_text_lines(new_text)
+    let new_count = new_lines.len()
+    if new_count == 0u64 {
+        return (0u64, 0u64)
+    }
+    let target_line = std.num.min<u64>(old_line, new_count - 1u64)
+    if old_line < old_lines.len() {
+        let needle = old_lines[old_line]
+        if needle.len() > 0u64 {
+            if !(find_unique_line(old_lines, needle) is .None) {
+                if find_unique_line(new_lines, needle) is .Some(new_idx) {
+                    target_line = new_idx
+                }
+            }
+        }
+    }
+    let line_w = visual_col_with_tabs(new_lines[target_line], new_lines[target_line].len(), tab_width, wm)
+    let target_col = std.num.min<u64>(old_col, line_w)
+    (target_line, target_col)
+}
+
+/// Finds an external command index by name (case-insensitive).
+pub fn find_ext_cmd_index(entries: Vec<ExtCmdEntry>, raw_name: str) -> Option<u64> {
+    let want = lower_str_ascii(raw_name.trim())
+    for i in 0u64..entries.len() {
+        if lower_str_ascii(entries[i].name) == want {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Formats a list of `MajorMode` values as a comma-separated config key string.
+pub fn format_ext_cmd_modes(modes: Vec<MajorMode>) -> str {
+    let out = std.text.with_capacity(32u64)
+    for i in 0u64..modes.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push(modes[i].config_key())
+    }
+    out
+}
+
+/// Returns whether `entry` is allowed to run in `mode` (empty `modes` allows all modes).
+pub fn ext_cmd_allows_mode(entry: ExtCmdEntry, mode: MajorMode) -> bool {
+    if entry.modes.len() == 0u64 { return true }
+    for i in 0u64..entry.modes.len() {
+        if entry.modes[i] == mode { return true }
+    }
+    false
+}
+
+/// Parses a comma-separated modes string from the wizard into `(modes, invalid_token)`.
+pub fn parse_ext_modes_csv(raw: str) -> (Vec<MajorMode>, Option<str>) {
+    let out = Vec.with_capacity<MajorMode>(4u64)
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 {
+        return (out, .None)
+    }
+    let bs: [u8] = trimmed
+    let n = bs.len()
+    let start = 0u64
+    let i = 0u64
+    while i <= n {
+        if i == n || bs[i] == ',' {
+            let tok = trimmed[start..i].trim()
+            if tok.len() > 0u64 {
+                match parse_major_mode_name(tok) {
+                    .Some(m) => out.push(m),
+                    .None => return (out, .Some(tok.clone())),
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    (out, .None)
+}

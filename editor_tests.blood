@@ -34,11 +34,11 @@ priv layer MemClipboard(slot: std.sync.Shared<std.sync.Mutex<Option<str>>>): Cli
     }
 }
 
-priv fn press_key(mut s: EditorState, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+priv fn press_key(mut s: EditorState, code: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     s.handle_key_event(code, 0u32, mods, terminal.KEY_PRESS)
 }
 
-priv fn type_ascii(mut s: EditorState, text: str) needs { std.sys.Fs, Git, Clipboard, Subproc } {
+priv fn type_ascii(mut s: EditorState, text: str) needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     let bs: [u8] = text
     for i in 0..bs.len() {
         let _ = press_key(mut s, bs[i].to_u32(), 0u8)
@@ -64,7 +64,7 @@ priv fn draw_and_audit(mut app: tui.TestApp<Msg>, mut s: EditorState, label: str
 }
 
 test "cursor motion covers C-f C-b C-n C-p sticky goal_col C-a C-e M-f M-b C-v M-v M-< M-> C-l" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         let content = "hello world\nhi\nabcdefghijkl\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n"
         s.buffers[0u64] = Buffer.new(1u64, "*t*", .None, move content)
@@ -138,7 +138,7 @@ test "cursor motion covers C-f C-b C-n C-p sticky goal_col C-a C-e M-f M-b C-v M
 }
 
 test "utf-8 grapheme stepping moves cleanly over multibyte characters" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         let txt = "aé中z"
         s.buffers[0u64] = Buffer.new(1u64, "*u*", .None, move txt)
@@ -156,7 +156,7 @@ test "utf-8 grapheme stepping moves cleanly over multibyte characters" {
 }
 
 test "editing kill ring mark region undo redo dirty tracking and bracketed paste" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         type_ascii(mut s, "abc")
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
@@ -228,7 +228,7 @@ test "editing kill ring mark region undo redo dirty tracking and bracketed paste
 }
 
 test "ESC acts as Meta prefix and C-g cancels prefixes and overlays" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         type_ascii(mut s, "one two")
         let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
@@ -263,7 +263,7 @@ test "ESC acts as Meta prefix and C-g cancels prefixes and overlays" {
 }
 
 test "file load save save-as save-some CRLF preservation and error handling with MemFs" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("proj/sub")?
         std.sys.write_text("proj/hello.blood", "fn hi() {}\n")?
         std.sys.write_text("proj/sub/notes.txt", "line1\r\nline2\r\n")?
@@ -328,7 +328,7 @@ test "file load save save-as save-some CRLF preservation and error handling with
 }
 
 test "C-x C-f fuzzy find-file descends directories opens files and creates new files" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("ws/alpha")?
         std.sys.write_text("ws/alpha/code.blood", "pub fn ok() {}\n")?
         std.sys.write_text("ws/readme.md", "# hi\n")?
@@ -374,7 +374,7 @@ test "C-x C-f fuzzy find-file descends directories opens files and creates new f
 }
 
 test "real TempDir file round-trip save and reload" {
-    provide { std.sys.Host, GitLive, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.Host, GitLive, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let td = std.r#test.TempDir.with_prefix("emax-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let fp = td.join("demo.blood")?
@@ -391,7 +391,7 @@ test "real TempDir file round-trip save and reload" {
 }
 
 test "buffers disambiguate duplicate names switch with C-x b cycle and confirm dirty kill" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("a")?
         std.sys.Fs.make_dir_all("b")?
         std.sys.write_text("a/file.txt", "AAA")?
@@ -453,7 +453,7 @@ test "buffers disambiguate duplicate names switch with C-x b cycle and confirm d
 }
 
 test "M-x command palette fuzzy filters and executes commands and C-s C-r isearch works" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         assert s.show_line_numbers
         assert s.theme_mode is .Dark
@@ -489,7 +489,7 @@ test "M-x command palette fuzzy filters and executes commands and C-s C-r isearc
 }
 
 test "natural exit protects dirty buffers and bare C-c does not force quit" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
 
         // Bare C-c returns Redraw, never None
@@ -519,7 +519,7 @@ test "natural exit protects dirty buffers and bare C-c does not force quit" {
 }
 
 test "TestApp renders and passes audit_frame and audit_focus across modes and sizes" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.write_text("main.blood", "namespace app\npub fn main() -> u8 {\n    0u8\n}\n")?
         let s = EditorState.new()
         s.open_path("main.blood")
@@ -591,7 +591,7 @@ test "TestApp renders and passes audit_frame and audit_focus across modes and si
 }
 
 test "C-x 2 C-x 1 C-x o C-x 0 split window max-2 views edit remapping buffer kill and mouse" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.write_text("a.txt", "line1\nline2\nline3\n")?
         std.sys.write_text("b.txt", "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\nl13\nl14\nl15\nl16\nl17\nl18\nl19\nl20\n")?
 
@@ -760,7 +760,7 @@ test "C-x 2 C-x 1 C-x o C-x 0 split window max-2 views edit remapping buffer kil
 }
 
 test "TestApp renders split panes moves cursor on C-x o keeps Tab focus and passes audits" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.write_text("top.blood", "namespace top\npub fn one() -> u8 {\n    1u8\n}\n")?
         std.sys.write_text("bot.rs", "fn two() -> u8 {\n    2u8\n}\n")?
 
@@ -831,7 +831,7 @@ test "TestApp renders split panes moves cursor on C-x o keeps Tab focus and pass
 }
 
 test "C-x b tab completion C-x C-b and C-l recenter near EOF and short files" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.write_text("alpha.txt", "alpha body\n")?
         std.sys.write_text("beta.md", "beta body\n")?
         std.sys.write_text("gamma.blood", "namespace g\n")?
@@ -899,7 +899,7 @@ test "C-x b tab completion C-x C-b and C-l recenter near EOF and short files" {
 }
 
 test "major modes detect markdown text source and fundamental and support M-x switching" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         assert detect_major_mode("doc.md") is .Markdown
         assert detect_major_mode("notes.markdown") is .Markdown
         assert detect_major_mode("todo.txt") is .Text
@@ -993,7 +993,7 @@ priv fn goto_substring(mut b: Buffer, needle: str) {
 }
 
 test "M-q fill-paragraph reflows text and markdown buffers and refuses source buffers" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         // Source and Fundamental buffers refuse M-q without changing text or dirty flag
         let s = EditorState.new()
         let fund_txt = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen"
@@ -1102,7 +1102,7 @@ test "M-q fill-paragraph reflows text and markdown buffers and refuses source bu
 }
 
 test "config ~/.emax.json loads theme presets custom colors options reloads and reports errors" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         // Color parsing
         assert parse_color_spec("#1e1e2e") is .Some(.Rgb { r: 0x1eu8, g: 0x1eu8, b: 0x2eu8 })
         assert parse_color_spec("#f0a") is .Some(.Rgb { r: 0xffu8, g: 0x00u8, b: 0xaau8 })
@@ -1198,7 +1198,7 @@ test "config ~/.emax.json loads theme presets custom colors options reloads and 
         assert s.buffers[s.active].name == ".emax.json"
     }
     // Real TempDir file load check
-    provide { std.sys.Host, GitLive, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.Host, GitLive, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let td = std.r#test.TempDir.with_prefix("emax-cfg-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let cp = td.join(".emax.json")?
@@ -1212,7 +1212,7 @@ test "config ~/.emax.json loads theme presets custom colors options reloads and 
 }
 
 test "config keybindings rebind chords prefixes custom prefixes unbind and update palette" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         // Key sequence parsing
         assert parse_key_seq("M-p") == .Some(KeySeq { first: KeyStroke { code: 'p', mods: terminal.MOD_ALT }, second: .None })
         assert parse_key_seq("C-SPC") == .Some(KeySeq { first: KeyStroke { code: 32u32, mods: terminal.MOD_CTRL }, second: .None })
@@ -1408,7 +1408,7 @@ test "GNU long CLI options parse --help --version --theme --config -q --fill-col
     assert parse_cli_args(["--fill-column=abc"]) is .Error { .. }
 
     // apply_cli_options with MemFs
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("home")?
         std.sys.write_text("home/.emax.json", "{\"theme\":\"light\",\"line_numbers\":true,\"fill_column\":60}")?
         std.sys.write_text("alt.json", "{\"theme\":\"gruvbox-dark\",\"fill_column\":92}")?
@@ -1546,7 +1546,7 @@ test "git diff parser gutter rendering line shifting and non-repo errors" {
     assert m_multi[4u64] == .Deleted
 
     // Line shifting on insert/delete newline + undo
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
@@ -1613,7 +1613,7 @@ test "git diff parser gutter rendering line shifting and non-repo errors" {
 }
 
 test "git integration with real repo updates gutter on open save revert and runs git-diff and git-status" {
-    provide { std.sys.Host, GitLive, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.Host, GitLive, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let td = std.r#test.TempDir.with_prefix("emax-git-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
@@ -1741,7 +1741,7 @@ test "system clipboard syncs M-w C-w C-k C-y minibuffer yank M-x clipboard-copy/
     // Sync via MemClipboard
     let slot: std.sync.Shared<std.sync.Mutex<Option<str>>> = std.sync.Shared.new_mutex<Option<str>>(.None)
     defer std.sync.Shared.release_mutex(move slot)
-    provide { std.sys.MemFs, GitDisabled, MemClipboard(slot), SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, MemClipboard(slot), SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
@@ -1811,7 +1811,7 @@ test "system clipboard syncs M-w C-w C-k C-y minibuffer yank M-x clipboard-copy/
     }
 
     // Fallback when clipboard is unavailable
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s2 = EditorState.new()
         s2.buffers[0u64] = Buffer.new(1u64, "noc.txt", .None, "abcde")
         s2.buffers[0u64].caret = 0u64
@@ -1837,7 +1837,7 @@ test "system clipboard syncs M-w C-w C-k C-y minibuffer yank M-x clipboard-copy/
 }
 
 test "gutter tilde defaults to off and toggles via gutter_tilde config option" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("home")?
         let s = EditorState.new()
         s.viewport_cols = 80u16
@@ -1924,7 +1924,7 @@ test "modeline aligns right of gutter avoids redundant names uses ~/ and elides 
 }
 
 test "hl-line-mode highlights entire focused row in active pane toggles and obeys config" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("home")?
         let s = EditorState.new()
         s.viewport_cols = 80u16
@@ -1994,7 +1994,7 @@ test "hl-line-mode highlights entire focused row in active pane toggles and obey
 }
 
 test "C-M-f and C-M-b navigate balanced s-expressions strings comments and report boundaries" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
@@ -2118,7 +2118,7 @@ test "C-M-f and C-M-b navigate balanced s-expressions strings comments and repor
 }
 
 test "C-M-a beginning-of-defun navigates Blood Python C Lisp and Markdown definitions" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
@@ -2249,7 +2249,7 @@ test "C-M-a beginning-of-defun navigates Blood Python C Lisp and Markdown defini
 }
 
 test "C-j acts as Return synonym in editor and overlays and C-x u performs undo" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("cjdir")?
         std.sys.write_text("cjdir/alpha.txt", "first line\nsecond line\n")?
 
@@ -2351,7 +2351,7 @@ test "tilde path expansion shadowing dotfiles in FindFile and parent directory c
     assert shadow_user_path("/tmp/a/b/~") == "~"
     assert normalize_user_path("/home/alice/src/emax/~/.config/", .Some("/home/alice")) == "/home/alice/.config"
 
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("/home/alice/.config/emax")?
         std.sys.write_text("/home/alice/.config/emax/theme.json", "{}\n")?
         std.sys.Fs.make_dir_all("/home/alice/src/emax")?
@@ -2439,7 +2439,7 @@ test "tilde path expansion shadowing dotfiles in FindFile and parent directory c
 }
 
 test "isearch exits on cursor movement commands, ESC, wraps backward, and extends from current hit" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         s.buffers[0u64] = Buffer.new(1u64, "isearch.txt", .None, "alpha12 alpha12\nline two alpha12 end")
         s.buffers[0u64].caret = 0u64
@@ -2528,7 +2528,7 @@ test "wide FindFile popup shows parent entries and non-nested buffer dirs with q
     assert is_same_or_under_dir("ws/alpha/deep", "ws/alpha")
     assert !is_same_or_under_dir("ws/beta", "ws/alpha")
 
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("/home/alice/src/emax/sub")?
         std.sys.Fs.make_dir_all("/home/alice/src/sibling")?
         std.sys.Fs.make_dir_all("/home/alice/.config/app")?
@@ -2658,7 +2658,7 @@ test "C-M-k kill-sexp C-M-u backward-up-list and M-backslash delete-horizontal-s
     assert command_from_name("backward-up-list") == .Some(.BackwardUpList)
     assert command_from_name("delete-horizontal-space") == .Some(.DeleteHorizontalSpace)
 
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         s.buffers[0u64] = Buffer.new(1u64, "ops.blood", .None, "fn f() { let x = (1 + (2 * 3)) + foo }")
 
@@ -2819,7 +2819,7 @@ test "M-x shell, compile, grep-find, and M-! shell-command with ANSI rendering a
     let slot = std.sync.Shared.new_mutex<FakeSubprocState>(move init_st)
     defer std.sync.Shared.release_mutex(move slot)
 
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, MemSubproc(slot) } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, MemSubproc(slot), ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("src")?
         std.sys.write_text("src/app.blood", "line 1\n  line 2\nline 3\n")?
 
@@ -2882,7 +2882,7 @@ test "M-x shell, compile, grep-find, and M-! shell-command with ANSI rendering a
 
 test "live SubprocLive shell emits ANSI prompt and runs command" {
     let hub = SubprocHub.new()
-    provide { std.sys.Host, GitDisabled, ClipboardDisabled, SubprocLive(hub) } {
+    provide { std.sys.Host, GitDisabled, ClipboardDisabled, SubprocLive(hub), ExtCmdDisabled } {
         defer hub.release()
         defer hub.shutdown()
         let s = EditorState.new()
@@ -2914,7 +2914,7 @@ test "live SubprocLive shell emits ANSI prompt and runs command" {
 }
 
 test "rename-buffer and rename-uniquely" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         assert command_from_name("rename-buffer") is .Some(.RenameBuffer)
         assert command_from_name("rename-uniquely") is .Some(.RenameUniquely)
@@ -2982,7 +2982,7 @@ test "rename-buffer and rename-uniquely" {
 }
 
 test "space completion and multi-token command palette filtering" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("/work")?
         std.sys.write_text("/work/foo_alpha.txt", "a")?
         std.sys.write_text("/work/foo_beta.txt", "b")?
@@ -3063,7 +3063,7 @@ test "space completion and multi-token command palette filtering" {
 }
 
 test "modified star buffers do not trigger quit confirmation" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         assert s.buffers[s.active].name.starts_with("*")
         type_ascii(mut s, "scratch text")
@@ -3082,7 +3082,7 @@ test "modified star buffers do not trigger quit confirmation" {
 }
 
 test "select-theme new-theme and customize-theme with multiple custom themes and picker" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("home")?
         std.sys.write_text(
             "home/.emax.json",
@@ -3199,7 +3199,7 @@ test "select-theme new-theme and customize-theme with multiple custom themes and
 }
 
 test "VS Code theme JSONC parser, Open VSX search parser, and install-theme local import" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         assert command_from_name("install-theme") is .Some(.InstallTheme)
         assert command_from_id(54u32) is .Some(.InstallTheme)
 
@@ -3345,7 +3345,7 @@ test "VS Code theme JSONC parser, Open VSX search parser, and install-theme loca
 }
 
 test "top bar side panels, cascading menu, and MRU buffer tabs with overflow" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
@@ -3405,7 +3405,7 @@ test "top bar side panels, cascading menu, and MRU buffer tabs with overflow" {
 }
 
 test "image viewer metadata parsing and read-only view" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         assert is_image_path("photo.PNG")
         assert is_image_path("/tmp/cat.jpeg")
         assert is_image_path("anim.gif")
@@ -3445,7 +3445,7 @@ test "image viewer metadata parsing and read-only view" {
 }
 
 test "keyboard macros C-x ( C-x ) C-x e with numeric prefix argument Ctrl-1 Ctrl-5" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         assert command_from_name("start-kbd-macro") is .Some(.StartKbdMacro)
         assert command_from_name("end-kbd-macro") is .Some(.EndKbdMacro)
         assert command_from_name("call-last-kbd-macro") is .Some(.CallLastKbdMacro)
@@ -3529,7 +3529,7 @@ test "keyboard macros C-x ( C-x ) C-x e with numeric prefix argument Ctrl-1 Ctrl
 }
 
 test "per-mode settings config, precedence, TAB, fill_column, and commands" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         assert parse_major_mode_name("py") == .Some(.Python)
         assert parse_major_mode_name("C/C++") == .Some(.Cpp)
         assert parse_major_mode_name("markdown") == .Some(.Markdown)
@@ -3666,7 +3666,7 @@ test "per-mode settings config, precedence, TAB, fill_column, and commands" {
 }
 
 test "rectangle commands: copy, kill, yank, clear, open, delete via C-x r" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
         let _ = s.buffers[s.active].insert_text("abcd\nefgh\nijkl")
 
@@ -3753,7 +3753,7 @@ test "rectangle commands: copy, kill, yank, clear, open, delete via C-x r" {
 }
 
 test "hexl-mode formats hex dumps, opens read-only view, and exits back" {
-    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let empty_bs: [u8] = ""
         assert format_hexl_dump(empty_bs) == ""
         let sample_bs: [u8] = "Hello, World!\n\x00A"
@@ -3793,5 +3793,135 @@ test "hexl-mode formats hex dumps, opens read-only view, and exits back" {
         let _ = s.execute_command(.HexlMode)
         assert s.buffers[s.active].kind is .Hexl
         assert buffer_text_str(mut s.buffers[s.active]) == "00000000: 8950 4e47                                .PNG"
+    }
+}
+
+priv layer MockExtCmdOk: ExtCmd {
+    fn run(_cwd: str, shell_cmd: str, stdin_text: str, _has_stdin: bool) -> ExtCmdResult {
+        if shell_cmd.contains("FAIL") {
+            return ExtCmdResult { ok: false, timed_out: false, exit_code: 2i64, stdout: "ignored", stderr: "boom error" }
+        }
+        if shell_cmd.contains("UPPER") {
+            return ExtCmdResult { ok: true, timed_out: false, exit_code: 0i64, stdout: "HEADER\n${stdin_text}", stderr: "" }
+        }
+        ExtCmdResult { ok: true, timed_out: false, exit_code: 0i64, stdout: "hello\nsecond line\n", stderr: "" }
+    }
+}
+
+test "external commands config, wizard (new/edit/delete), cursor preservation, and execution" {
+    assert shell_quote("/tmp/a'b c") == "'/tmp/a'\\''b c'"
+    assert expand_ext_cmd_template("fmt {file} --dir {dir} --line {line}:{col}", .Some("/repo/a.txt"), .Some("/repo"), 12u64, 5u64)
+        == "fmt '/repo/a.txt' --dir '/repo' --line 12:5"
+
+    // Unique line moves from row 1 to row 2 -> cursor follows it with same column
+    let (nl, nc) = preserve_cursor_after_replace("alpha\nunique line\nbeta\n", "HEADER\nalpha\nunique line\nbeta\n", 1u64, 4u64, .Unicode, 4u64)
+    assert nl == 2u64
+    assert nc == 4u64
+    assert ExtCmdOutput.Buffer.as_str() == "new-buffer"
+    assert parse_ext_output("new-buffer") == .Some(.Buffer)
+    assert parse_ext_output("buffer") == .Some(.Buffer)
+
+    // Duplicate line falls back to clamped old_line/old_col
+    let (dl, dc) = preserve_cursor_after_replace("dup\ndup\n", "dup\n", 1u64, 2u64, .Unicode, 4u64)
+    assert dl == 1u64
+    assert dc == 0u64
+
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, MockExtCmdOk } {
+        std.sys.Fs.make_dir_all("/home/u")?
+        std.sys.write_text("/home/u/.emax.json", "{\"theme\":\"dark\"}")?
+
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        s.set_config_path(.Some("/home/u/.emax.json"))
+        assert s.load_config() is .None
+
+        // Open picker, press 'n' to create a new command in wizard, save to ~/.emax.json
+        assert s.execute_command(.ExternalCommands) is .Redraw
+        assert s.overlay is .ExtCmdList
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "extcmd-empty")
+
+        let _ = press_key(mut s, 'n', 0u8)
+        assert s.overlay is .ExtCmdEdit
+        type_ascii(mut s, "add-header")
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8) // field 1: cmd
+        type_ascii(mut s, "UPPER")
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8) // field 2: input
+        let _ = press_key(mut s, terminal.KEY_RIGHT, 0u8) // -> buffer
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8) // field 3: output
+        let _ = press_key(mut s, terminal.KEY_RIGHT, 0u8) // -> replace
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8) // field 4: save_first
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8) // field 5: modes
+        type_ascii(mut s, "fundamental")
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8) // field 6: hint
+        type_ascii(mut s, "Prepend header")
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8) // field 7: key
+        type_ascii(mut s, "C-c h")
+        draw_and_audit(mut app, mut s, "extcmd-wizard")
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        assert s.overlay is .ExtCmdList
+        assert s.ext_cmds.len() == 1u64
+        assert s.ext_cmds[0u64].name == "add-header"
+        assert s.ext_cmds[0u64].hint == "Prepend header"
+        assert s.ext_cmds[0u64].key_label == "C-c h"
+        assert s.ext_cmds[0u64].modes.len() == 1u64
+        assert s.ext_cmds[0u64].modes[0u64] == .Fundamental
+
+        // Reload into a fresh EditorState confirms persistence in ~/.emax.json
+        let s2 = EditorState.new()
+        s2.set_config_path(.Some("/home/u/.emax.json"))
+        assert s2.load_config() is .None
+        assert s2.ext_cmds.len() == 1u64
+        assert s2.ext_cmds[0u64].cmd == "UPPER"
+        assert s2.ext_cmds[0u64].input is .Buffer
+        assert s2.ext_cmds[0u64].output is .Replace
+
+        // Run replace command and verify unique-line cursor preservation + single undo
+        let _ = s2.buffers[s2.active].insert_text("first\nunique target\nlast")
+        s2.buffers[s2.active].caret = s2.buffers[s2.active].line_starts[1u64] + 3u64
+        s2.run_ext_cmd_index(0u64)
+        assert buffer_text_str(mut s2.buffers[s2.active]) == "HEADER\nfirst\nunique target\nlast"
+        let (cl, cc) = s2.buffers[s2.active].caret_line_col(.Unicode)
+        assert cl == 2u64
+        assert cc == 3u64
+        assert s2.buffers[s2.active].undo()
+        assert buffer_text_str(mut s2.buffers[s2.active]) == "first\nunique target\nlast"
+
+        // Verify add-header is exposed in M-x command palette and runs from it
+        let _ = press_key(mut s2, 'x', terminal.MOD_ALT)
+        type_ascii(mut s2, "add-header")
+        assert s2.palette_matches.len() == 1u64
+        let _ = press_key(mut s2, terminal.KEY_ENTER, 0u8)
+        assert s2.overlay is .None
+        assert buffer_text_str(mut s2.buffers[s2.active]) == "HEADER\nfirst\nunique target\nlast"
+        assert s2.buffers[s2.active].undo()
+
+        // Edit command to FAIL -> non-zero exit must NOT modify buffer
+        assert s2.execute_command(.ExternalCommands) is .Redraw
+        let _ = press_key(mut s2, 'e', 0u8)
+        assert s2.overlay is .ExtCmdEdit
+        let _ = press_key(mut s2, terminal.KEY_TAB, 0u8) // field 1: cmd
+        let _ = press_key(mut s2, 'a', terminal.MOD_CTRL)
+        let _ = press_key(mut s2, 'k', terminal.MOD_CTRL)
+        type_ascii(mut s2, "FAIL")
+        let _ = press_key(mut s2, 's', terminal.MOD_CTRL)
+        assert s2.ext_cmds[0u64].cmd == "FAIL"
+        s2.run_ext_cmd_index(0u64)
+        assert s2.status_is_err
+        assert s2.status_msg.contains("boom error")
+        assert buffer_text_str(mut s2.buffers[s2.active]) == "first\nunique target\nlast"
+
+        // Delete command removes it from memory and ~/.emax.json
+        assert s2.execute_command(.ExternalCommands) is .Redraw
+        let _ = press_key(mut s2, 'd', 0u8)
+        assert s2.ext_cmds.len() == 0u64
+        let s3 = EditorState.new()
+        s3.set_config_path(.Some("/home/u/.emax.json"))
+        assert s3.load_config() is .None
+        assert s3.ext_cmds.len() == 0u64
+        let _ = press_key(mut s3, 'x', terminal.MOD_ALT)
+        type_ascii(mut s3, "add-header")
+        assert s3.palette_matches.len() == 0u64
     }
 }

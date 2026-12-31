@@ -73,6 +73,8 @@ pub enum OverlayKind {
     TopMenu,
     SetTabWidthPrompt,
     SetFillColumnPrompt,
+    ExtCmdList,
+    ExtCmdEdit,
 }
 
 /// One recorded keyboard event inside an Emacs-style keyboard macro.
@@ -197,6 +199,9 @@ pub struct EditorState {
     pub prefix_arg: Option<u64> = .None,
     pub custom_bindings: Vec<CustomBinding> = [],
     pub mode_configs: Vec<ModeConfigEntry> = [],
+    pub ext_cmds: Vec<ExtCmdEntry> = [],
+    pub ext_cmd_selected: u64 = 0u64,
+    pub ext_cmd_draft: ExtCmdDraft = ExtCmdDraft.empty(),
     priv last_git_cwd: Option<str> = .None,
     priv last_clipboard_sent: Option<str> = .None,
 }
@@ -2372,7 +2377,7 @@ priv fn end_kbd_macro(mut s: EditorState) {
     s.set_status("Keyboard macro defined (${count} key(s))", false)
 }
 
-priv fn call_last_kbd_macro(mut s: EditorState, repeat: u64) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+priv fn call_last_kbd_macro(mut s: EditorState, repeat: u64) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     if s.macro_playing {
         return .Redraw
     }
@@ -2535,30 +2540,44 @@ priv fn request_kill_buffer(mut s: EditorState) needs { Subproc } {
 }
 
 /// Refreshes command-palette shortcut labels to reflect active custom keybindings.
+priv const EXT_CMD_PALETTE_ID_BASE: u32 = 1000u32
+
 pub fn EditorState.sync_palette_shortcuts(mut s: EditorState) {
     s.palette_cmds = build_command_specs()
     let bn = s.custom_bindings.len()
-    if bn == 0u64 { return }
-    for i in 0..s.palette_cmds.len() {
-        let cmd_opt = command_from_id(s.palette_cmds[i].id)
-        if s.palette_cmds[i].shortcut.len() > 0u64 {
-            if parse_key_seq(s.palette_cmds[i].shortcut) is .Some(def_seq) {
+    if bn > 0u64 {
+        for i in 0..s.palette_cmds.len() {
+            let cmd_opt = command_from_id(s.palette_cmds[i].id)
+            if s.palette_cmds[i].shortcut.len() > 0u64 {
+                if parse_key_seq(s.palette_cmds[i].shortcut) is .Some(def_seq) {
+                    for j in 0..bn {
+                        if s.custom_bindings[j].seq == def_seq {
+                            s.palette_cmds[i].shortcut = ""
+                        }
+                    }
+                }
+            }
+            if cmd_opt is .Some(want_cmd) {
                 for j in 0..bn {
-                    if s.custom_bindings[j].seq == def_seq {
-                        s.palette_cmds[i].shortcut = ""
+                    if s.custom_bindings[j].cmd is .Some(bound_cmd) {
+                        if bound_cmd == want_cmd {
+                            s.palette_cmds[i].shortcut = s.custom_bindings[j].label.clone()
+                        }
                     }
                 }
             }
         }
-        if cmd_opt is .Some(want_cmd) {
-            for j in 0..bn {
-                if s.custom_bindings[j].cmd is .Some(bound_cmd) {
-                    if bound_cmd == want_cmd {
-                        s.palette_cmds[i].shortcut = s.custom_bindings[j].label.clone()
-                    }
-                }
-            }
-        }
+    }
+    for i in 0u64..s.ext_cmds.len() {
+        let e = s.ext_cmds[i]
+        let hint = if e.hint.len() > 0u64 { e.hint.clone() } else { e.cmd.clone() }
+        s.palette_cmds.push(tui.CommandSpec {
+            id: EXT_CMD_PALETTE_ID_BASE + i.to_u32(),
+            title: e.name.clone(),
+            hint,
+            shortcut: e.key_label.clone(),
+            group: "External",
+        })
     }
 }
 
@@ -2601,7 +2620,7 @@ pub fn EditorState.open_config_file(mut s: EditorState) needs { std.sys.Fs, Git 
 }
 
 /// Executes a command from the `M-x` palette or a custom keybinding.
-pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     close_overlay(mut s)
     let (ew, eh) = s.editor_dims()
     let wm = s.width_method
@@ -2954,17 +2973,30 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             s.exit_hexl_mode_active()
             .Redraw
         },
+        .ExternalCommands => {
+            s.open_ext_cmd_list()
+            .Redraw
+        },
+        .NewExternalCommand => {
+            s.open_ext_cmd_new()
+            .Redraw
+        },
     }
 }
 
-priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     match s.overlay {
         .CommandPalette => {
             if match_pos >= s.palette_matches.len() { close_overlay(mut s); return .Redraw }
             let cmd_idx = s.palette_matches[match_pos]
             if cmd_idx >= s.palette_cmds.len() { close_overlay(mut s); return .Redraw }
             let id = s.palette_cmds[cmd_idx].id
-            if command_from_id(id) is .Some(cmd) {
+            if id >= EXT_CMD_PALETTE_ID_BASE {
+                let ext_idx = (id - EXT_CMD_PALETTE_ID_BASE).to_u64()
+                close_overlay(mut s)
+                s.run_ext_cmd_index(ext_idx)
+                .Redraw
+            } else if command_from_id(id) is .Some(cmd) {
                 s.execute_command(cmd)
             } else {
                 close_overlay(mut s)
@@ -3208,7 +3240,7 @@ priv fn handle_confirm_mkdir_key(mut s: EditorState, code: u32, key: u32, mods: 
     .Redraw
 }
 
-priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     if is_ctrl(code, key, mods, 'c') {
         s.set_status("Use C-x C-c to exit", false)
         return .Redraw
@@ -3561,12 +3593,14 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
             return handle_normal_dispatch(mut s, code, key, mods)
         },
         .InstallTheme => return handle_install_theme_key(mut s, code, key, mods),
+        .ExtCmdList => return handle_ext_cmd_list_key(mut s, code, key, mods),
+        .ExtCmdEdit => return handle_ext_cmd_edit_key(mut s, code, key, mods),
         .TopMenu => return handle_top_menu_key(mut s, code, key, mods),
         .None => .Redraw,
     }
 }
 
-priv fn handle_ctrl_x_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+priv fn handle_ctrl_x_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     s.prefix = .None
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         s.set_status("Quit", false)
@@ -3660,7 +3694,7 @@ priv fn handle_ctrl_x_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     .Redraw
 }
 
-priv fn handle_ctrl_x_r_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+priv fn handle_ctrl_x_r_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     s.prefix = .None
     if is_ctrl(code, key, mods, 'g') {
         s.set_status("Quit", false)
@@ -3683,7 +3717,7 @@ priv fn handle_ctrl_x_r_key(mut s: EditorState, code: u32, key: u32, mods: u8) -
     .Redraw
 }
 
-priv fn handle_ctrl_x_r_esc_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+priv fn handle_ctrl_x_r_esc_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     s.prefix = .None
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         s.set_status("Quit", false)
@@ -3710,7 +3744,7 @@ priv fn handle_meta_g_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     .Redraw
 }
 
-priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     if is_ctrl(code, key, mods, 'g') {
         cancel_all(mut s)
         return .Redraw
@@ -3942,7 +3976,7 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     .Redraw
 }
 
-priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     s.prefix = .None
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
         s.set_status("Quit", false)
@@ -3958,7 +3992,7 @@ priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u3
     }
 }
 
-priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     match lookup_single_binding(s.custom_bindings, code, key, mods) {
         .Bound { cmd } => return s.execute_command(cmd),
         .Unbound => { s.set_status("Key unbound", false); return .Redraw },
@@ -3976,7 +4010,7 @@ priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8
 }
 
 /// Dispatches a single key press event (ignoring releases).
-pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     if kind == terminal.KEY_RELEASE { return .None }
     if is_modifier_only_key(code, key) { return .None }
     let was_recording = s.macro_recording && !s.macro_playing
@@ -4077,7 +4111,7 @@ priv fn navigate_find_file_dir(mut s: EditorState, target: str) needs { std.sys.
 }
 
 /// Handles a routed widget message from `view.blood`.
-pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     match msg {
         .SwitchTab { idx } => {
             if s.overlay is .None {
@@ -4207,7 +4241,7 @@ priv fn position_active_caret_at_click(mut s: EditorState, rel_row: u64, c64: u6
 }
 
 /// Handles an unrouted `terminal.Event` from `tui.run`.
-pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc } {
+pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     match ev {
         .Key { code, mods, kind, key, .. } => s.handle_key_event(code, key, mods, kind),
         .Paste { span } => {

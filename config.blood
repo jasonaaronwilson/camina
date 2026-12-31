@@ -972,6 +972,7 @@ pub struct EmaxConfig {
     @std.Json(omit_empty) pub themes: Option<Map<str, CustomThemeDef>> = .None,
     @std.Json(omit_empty) pub keybindings: Option<Map<str, Option<str>>> = .None,
     @std.Json(omit_empty) pub modes: Option<Map<str, ModeOverrides>> = .None,
+    @std.Json(omit_empty) pub external_commands: Option<Map<str, ExtCmdDef>> = .None,
 }
 
 /// Resolves normalized `$HOME`, if set and non-empty.
@@ -1073,6 +1074,7 @@ pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
     s.fill_column = 70u64
     s.custom_bindings.clear()
     s.mode_configs.clear()
+    s.ext_cmds.clear()
 
     let first_warn: Option<str> = .None
     if cfg.themes is .Some(tmap) {
@@ -1257,6 +1259,90 @@ pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
                         }
                     }
                 },
+            }
+        }
+    }
+    if cfg.external_commands is .Some(emap) {
+        let ekeys = emap.keys_view()
+        for ek_raw in ekeys {
+            let ename = ek_raw.trim()
+            if ename.len() == 0u64 { continue }
+            if emap.get_view(ek_raw) is .Some(edef) {
+                let ecmd = edef.cmd.trim()
+                if ecmd.len() == 0u64 {
+                    note_warn(mut first_warn, "external_commands.${ename}.cmd is empty")
+                    continue
+                }
+                let einput = match edef.input {
+                    .Some(raw_in) => match parse_ext_input(raw_in) {
+                        .Some(v) => v,
+                        .None => {
+                            note_warn(mut first_warn, "Invalid input '${raw_in}' for external command '${ename}'")
+                            ExtCmdInput.None
+                        },
+                    },
+                    .None => ExtCmdInput.None,
+                }
+                let eoutput = match edef.output {
+                    .Some(raw_out) => match parse_ext_output(raw_out) {
+                        .Some(v) => v,
+                        .None => {
+                            note_warn(mut first_warn, "Invalid output '${raw_out}' for external command '${ename}'")
+                            ExtCmdOutput.Buffer
+                        },
+                    },
+                    .None => ExtCmdOutput.Buffer,
+                }
+                let esave = match edef.save_first {
+                    .Some(b) => b,
+                    .None => false,
+                }
+                let emodes = Vec.with_capacity<MajorMode>(4u64)
+                if edef.modes is .Some(ms) {
+                    for mi in 0u64..ms.len() {
+                        match parse_major_mode_name(ms[mi]) {
+                            .Some(m) => emodes.push(m),
+                            .None => note_warn(mut first_warn, "Unknown mode '${ms[mi]}' for external command '${ename}'"),
+                        }
+                    }
+                }
+                let ekey: Option<KeySeq> = .None
+                let ekey_label = ""
+                if edef.key is .Some(kraw) {
+                    let kt = kraw.trim()
+                    if kt.len() > 0u64 {
+                        match parse_key_seq(kt) {
+                            .Some(seq) => {
+                                ekey = .Some(seq)
+                                ekey_label = kt.clone()
+                            },
+                            .None => note_warn(mut first_warn, "Invalid key '${kraw}' for external command '${ename}'"),
+                        }
+                    }
+                }
+                let ehint = match edef.hint {
+                    .Some(h) => h.trim().clone(),
+                    .None => "",
+                }
+                s.ext_cmds.push(ExtCmdEntry {
+                    name: ename.clone(),
+                    cmd: ecmd.clone(),
+                    input: einput,
+                    output: eoutput,
+                    save_first: esave,
+                    modes: emodes,
+                    key: ekey,
+                    key_label: ekey_label,
+                    hint: ehint,
+                })
+            }
+        }
+        let en = s.ext_cmds.len()
+        for i in 1u64..en {
+            let j = i
+            while j > 0u64 && str_cmp_ci(s.ext_cmds[j - 1u64].name, s.ext_cmds[j].name) > 0i32 {
+                s.ext_cmds.swap(j - 1u64, j)
+                j -= 1u64
             }
         }
     }
@@ -1526,5 +1612,66 @@ pub fn EditorState.save_config_colors(s: EditorState, theme_name: str, ov: Theme
     cfg.theme = .Some(theme_name.clone())
     let cmap = theme_overrides_to_map(ov)
     cfg.colors = if cmap.len() > 0u64 { .Some(cmap) } else { .None }
+    write_config_struct(p, cfg)
+}
+
+/// Persists an external command definition into `cfg.external_commands[name]`.
+pub fn EditorState.save_config_ext_cmd(
+    s: EditorState,
+    name: str,
+    old_name: Option<str>,
+    def: ExtCmdDef,
+) -> Option<str> needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.config_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let .Some(p) = move p_opt else { return .Some("No config path configured") }
+    let cfg = read_existing_config_or_empty(p)
+    let kept = Map.new<str, ExtCmdDef>()
+    let old_low = match old_name {
+        .Some(on) => lower_str_ascii(on.trim()),
+        .None => "",
+    }
+    let new_low = lower_str_ascii(name.trim())
+    if cfg.external_commands is .Some(emap) {
+        let keys = emap.keys_view()
+        for k in keys {
+            let kl = lower_str_ascii(k.trim())
+            if kl != new_low && (old_low.len() == 0u64 || kl != old_low) {
+                if emap.get_cloned(k) is .Some(existing) {
+                    kept.insert(k.clone(), move existing)
+                }
+            }
+        }
+    }
+    kept.insert(name.trim().clone(), def.clone())
+    cfg.external_commands = .Some(kept)
+    write_config_struct(p, cfg)
+}
+
+/// Removes an external command from `cfg.external_commands` in `s.config_path`.
+pub fn EditorState.delete_config_ext_cmd(s: EditorState, name: str) -> Option<str> needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.config_path {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    let .Some(p) = move p_opt else { return .Some("No config path configured") }
+    let cfg = read_existing_config_or_empty(p)
+    let want = lower_str_ascii(name.trim())
+    let changed = false
+    if cfg.external_commands is .Some(emap) {
+        let kept = Map.new<str, ExtCmdDef>()
+        let keys = emap.keys_view()
+        for k in keys {
+            if lower_str_ascii(k.trim()) == want {
+                changed = true
+            } else if emap.get_cloned(k) is .Some(existing) {
+                kept.insert(k.clone(), move existing)
+            }
+        }
+        cfg.external_commands = if kept.len() > 0u64 { .Some(kept) } else { .None }
+    }
+    if !changed { return .None }
     write_config_struct(p, cfg)
 }

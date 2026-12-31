@@ -96,11 +96,13 @@ pub enum CommandId {
     DeleteRectangle,
     HexlMode,
     HexlExit,
+    ExternalCommands,
+    NewExternalCommand,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(72u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(74u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -173,6 +175,8 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 69u32, title: "delete-rectangle", hint: "Delete rectangle without saving it", shortcut: "C-x r d", group: "Rectangle" })
     cmds.push(tui.CommandSpec { id: 70u32, title: "hexl-mode", hint: "View current buffer or file as a read-only hex dump", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 71u32, title: "hexl-mode-exit", hint: "Exit hexl-mode and return to the original buffer", shortcut: "", group: "Mode" })
+    cmds.push(tui.CommandSpec { id: 72u32, title: "external-commands", hint: "Run, add, edit, or delete user external commands", shortcut: "", group: "Tools" })
+    cmds.push(tui.CommandSpec { id: 73u32, title: "new-external-command", hint: "Create a new external command in ~/.emax.json", shortcut: "", group: "Tools" })
     cmds
 }
 
@@ -251,6 +255,8 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         69u32 => .Some(.DeleteRectangle),
         70u32 => .Some(.HexlMode),
         71u32 => .Some(.HexlExit),
+        72u32 => .Some(.ExternalCommands),
+        73u32 => .Some(.NewExternalCommand),
         _ => .None,
     }
 }
@@ -351,6 +357,8 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "delete-rectangle" => .Some(.DeleteRectangle),
         "hexl-mode" => .Some(.HexlMode),
         "hexl-mode-exit" => .Some(.HexlExit),
+        "external-commands" | "run-external-command" => .Some(.ExternalCommands),
+        "new-external-command" => .Some(.NewExternalCommand),
         _ => .None,
     }
 }

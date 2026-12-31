@@ -82,11 +82,17 @@ pub enum CommandId {
     OpenLine,
     DeleteForwardChar,
     DeleteBackwardChar,
+    ShowModeSettings,
+    SetTabWidth,
+    ToggleIndentWithTabs,
+    SetFillColumn,
+    ToggleTrailingWs,
+    ResetModeSettings,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
 pub fn build_command_specs() -> Vec<tui.CommandSpec> {
-    let cmds = Vec.with_capacity<tui.CommandSpec>(58u64)
+    let cmds = Vec.with_capacity<tui.CommandSpec>(64u64)
     cmds.push(tui.CommandSpec { id: 0u32, title: "find-file", hint: "Open or create a file", shortcut: "C-x C-f", group: "File" })
     cmds.push(tui.CommandSpec { id: 1u32, title: "save-buffer", hint: "Save current buffer", shortcut: "C-x C-s", group: "File" })
     cmds.push(tui.CommandSpec { id: 2u32, title: "write-file", hint: "Save buffer to a new path", shortcut: "C-x C-w", group: "File" })
@@ -145,6 +151,12 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 55u32, title: "start-kbd-macro", hint: "Begin recording a keyboard macro", shortcut: "C-x (", group: "Macro" })
     cmds.push(tui.CommandSpec { id: 56u32, title: "end-kbd-macro", hint: "Finish recording the keyboard macro", shortcut: "C-x )", group: "Macro" })
     cmds.push(tui.CommandSpec { id: 57u32, title: "call-last-kbd-macro", hint: "Execute the last recorded keyboard macro", shortcut: "C-x e", group: "Macro" })
+    cmds.push(tui.CommandSpec { id: 58u32, title: "show-mode-settings", hint: "Show effective per-mode settings for current buffer", shortcut: "", group: "Mode" })
+    cmds.push(tui.CommandSpec { id: 59u32, title: "set-tab-width", hint: "Set buffer-local tab width (1-16)", shortcut: "", group: "Mode" })
+    cmds.push(tui.CommandSpec { id: 60u32, title: "toggle-indent-with-tabs", hint: "Toggle spaces vs literal tab for current buffer", shortcut: "", group: "Mode" })
+    cmds.push(tui.CommandSpec { id: 61u32, title: "set-fill-column", hint: "Set buffer-local M-q fill column (20-400)", shortcut: "", group: "Mode" })
+    cmds.push(tui.CommandSpec { id: 62u32, title: "toggle-trailing-ws", hint: "Toggle trailing whitespace highlighting for current buffer", shortcut: "", group: "Mode" })
+    cmds.push(tui.CommandSpec { id: 63u32, title: "reset-mode-settings", hint: "Clear buffer-local mode setting overrides", shortcut: "", group: "Mode" })
     cmds
 }
 
@@ -209,6 +221,12 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         55u32 => .Some(.StartKbdMacro),
         56u32 => .Some(.EndKbdMacro),
         57u32 => .Some(.CallLastKbdMacro),
+        58u32 => .Some(.ShowModeSettings),
+        59u32 => .Some(.SetTabWidth),
+        60u32 => .Some(.ToggleIndentWithTabs),
+        61u32 => .Some(.SetFillColumn),
+        62u32 => .Some(.ToggleTrailingWs),
+        63u32 => .Some(.ResetModeSettings),
         _ => .None,
     }
 }
@@ -295,6 +313,12 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "open-line" => .Some(.OpenLine),
         "delete-char" => .Some(.DeleteForwardChar),
         "backward-delete-char" => .Some(.DeleteBackwardChar),
+        "show-mode-settings" => .Some(.ShowModeSettings),
+        "set-tab-width" => .Some(.SetTabWidth),
+        "toggle-indent-with-tabs" => .Some(.ToggleIndentWithTabs),
+        "set-fill-column" => .Some(.SetFillColumn),
+        "toggle-trailing-ws" | "highlight-trailing-whitespace" => .Some(.ToggleTrailingWs),
+        "reset-mode-settings" => .Some(.ResetModeSettings),
         _ => .None,
     }
 }

@@ -971,6 +971,7 @@ pub struct EmaxConfig {
     @std.Json(omit_empty) pub colors: Option<Map<str, str>> = .None,
     @std.Json(omit_empty) pub themes: Option<Map<str, CustomThemeDef>> = .None,
     @std.Json(omit_empty) pub keybindings: Option<Map<str, Option<str>>> = .None,
+    @std.Json(omit_empty) pub modes: Option<Map<str, ModeOverrides>> = .None,
 }
 
 /// Resolves normalized `$HOME`, if set and non-empty.
@@ -1071,6 +1072,7 @@ pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
     s.show_hl_line = true
     s.fill_column = 70u64
     s.custom_bindings.clear()
+    s.mode_configs.clear()
 
     let first_warn: Option<str> = .None
     if cfg.themes is .Some(tmap) {
@@ -1213,6 +1215,51 @@ pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
             }
         }
     }
+    if cfg.modes is .Some(mmap) {
+        let mkeys = mmap.keys_view()
+        for mk in mkeys {
+            match parse_major_mode_name(mk) {
+                .None => note_warn(mut first_warn, "Unknown mode in config: ${mk}"),
+                .Some(mode) => {
+                    if mmap.get_view(mk) is .Some(mdef) {
+                        let validated = ModeOverrides.empty()
+                        if mdef.tab_width is .Some(tw) {
+                            if tw >= 1u64 && tw <= 16u64 {
+                                validated.tab_width = .Some(tw)
+                            } else {
+                                note_warn(mut first_warn, "modes.${mk}.tab_width must be 1..16 (got ${tw})")
+                            }
+                        }
+                        validated.indent_with_tabs = mdef.indent_with_tabs
+                        if mdef.fill_column is .Some(fc) {
+                            if fc >= 20u64 && fc <= 400u64 {
+                                validated.fill_column = .Some(fc)
+                            } else {
+                                note_warn(mut first_warn, "modes.${mk}.fill_column must be 20..400 (got ${fc})")
+                            }
+                        }
+                        validated.highlight_trailing_ws = mdef.highlight_trailing_ws
+                        validated.line_numbers = mdef.line_numbers
+                        validated.hl_line = mdef.hl_line
+                        if mdef.theme is .Some(mt) {
+                            let clean_mt = mt.trim()
+                            let _probe_mode = ui.tokens.Theme.Dark
+                            let _probe_ov = ThemeOverrides.empty()
+                            if clean_mt.len() > 0u64 && apply_named_theme(clean_mt, s.custom_themes, mut _probe_mode, mut _probe_ov) {
+                                validated.theme = .Some(clean_mt.clone())
+                            } else {
+                                note_warn(mut first_warn, "Unknown theme '${mt}' for mode '${mk}'")
+                            }
+                        }
+                        match find_mode_config_index(s.mode_configs, mode) {
+                            .Some(mi) => s.mode_configs[mi].overrides.merge_from(validated),
+                            .None => s.mode_configs.push(ModeConfigEntry { mode, overrides: validated }),
+                        }
+                    }
+                },
+            }
+        }
+    }
     s.sync_palette_shortcuts()
     move first_warn
 }
@@ -1268,6 +1315,26 @@ pub fn find_custom_theme(themes: Vec<CustomThemeEntry>, raw_name: str) -> Option
         }
     }
     .None
+}
+
+/// Applies a built-in preset or custom theme name onto `mode` and `ov`.
+pub fn apply_named_theme(
+    raw_name: str,
+    custom_themes: Vec<CustomThemeEntry>,
+    mut mode: ui.tokens.Theme,
+    mut ov: ThemeOverrides,
+) -> bool {
+    let clean = raw_name.trim()
+    if apply_theme_preset(clean, mut mode, mut ov) {
+        return true
+    }
+    if find_custom_theme(custom_themes, clean) is .Some(ci) {
+        let base_name = custom_themes[ci].base_theme
+        let _ = apply_theme_preset(base_name, mut mode, mut ov)
+        ov = custom_themes[ci].overrides.clone()
+        return true
+    }
+    false
 }
 
 priv fn read_existing_config_or_empty(path: str) -> EmaxConfig needs { std.sys.Fs } {

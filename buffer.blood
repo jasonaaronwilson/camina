@@ -49,6 +49,7 @@ pub struct Buffer {
     pub process_running: bool = false,
     pub process_exit_code: Option<i32> = .None,
     pub image_meta: Option<ImageMeta> = .None,
+    pub local_mode_overrides: ModeOverrides = ModeOverrides.empty(),
 }
 
 priv fn ascii_lower_byte(b: u8) -> u8 {

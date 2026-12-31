@@ -103,6 +103,17 @@ Emax loads `~/.emax.json` automatically on startup if it exists. All fields are 
     "C-z": "undo",
     "C-c 2": "split-window-below",
     "C-x 2": null
+  },
+  "modes": {
+    "python": {
+      "tab_width": 4,
+      "highlight_trailing_ws": true
+    },
+    "markdown": {
+      "fill_column": 80,
+      "line_numbers": false,
+      "theme": "solarized-light"
+    }
   }
 }
 ```
@@ -114,6 +125,13 @@ Emax loads `~/.emax.json` automatically on startup if it exists. All fields are 
   (automatically adapted for 256-color and C16/Mono terminals)
 - Keybindings accept single chords (`C-z`, `M-p`, `F5`, `C-M-f`) or
   two-chord sequences (`C-x r`, `C-c 2`); `null` or `""` unbinds
+- Per-mode overrides under `modes` inherit global defaults unless set;
+  supported fields are `tab_width` (`1..16`), `indent_with_tabs`,
+  `fill_column` (`20..400`), `highlight_trailing_ws`, `line_numbers`,
+  `hl_line`, and `theme`
+- Use `M-x show-mode-settings`, `set-tab-width`,
+  `toggle-indent-with-tabs`, `set-fill-column`, `toggle-trailing-ws`,
+  and `reset-mode-settings` to inspect or override settings per buffer
 - Use `M-x reload-config` to reload without restarting, or `M-x
   open-config` to edit `~/.emax.json`
 

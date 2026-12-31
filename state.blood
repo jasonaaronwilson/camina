@@ -69,6 +69,8 @@ pub enum OverlayKind {
     CustomizeTheme,
     InstallTheme,
     TopMenu,
+    SetTabWidthPrompt,
+    SetFillColumnPrompt,
 }
 
 /// One recorded keyboard event inside an Emacs-style keyboard macro.
@@ -191,6 +193,7 @@ pub struct EditorState {
     priv macro_palette_mark: Option<u64> = .None,
     pub prefix_arg: Option<u64> = .None,
     pub custom_bindings: Vec<CustomBinding> = [],
+    pub mode_configs: Vec<ModeConfigEntry> = [],
     priv last_git_cwd: Option<str> = .None,
     priv last_clipboard_sent: Option<str> = .None,
 }
@@ -492,11 +495,48 @@ pub fn EditorState.split_layout(s: EditorState) -> SplitLayout {
     }
 }
 
+/// Resolves effective settings for buffer index `idx` (global -> mode config -> buffer-local).
+pub fn EditorState.effective_settings_for(s: EditorState, idx: u64) -> EffectiveModeSettings {
+    let eff = EffectiveModeSettings {
+        tab_width: 4u64,
+        indent_with_tabs: false,
+        fill_column: s.fill_column,
+        highlight_trailing_ws: false,
+        line_numbers: s.show_line_numbers,
+        hl_line: s.show_hl_line,
+        theme: .None,
+    }
+    if idx >= s.buffers.len() {
+        return eff
+    }
+    let mode = s.buffers[idx].major_mode
+    if find_mode_config_index(s.mode_configs, mode) is .Some(mi) {
+        let mo = s.mode_configs[mi].overrides
+        if mo.tab_width is .Some(v) { eff.tab_width = v }
+        if mo.indent_with_tabs is .Some(v) { eff.indent_with_tabs = v }
+        if mo.fill_column is .Some(v) { eff.fill_column = v }
+        if mo.highlight_trailing_ws is .Some(v) { eff.highlight_trailing_ws = v }
+        if mo.line_numbers is .Some(v) { eff.line_numbers = v }
+        if mo.hl_line is .Some(v) { eff.hl_line = v }
+        if mo.theme is .Some(t) { eff.theme = .Some(t.clone()) }
+    }
+    let lo = s.buffers[idx].local_mode_overrides
+    if lo.tab_width is .Some(v) { eff.tab_width = v }
+    if lo.indent_with_tabs is .Some(v) { eff.indent_with_tabs = v }
+    if lo.fill_column is .Some(v) { eff.fill_column = v }
+    if lo.highlight_trailing_ws is .Some(v) { eff.highlight_trailing_ws = v }
+    if lo.line_numbers is .Some(v) { eff.line_numbers = v }
+    if lo.hl_line is .Some(v) { eff.hl_line = v }
+    if lo.theme is .Some(t) { eff.theme = .Some(t.clone()) }
+    eff
+}
+
 /// Returns the gutter column width for buffer index `idx` (0 when line numbers and git marks are hidden).
 pub fn EditorState.gutter_width_for(mut s: EditorState, idx: u64) -> u64 {
     if idx >= s.buffers.len() { return 0u64 }
     let has_git = s.buffers[idx].has_git_marks()
-    if !s.show_line_numbers {
+    let show_ln = s.effective_settings_for(idx).line_numbers
+    if !show_ln {
         return if has_git { 2u64 } else { 0u64 }
     }
     let num_w = std.num.max<u64>(4u64, digit_count(s.buffers[idx].line_count()) + 2u64)
@@ -645,7 +685,8 @@ pub fn EditorState.set_active_major_mode(mut s: EditorState, mode: MajorMode) {
 
 /// Reflows the paragraph at the caret in Markdown or Text major modes (`M-q`).
 pub fn EditorState.fill_paragraph_active(mut s: EditorState) {
-    match s.buffers[s.active].fill_paragraph(s.fill_column, s.width_method) {
+    let eff = s.effective_settings_for(s.active)
+    match s.buffers[s.active].fill_paragraph(eff.fill_column, s.width_method) {
         .Filled => {
             sync_other_pane_after_edit(mut s)
             let (ew, eh) = s.editor_dims()
@@ -1840,6 +1881,37 @@ pub fn EditorState.open_goto_line_prompt(mut s: EditorState) {
     s.prompt_input.clear()
 }
 
+/// Opens the buffer-local `set-tab-width` minibuffer prompt.
+pub fn EditorState.open_set_tab_width_prompt(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .SetTabWidthPrompt
+    let eff = s.effective_settings_for(s.active)
+    s.prompt_input.set_text("${eff.tab_width}")
+}
+
+/// Opens the buffer-local `set-fill-column` minibuffer prompt.
+pub fn EditorState.open_set_fill_column_prompt(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .SetFillColumnPrompt
+    let eff = s.effective_settings_for(s.active)
+    s.prompt_input.set_text("${eff.fill_column}")
+}
+
+/// Displays the active buffer's effective per-mode settings in the echo area.
+pub fn EditorState.show_mode_settings(mut s: EditorState) {
+    let eff = s.effective_settings_for(s.active)
+    let mode_name = s.buffers[s.active].major_mode.display_name()
+    let tab_kind = if eff.indent_with_tabs { "tabs" } else { "spaces" }
+    let tws_s = if eff.highlight_trailing_ws { "on" } else { "off" }
+    let ln_s = if eff.line_numbers { "on" } else { "off" }
+    let hl_s = if eff.hl_line { "on" } else { "off" }
+    let theme_s = match eff.theme {
+        .Some(t) => t,
+        .None => s.active_theme_name.clone(),
+    }
+    s.set_status("${mode_name}: tab=${eff.tab_width} (${tab_kind}) fill=${eff.fill_column} tws=${tws_s} ln=${ln_s} hl=${hl_s} theme=${theme_s}", false)
+}
+
 priv fn active_buffer_dir(s: EditorState) -> Option<str> {
     match s.buffers[s.active].path {
         .Some(p) => {
@@ -2686,6 +2758,37 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
             .Redraw
         },
+        .ShowModeSettings => {
+            s.show_mode_settings()
+            .Redraw
+        },
+        .SetTabWidth => {
+            s.open_set_tab_width_prompt()
+            .Redraw
+        },
+        .ToggleIndentWithTabs => {
+            let cur = s.effective_settings_for(s.active).indent_with_tabs
+            let next = !cur
+            s.buffers[s.active].local_mode_overrides.indent_with_tabs = .Some(next)
+            s.set_status(if next { "Indent with tabs (buffer-local)" } else { "Indent with spaces (buffer-local)" }, false)
+            .Redraw
+        },
+        .SetFillColumn => {
+            s.open_set_fill_column_prompt()
+            .Redraw
+        },
+        .ToggleTrailingWs => {
+            let cur = s.effective_settings_for(s.active).highlight_trailing_ws
+            let next = !cur
+            s.buffers[s.active].local_mode_overrides.highlight_trailing_ws = .Some(next)
+            s.set_status(if next { "Trailing whitespace highlight on (buffer-local)" } else { "Trailing whitespace highlight off (buffer-local)" }, false)
+            .Redraw
+        },
+        .ResetModeSettings => {
+            s.buffers[s.active].local_mode_overrides = ModeOverrides.empty()
+            s.set_status("Cleared buffer-local mode overrides", false)
+            .Redraw
+        },
     }
 }
 
@@ -3089,6 +3192,60 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
                         s.set_status("Line ${ln}", false)
                     } else {
                         s.set_status("Invalid line number: ${raw}", true)
+                    }
+                    return .Redraw
+                },
+                _ => return .Redraw,
+            }
+        },
+        .SetTabWidthPrompt => {
+            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+            match act {
+                .Cancel => { cancel_all(mut s); return .Redraw },
+                .Submit => {
+                    let raw = s.prompt_input.text().trim()
+                    close_overlay(mut s)
+                    let parsed: Option<u64> = try {
+                        .Some(std.num.parse_u64(raw)?)
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => .None,
+                    }
+                    if parsed is .Some(tw) {
+                        if tw >= 1u64 && tw <= 16u64 {
+                            s.buffers[s.active].local_mode_overrides.tab_width = .Some(tw)
+                            s.set_status("Tab width: ${tw} (buffer-local)", false)
+                        } else {
+                            s.set_status("Tab width must be 1..16 (got ${tw})", true)
+                        }
+                    } else {
+                        s.set_status("Invalid tab width: ${raw}", true)
+                    }
+                    return .Redraw
+                },
+                _ => return .Redraw,
+            }
+        },
+        .SetFillColumnPrompt => {
+            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+            match act {
+                .Cancel => { cancel_all(mut s); return .Redraw },
+                .Submit => {
+                    let raw = s.prompt_input.text().trim()
+                    close_overlay(mut s)
+                    let parsed: Option<u64> = try {
+                        .Some(std.num.parse_u64(raw)?)
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => .None,
+                    }
+                    if parsed is .Some(fc) {
+                        if fc >= 20u64 && fc <= 400u64 {
+                            s.buffers[s.active].local_mode_overrides.fill_column = .Some(fc)
+                            s.set_status("Fill column: ${fc} (buffer-local)", false)
+                        } else {
+                            s.set_status("Fill column must be 20..400 (got ${fc})", true)
+                        }
+                    } else {
+                        s.set_status("Invalid fill column: ${raw}", true)
                     }
                     return .Redraw
                 },
@@ -3535,7 +3692,8 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
             },
         }
     } else if code == terminal.KEY_TAB && m == 0u8 {
-        let _ = s.buffers[s.active].insert_text("    ")
+        let eff = s.effective_settings_for(s.active)
+        let _ = s.buffers[s.active].insert_text(tab_insert_text(eff.tab_width, eff.indent_with_tabs))
     } else if is_printable_scalar(code, mods) {
         let ch = std.text.from_scalar(code)
         let _ = s.buffers[s.active].insert_text(ch)
@@ -3782,7 +3940,7 @@ priv fn handle_paste(mut s: EditorState, raw: str) -> tui.Action needs { std.sys
             s.palette_selected = 0u64
             s.refresh_matches()
         },
-        .WriteFile | .GotoLine => {
+        .WriteFile | .GotoLine | .SetTabWidthPrompt | .SetFillColumnPrompt => {
             let _ = s.prompt_input.paste(clean)
         },
         .ISearch { forward, origin_caret, origin_scroll } => {
@@ -3801,7 +3959,10 @@ priv fn position_active_caret_at_click(mut s: EditorState, rel_row: u64, c64: u6
     let target_col = s.buffers[s.active].scroll_x + (c64 - gw)
     let max_line = s.buffers[s.active].line_count().saturating_sub(1u64)
     let clamped_line = std.num.min<u64>(target_line, max_line)
-    s.buffers[s.active].caret = s.buffers[s.active].offset_at_line_col(clamped_line, target_col, s.width_method)
+    let (ls, le) = s.buffers[s.active].line_bounds(clamped_line)
+    let line_slice = s.buffers[s.active].text_view()[ls..le]
+    let tab_w = s.effective_settings_for(s.active).tab_width
+    s.buffers[s.active].caret = ls + offset_at_col_with_tabs(line_slice, target_col, tab_w, s.width_method)
     s.buffers[s.active].clear_mark()
     s.buffers[s.active].goal_col = .None
     s.last_was_kill = false

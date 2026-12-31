@@ -3515,3 +3515,140 @@ test "keyboard macros C-x ( C-x ) C-x e with numeric prefix argument Ctrl-1 Ctrl
         assert buffer_text_str(mut s3.buffers[0u64]) == "zzzz"
     }
 }
+
+test "per-mode settings config, precedence, TAB, fill_column, and commands" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled } {
+        assert parse_major_mode_name("py") == .Some(.Python)
+        assert parse_major_mode_name("C/C++") == .Some(.Cpp)
+        assert parse_major_mode_name("markdown") == .Some(.Markdown)
+        assert parse_major_mode_name("js/ts") == .Some(.JsTs)
+        assert parse_major_mode_name("no-such-mode") is .None
+
+        assert trailing_ws_start("hello   ") == 5u64
+        assert trailing_ws_start("hello\t ") == 5u64
+        assert trailing_ws_start("hello") == 5u64
+        assert trailing_ws_start("") == 0u64
+
+        let s = EditorState.new()
+        let warn = apply_config_json(
+            mut s,
+            "{\"theme\":\"dark\",\"fill_column\":72,\"line_numbers\":true,\"hl_line\":true,\"modes\":{\"python\":{\"tab_width\":2,\"highlight_trailing_ws\":true},\"c/c++\":{\"indent_with_tabs\":true,\"tab_width\":8},\"markdown\":{\"fill_column\":40,\"line_numbers\":false,\"hl_line\":false,\"theme\":\"solarized-light\"}}}",
+        )
+        assert warn is .None
+
+        // Fundamental inherits global defaults
+        let e0 = s.effective_settings_for(0u64)
+        assert e0.tab_width == 4u64
+        assert !e0.indent_with_tabs
+        assert e0.fill_column == 72u64
+        assert !e0.highlight_trailing_ws
+        assert e0.line_numbers
+        assert e0.hl_line
+        assert e0.theme is .None
+
+        // Python mode overrides tab_width=2 and highlight_trailing_ws=true
+        s.create_named_buffer("app.py")
+        let ep = s.effective_settings_for(s.active)
+        assert ep.tab_width == 2u64
+        assert !ep.indent_with_tabs
+        assert ep.fill_column == 72u64
+        assert ep.highlight_trailing_ws
+        assert ep.line_numbers
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8)
+        assert buffer_text_str(mut s.buffers[s.active]) == "  "
+
+        // C/C++ mode inserts literal tab
+        s.create_named_buffer("main.c")
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8)
+        assert buffer_text_str(mut s.buffers[s.active]) == "\t"
+
+        // Markdown mode overrides fill_column, line_numbers, hl_line, theme
+        s.create_named_buffer("doc.md")
+        let em = s.effective_settings_for(s.active)
+        assert em.fill_column == 40u64
+        assert !em.line_numbers
+        assert !em.hl_line
+        assert em.theme is .Some("solarized-light")
+        assert s.gutter_width_for(s.active) == 0u64
+
+        // Buffer-local commands override mode config and reset cleanly
+        let _ = s.execute_command(.SetTabWidth)
+        assert s.overlay is .SetTabWidthPrompt
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL)
+        type_ascii(mut s, "3")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.effective_settings_for(s.active).tab_width == 3u64
+
+        let _ = s.execute_command(.ToggleIndentWithTabs)
+        assert s.effective_settings_for(s.active).indent_with_tabs
+
+        let _ = s.execute_command(.SetFillColumn)
+        assert s.overlay is .SetFillColumnPrompt
+        let _ = press_key(mut s, 'a', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'k', terminal.MOD_CTRL)
+        type_ascii(mut s, "55")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.effective_settings_for(s.active).fill_column == 55u64
+
+        let _ = s.execute_command(.ToggleTrailingWs)
+        assert s.effective_settings_for(s.active).highlight_trailing_ws
+
+        let _ = s.execute_command(.ShowModeSettings)
+        assert s.status_msg.contains("Markdown")
+        assert s.status_msg.contains("tab=3")
+        assert s.status_msg.contains("fill=55")
+
+        let _ = s.execute_command(.ResetModeSettings)
+        let er = s.effective_settings_for(s.active)
+        assert er.tab_width == 4u64
+        assert !er.indent_with_tabs
+        assert er.fill_column == 40u64
+        assert !er.highlight_trailing_ws
+
+        // Invalid values produce warnings and are ignored
+        let bad_w = apply_config_json(
+            mut s,
+            "{\"modes\":{\"python\":{\"tab_width\":99,\"fill_column\":5,\"theme\":\"no-such-theme\"}}}",
+        )
+        assert !(bad_w is .None)
+        s.create_named_buffer("check.py")
+        let eb = s.effective_settings_for(s.active)
+        assert eb.tab_width == 4u64
+        assert eb.fill_column == 70u64
+        assert eb.theme is .None
+
+        // Visual tab expansion renders identically on active and static lines
+        assert tab_stop_width(0u64, 4u64) == 4u64
+        assert tab_stop_width(1u64, 4u64) == 3u64
+        assert tab_stop_width(4u64, 4u64) == 4u64
+        assert expand_tabs_line("\tcmd", 4u64, .Unicode) == "    cmd"
+        assert expand_tabs_line("a\tb", 4u64, .Unicode) == "a   b"
+        assert visual_col_with_tabs("\tcmd", 1u64, 4u64, .Unicode) == 4u64
+        assert offset_at_col_with_tabs("\tcmd", 4u64, 4u64, .Unicode) == 1u64
+        assert map_range_for_tabs("\tcmd", .Some((1u64, 4u64)), 4u64, .Unicode) == .Some((4u64, 7u64))
+
+        let sm = EditorState.new()
+        sm.create_named_buffer("Makefile")
+        let _ = sm.buffers[sm.active].insert_text("all:\n\techo hi\n")
+        sm.buffers[sm.active].caret = sm.buffers[sm.active].line_starts[1u64] + 1u64
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut sm, "makefile-tab-active-4")
+        assert app.contains("    echo hi")
+        assert app.contains("Ln 2, Col 5")
+
+        // Move caret to line 0 so the tab line is drawn statically
+        sm.buffers[sm.active].caret = 0u64
+        draw_and_audit(mut app, mut sm, "makefile-tab-static-4")
+        assert app.contains("    echo hi")
+
+        // Changing buffer-local tab width to 8 expands visually on both active and static lines
+        sm.buffers[sm.active].local_mode_overrides.tab_width = .Some(8u64)
+        draw_and_audit(mut app, mut sm, "makefile-tab-static-8")
+        assert app.contains("        echo hi")
+        sm.buffers[sm.active].caret = sm.buffers[sm.active].line_starts[1u64] + 1u64
+        draw_and_audit(mut app, mut sm, "makefile-tab-active-8")
+        assert app.contains("        echo hi")
+        assert app.contains("Ln 2, Col 9")
+    }
+}

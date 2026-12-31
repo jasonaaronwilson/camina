@@ -121,6 +121,265 @@ pub fn detect_major_mode(name: str) -> MajorMode {
     .Fundamental
 }
 
+/// Canonical lowercase key used for a major mode in `~/.emax.json` under `"modes"`.
+pub fn MajorMode.config_key(m: MajorMode) -> str {
+    match m {
+        .Fundamental => "fundamental",
+        .Text => "text",
+        .Markdown => "markdown",
+        .Blood => "blood",
+        .Rust => "rust",
+        .Python => "python",
+        .JsTs => "jsts",
+        .Cpp => "cpp",
+        .Shell => "shell",
+        .Json => "json",
+        .Sql => "sql",
+        .Config => "config",
+        .Swift => "swift",
+        .Kotlin => "kotlin",
+        .Diff => "diff",
+    }
+}
+
+/// Parses a case-insensitive mode name or common alias from `~/.emax.json`.
+pub fn parse_major_mode_name(raw: str) -> Option<MajorMode> {
+    let low = lower_str_ascii(raw.trim())
+    match low {
+        "fundamental" => .Some(.Fundamental),
+        "text" | "txt" | "plain" => .Some(.Text),
+        "markdown" | "md" => .Some(.Markdown),
+        "blood" => .Some(.Blood),
+        "rust" | "rs" => .Some(.Rust),
+        "python" | "py" => .Some(.Python),
+        "jsts" | "js-ts" | "js/ts" | "js" | "ts" | "javascript" | "typescript" => .Some(.JsTs),
+        "cpp" | "c/c++" | "c++" | "c" => .Some(.Cpp),
+        "shell" | "sh" | "bash" | "zsh" => .Some(.Shell),
+        "json" => .Some(.Json),
+        "sql" => .Some(.Sql),
+        "config" | "yaml" | "yml" | "toml" => .Some(.Config),
+        "swift" => .Some(.Swift),
+        "kotlin" | "kt" => .Some(.Kotlin),
+        "diff" | "patch" => .Some(.Diff),
+        _ => .None,
+    }
+}
+
+/// Optional per-mode or buffer-local editor settings.
+@derive(std.Json)
+pub struct ModeOverrides {
+    @std.Json(omit_empty) pub tab_width: Option<u64> = .None,
+    @std.Json(omit_empty) pub indent_with_tabs: Option<bool> = .None,
+    @std.Json(omit_empty) pub fill_column: Option<u64> = .None,
+    @std.Json(omit_empty) pub highlight_trailing_ws: Option<bool> = .None,
+    @std.Json(omit_empty) pub line_numbers: Option<bool> = .None,
+    @std.Json(omit_empty) pub hl_line: Option<bool> = .None,
+    @std.Json(omit_empty) pub theme: Option<str> = .None,
+}
+
+/// Returns an empty `ModeOverrides` with every setting unset.
+pub fn ModeOverrides.empty() -> ModeOverrides {
+    ModeOverrides {}
+}
+
+/// Copies a `ModeOverrides` value, cloning its optional theme string.
+pub fn ModeOverrides.duplicate(o: ModeOverrides) -> ModeOverrides {
+    let t: Option<str> = match o.theme {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+    ModeOverrides {
+        tab_width: o.tab_width,
+        indent_with_tabs: o.indent_with_tabs,
+        fill_column: o.fill_column,
+        highlight_trailing_ws: o.highlight_trailing_ws,
+        line_numbers: o.line_numbers,
+        hl_line: o.hl_line,
+        theme: t,
+    }
+}
+
+/// Overwrites any field of `dst` that is set in `src`.
+pub fn ModeOverrides.merge_from(mut dst: ModeOverrides, src: ModeOverrides) {
+    if src.tab_width is .Some(v) { dst.tab_width = .Some(v) }
+    if src.indent_with_tabs is .Some(v) { dst.indent_with_tabs = .Some(v) }
+    if src.fill_column is .Some(v) { dst.fill_column = .Some(v) }
+    if src.highlight_trailing_ws is .Some(v) { dst.highlight_trailing_ws = .Some(v) }
+    if src.line_numbers is .Some(v) { dst.line_numbers = .Some(v) }
+    if src.hl_line is .Some(v) { dst.hl_line = .Some(v) }
+    if src.theme is .Some(t) { dst.theme = .Some(t.clone()) }
+}
+
+/// One configured `"modes"` entry stored on `EditorState`.
+pub struct ModeConfigEntry {
+    pub mode: MajorMode,
+    pub overrides: ModeOverrides,
+}
+
+/// Fully resolved settings for a buffer after layering global -> mode -> buffer-local.
+pub struct EffectiveModeSettings {
+    pub tab_width: u64,
+    pub indent_with_tabs: bool,
+    pub fill_column: u64,
+    pub highlight_trailing_ws: bool,
+    pub line_numbers: bool,
+    pub hl_line: bool,
+    pub theme: Option<str>,
+}
+
+/// Finds the index of `mode` inside `entries`, if present.
+pub fn find_mode_config_index(entries: Vec<ModeConfigEntry>, mode: MajorMode) -> Option<u64> {
+    for i in 0u64..entries.len() {
+        if entries[i].mode == mode {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Byte offset where trailing spaces or tabs start on `line` (`line.len()` if none).
+pub fn trailing_ws_start(line: str) -> u64 {
+    let bs: [u8] = line
+    let i = bs.len()
+    while i > 0u64 && is_ws_byte(bs[i - 1u64]) {
+        i -= 1u64
+    }
+    i
+}
+
+/// Text inserted when pressing `TAB` under the given tab settings.
+pub fn tab_insert_text(tab_width: u64, indent_with_tabs: bool) -> str {
+    if indent_with_tabs {
+        return "\t"
+    }
+    let w = if tab_width == 0u64 { 4u64 } else { tab_width }
+    make_spaces(w)
+}
+
+/// Visual cell width of a tab character starting at 0-based column `col`.
+pub fn tab_stop_width(col: u64, tab_width: u64) -> u64 {
+    let tw = if tab_width == 0u64 { 4u64 } else { tab_width }
+    tw - (col % tw)
+}
+
+/// Returns whether `line` contains a literal `\t` byte.
+pub fn line_has_tab(line: str) -> bool {
+    let bs: [u8] = line
+    std.bytes.find_byte(bs, 0u64, bs.len(), '\t') < bs.len()
+}
+
+/// Computes the 0-based visual column at `byte_end` on `line`, expanding `\t` to `tab_width` stops.
+pub fn visual_col_with_tabs(line: str, byte_end: u64, tab_width: u64, wm: ui.tokens.WidthMethod) -> u64 {
+    let n = std.num.min<u64>(byte_end, line.len())
+    let bs: [u8] = line
+    let pos = 0u64
+    let col = 0u64
+    while pos < n {
+        if bs[pos] == '\t' {
+            col += tab_stop_width(col, tab_width)
+            pos += 1u64
+        } else {
+            let next = std.text.next_grapheme(line, pos)
+            let stop = if next <= pos { pos + 1u64 } else if next > n { n } else { next }
+            col += ui.tokens.cluster_width_with(line, pos, stop, wm)
+            pos = stop
+        }
+    }
+    col
+}
+
+/// Maps a 0-based visual column `target_col` on `line` to a byte offset, expanding `\t` stops.
+pub fn offset_at_col_with_tabs(line: str, target_col: u64, tab_width: u64, wm: ui.tokens.WidthMethod) -> u64 {
+    let n = line.len()
+    let bs: [u8] = line
+    let pos = 0u64
+    let col = 0u64
+    while pos < n && col < target_col {
+        if bs[pos] == '\t' {
+            let w = tab_stop_width(col, tab_width)
+            if col + w > target_col { break }
+            col += w
+            pos += 1u64
+        } else {
+            let next = std.text.next_grapheme(line, pos)
+            let stop = if next <= pos { pos + 1u64 } else if next > n { n } else { next }
+            let w = ui.tokens.cluster_width_with(line, pos, stop, wm)
+            if col + w > target_col { break }
+            col += w
+            pos = stop
+        }
+    }
+    pos
+}
+
+/// Expands literal `\t` bytes on `line` to spaces aligned to `tab_width` stops.
+pub fn expand_tabs_line(line: str, tab_width: u64, wm: ui.tokens.WidthMethod) -> str {
+    if !line_has_tab(line) {
+        return line.clone()
+    }
+    let bs: [u8] = line
+    let n = bs.len()
+    let out = std.text.with_capacity(n + 16u64)
+    let pos = 0u64
+    let col = 0u64
+    while pos < n {
+        if bs[pos] == '\t' {
+            let w = tab_stop_width(col, tab_width)
+            for _ in 0u64..w {
+                out.push_byte(' ')
+            }
+            col += w
+            pos += 1u64
+        } else {
+            let next = std.text.next_grapheme(line, pos)
+            let stop = if next <= pos { pos + 1u64 } else if next > n { n } else { next }
+            out.push(line[pos..stop])
+            col += ui.tokens.cluster_width_with(line, pos, stop, wm)
+            pos = stop
+        }
+    }
+    out
+}
+
+/// Maps an original byte offset on `line` to its byte offset inside `expand_tabs_line`.
+pub fn orig_byte_to_expanded(line: str, target_byte: u64, tab_width: u64, wm: ui.tokens.WidthMethod) -> u64 {
+    let n = std.num.min<u64>(target_byte, line.len())
+    let bs: [u8] = line
+    let pos = 0u64
+    let col = 0u64
+    let exp = 0u64
+    while pos < n {
+        if bs[pos] == '\t' {
+            let w = tab_stop_width(col, tab_width)
+            col += w
+            exp += w
+            pos += 1u64
+        } else {
+            let next = std.text.next_grapheme(line, pos)
+            let stop = if next <= pos { pos + 1u64 } else if next > n { n } else { next }
+            col += ui.tokens.cluster_width_with(line, pos, stop, wm)
+            exp += stop - pos
+            pos = stop
+        }
+    }
+    exp
+}
+
+/// Maps an optional `(lo, hi)` byte range on `line` to expanded-tab coordinates.
+pub fn map_range_for_tabs(line: str, opt: Option<(u64, u64)>, tab_width: u64, wm: ui.tokens.WidthMethod) -> Option<(u64, u64)> {
+    match opt {
+        .Some((lo, hi)) => {
+            if !line_has_tab(line) {
+                return .Some((lo, hi))
+            }
+            let elo = orig_byte_to_expanded(line, lo, tab_width, wm)
+            let ehi = orig_byte_to_expanded(line, hi, tab_width, wm)
+            if ehi > elo { .Some((elo, ehi)) } else { .None }
+        },
+        .None => .None,
+    }
+}
+
 /// Outcome of `Buffer.fill_paragraph`.
 @derive(Copy, std.Eq, std.Show)
 pub enum FillResult {

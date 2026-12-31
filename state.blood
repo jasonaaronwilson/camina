@@ -214,6 +214,8 @@ pub struct EditorState {
     pub ext_cmd_selected: u64 = 0u64,
     pub ext_cmd_draft: ExtCmdDraft = ExtCmdDraft.empty(),
     pub dabbrev: DabbrevState = DabbrevState {},
+    priv mouse_selecting: bool = false,
+    priv mouse_anchor: u64 = 0u64,
     priv last_git_cwd: Option<str> = .None,
     priv last_clipboard_sent: Option<str> = .None,
 }
@@ -4480,20 +4482,45 @@ priv fn handle_paste(mut s: EditorState, raw: str) -> tui.Action needs { std.sys
     .Redraw
 }
 
-priv fn position_active_caret_at_click(mut s: EditorState, rel_row: u64, c64: u64) -> bool {
+priv fn offset_at_pane_cell(mut s: EditorState, rel_row: u64, c64: u64, clamp_left: bool) -> Option<u64> {
     let gw = s.gutter_width()
-    if c64 < gw { return false }
+    let eff_col = if c64 < gw {
+        if clamp_left { 0u64 } else { return .None }
+    } else {
+        c64 - gw
+    }
     let target_line = s.buffers[s.active].scroll_y + rel_row
-    let target_col = s.buffers[s.active].scroll_x + (c64 - gw)
+    let target_col = s.buffers[s.active].scroll_x + eff_col
     let max_line = s.buffers[s.active].line_count().saturating_sub(1u64)
     let clamped_line = std.num.min<u64>(target_line, max_line)
     let (ls, le) = s.buffers[s.active].line_bounds(clamped_line)
     let line_slice = s.buffers[s.active].text_view()[ls..le]
     let tab_w = s.effective_settings_for(s.active).tab_width
-    s.buffers[s.active].caret = ls + offset_at_col_with_tabs(line_slice, target_col, tab_w, s.width_method)
+    .Some(ls + offset_at_col_with_tabs(line_slice, target_col, tab_w, s.width_method))
+}
+
+priv fn position_active_caret_at_click(mut s: EditorState, rel_row: u64, c64: u64) -> bool {
+    let .Some(off) = offset_at_pane_cell(mut s, rel_row, c64, false) else { return false }
+    s.buffers[s.active].caret = off
     s.buffers[s.active].clear_mark()
     s.buffers[s.active].goal_col = .None
     s.last_was_kill = false
+    s.mouse_selecting = true
+    s.mouse_anchor = off
+    true
+}
+
+priv fn extend_mouse_selection(mut s: EditorState, rel_row: u64, c64: u64) -> bool {
+    if !s.mouse_selecting { return false }
+    let .Some(off) = offset_at_pane_cell(mut s, rel_row, c64, true) else { return false }
+    s.buffers[s.active].caret = off
+    s.buffers[s.active].goal_col = .None
+    s.last_was_kill = false
+    if off == s.mouse_anchor {
+        s.buffers[s.active].clear_mark()
+    } else {
+        s.buffers[s.active].mark = .Some(s.mouse_anchor)
+    }
     true
 }
 
@@ -4579,6 +4606,23 @@ pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]
                 } else {
                     .None
                 }
+            } else if kind == terminal.MOUSE_DRAG && button == 0u8 {
+                if !s.mouse_selecting {
+                    .None
+                } else if !lay.split || (s.active_pane is .Top) {
+                    if r64 >= lay.top_y && r64 < lay.top_y + lay.top_h {
+                        if extend_mouse_selection(mut s, r64 - lay.top_y, c64) { .Redraw } else { .None }
+                    } else {
+                        .None
+                    }
+                } else if r64 >= lay.bot_y && r64 < lay.bot_y + lay.bot_h {
+                    if extend_mouse_selection(mut s, r64 - lay.bot_y, c64) { .Redraw } else { .None }
+                } else {
+                    .None
+                }
+            } else if kind == terminal.MOUSE_RELEASE && button == 0u8 {
+                s.mouse_selecting = false
+                .None
             } else {
                 .None
             }

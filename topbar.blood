@@ -146,7 +146,8 @@ pub fn draw_top_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16
     for k in 0u64..n {
         let bi = mru[k]
         let suf_w = if s.buffers[bi].is_dirty() { 1u64 } else { 0u64 }
-        let tab_w = ui.tokens.str_width_with(s.buffers[bi].name, s.width_method) + suf_w + 3u64
+        let num_w = if k < 9u64 { 2u64 } else { 0u64 }
+        let tab_w = ui.tokens.str_width_with(s.buffers[bi].name, s.width_method) + suf_w + num_w + 3u64
         let overflow_reserve = if k + 1u64 < n { 6u64 } else { 0u64 }
         if k == 0u64 || used + tab_w + overflow_reserve <= avail {
             used += tab_w
@@ -171,10 +172,14 @@ pub fn draw_top_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16
             let is_active = bi == s.active
             let bg = if is_active { th.selected } else { th.sunken }
             let fg = if is_active { th.title.foreground } else { th.quiet.foreground }
+            let num_fg = if is_active { th.accent.foreground } else { th.faint.foreground }
             let suf = if s.buffers[bi].is_dirty() { "*" } else { "" }
             v.indexed(bi) { mut v =>
-                v.box_keyed("tab", background: bg, hover_background: th.raised, padding: .x(1u8)) { mut v =>
+                v.row_keyed("tab", height: .fixed(1u16), background: bg, hover_background: th.raised, padding: .x(1u8), gap: 1u8) { mut v =>
                     v.on_click(Msg.SwitchTab { idx: bi })
+                    if k < 9u64 {
+                        v.text("${k + 1u64}", foreground: num_fg, bold: is_active)
+                    }
                     v.text_with_suffix(s.buffers[bi].name, suf, foreground: fg, bold: is_active)
                 }
             }

@@ -975,6 +975,7 @@ priv fn draw_modeline(
             .CtrlX => "C-x-",
             .CtrlXR => "C-x r-",
             .CtrlXREsc => "C-x r ESC-",
+            .CtrlC => "C-c-",
             .MetaG => "M-g-",
             .Esc => "ESC-",
             .Custom { first } => "${format_key_stroke(first)}-",

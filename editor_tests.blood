@@ -492,9 +492,10 @@ test "natural exit protects dirty buffers and bare C-c does not force quit" {
     provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()
 
-        // Bare C-c returns Redraw, never None
+        // Bare C-c enters C-c- prefix and returns Redraw, never None
         let cc_act = press_key(mut s, 'c', terminal.MOD_CTRL)
         assert cc_act is .Redraw
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
 
         // Clean C-x C-c returns Quit immediately
         let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
@@ -4183,5 +4184,34 @@ test "open_path deduplicates relative and absolute paths against cwd_dir and war
         s.switch_to_index(0u64)
         assert s.status_is_err
         assert s.status_msg.contains("duplicate buffers")
+    }
+}
+
+test "numbered tab bar and C-c 1..9 jump directly to MRU tab slots" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 100u16
+        s.viewport_rows = 24u16
+        s.rename_active_buffer("one.txt")
+        s.create_named_buffer("two.txt")
+        s.create_named_buffer("three.txt")
+
+        let app = tui.TestApp.new<Msg>(100u16, 24u16)
+        draw_and_audit(mut app, mut s, "numbered-tabs")
+        let top = app.row(0u64)
+        assert std.text.contains(top, "1 three.txt")
+        assert std.text.contains(top, "2 two.txt")
+        assert std.text.contains(top, "3 one.txt")
+
+        // C-c 3 jumps to slot 3 (one.txt)
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '3', 0u8)
+        assert s.buffers[s.active].name == "one.txt"
+        assert s.status_msg == "Tab 3: one.txt"
+
+        // C-c 9 reports missing tab cleanly
+        let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
+        let _ = press_key(mut s, '9', 0u8)
+        assert s.status_msg == "No tab 9"
     }
 }

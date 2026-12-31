@@ -43,6 +43,7 @@ pub enum Prefix {
     CtrlX,
     CtrlXR,
     CtrlXREsc,
+    CtrlC,
     MetaG,
     Esc,
     Custom { first: KeyStroke },
@@ -4036,7 +4037,9 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     }
     if is_ctrl(code, key, mods, 'c') {
         s.last_was_kill = false
-        s.set_status("Use C-x C-c to exit", false)
+        s.prefix = .CtrlC
+        s.status_msg = "C-c-"
+        s.status_is_err = false
         return .Redraw
     }
     if is_ctrl(code, key, mods, 'x') {
@@ -4280,6 +4283,35 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     .Redraw
 }
 
+priv fn handle_ctrl_c_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action {
+    s.prefix = .None
+    if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
+        s.set_status("Quit", false)
+        return .Redraw
+    }
+    if mod_bits(mods) == 0u8 && code >= '1' && code <= '9' {
+        let slot = (code - '1').to_u64()
+        let mru = s.mru_buffer_indices()
+        if slot < mru.len() {
+            let bi = mru[slot]
+            s.switch_to_index(bi)
+            let nm = s.buffers[bi].name.clone()
+            if find_duplicate_buffer_warning(s) is .None {
+                s.set_status("Tab ${slot + 1u64}: ${nm}", false)
+            }
+        } else {
+            s.set_status("No tab ${slot + 1u64}", false)
+        }
+        return .Redraw
+    }
+    if is_ctrl(code, key, mods, 'c') {
+        s.set_status("Use C-x C-c to exit", false)
+        return .Redraw
+    }
+    s.set_status("Unknown C-c binding", true)
+    .Redraw
+}
+
 priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     s.prefix = .None
     if is_ctrl(code, key, mods, 'g') || code == terminal.KEY_ESCAPE {
@@ -4290,6 +4322,9 @@ priv fn handle_custom_prefix_key(mut s: EditorState, prefix: KeyStroke, code: u3
         .Bound { cmd } => s.execute_command(cmd),
         .Unbound => { s.set_status("Key unbound", false); .Redraw },
         .NotFound => {
+            if prefix.code == 'c' && prefix.mods == terminal.MOD_CTRL && mod_bits(mods) == 0u8 && code >= '1' && code <= '9' {
+                return handle_ctrl_c_key(mut s, code, key, mods)
+            }
             s.set_status("Unknown ${format_key_stroke(prefix)} binding", true)
             .Redraw
         },
@@ -4347,6 +4382,10 @@ pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mod
             .CtrlXREsc => {
                 s.prefix_arg = .None
                 handle_ctrl_x_r_esc_key(mut s, code, key, mods)
+            },
+            .CtrlC => {
+                s.prefix_arg = .None
+                handle_ctrl_c_key(mut s, code, key, mods)
             },
             .MetaG => {
                 s.prefix_arg = .None

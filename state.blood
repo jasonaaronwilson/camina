@@ -2522,7 +2522,8 @@ priv fn update_isearch(mut s: EditorState, forward: bool, start_at: u64) {
             s.search_match = .Some((pos, pos + q.len()))
             s.buffers[s.active].caret = pos
             let (ew, eh) = s.editor_dims()
-            s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+            let eff_active = s.effective_settings_for(s.active)
+            center_caret_if_offscreen(mut s.buffers[s.active], ew, eh, eff_active.tab_width, s.width_method, eff_active.truncate_lines)
             s.set_status("", false)
         },
         .None => {

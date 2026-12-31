@@ -1649,6 +1649,141 @@ priv fn draw_minibuffer(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme,
     }
 }
 
+priv fn wrapped_line_row_count(
+    mut b: Buffer,
+    ln: u64,
+    w: u64,
+    tab_width: u64,
+    wm: ui.tokens.WidthMethod,
+) -> u64 {
+    let (ls, le) = b.line_bounds(ln)
+    let slice = b.text_view()[ls..le]
+    let has_tab = line_has_tab(slice)
+    let disp = if has_tab { expand_tabs_line(slice.clone(), tab_width, wm) } else { slice.clone() }
+    wrap_line_segments(disp, w, wm).len()
+}
+
+priv fn caret_wrapped_seg_idx(
+    mut b: Buffer,
+    caret_line: u64,
+    w: u64,
+    tab_width: u64,
+    wm: ui.tokens.WidthMethod,
+) -> u64 {
+    let (cls, cle) = b.line_bounds(caret_line)
+    let cslice = b.text_view()[cls..cle]
+    let c_has_tab = line_has_tab(cslice)
+    let c_disp = if c_has_tab { expand_tabs_line(cslice.clone(), tab_width, wm) } else { cslice.clone() }
+    let c_segs = wrap_line_segments(c_disp, w, wm)
+    let c_rel = if b.caret > cls { b.caret - cls } else { 0u64 }
+    let c_disp_off = if c_has_tab { orig_byte_to_expanded(cslice, c_rel, tab_width, wm) } else { c_rel }
+    let c_seg_idx = 0u64
+    for si in 0u64..c_segs.len() {
+        let (slo, shi, cont) = c_segs[si]
+        if c_disp_off >= slo && (c_disp_off < shi || !cont) {
+            c_seg_idx = si
+            break
+        }
+        c_seg_idx = si
+    }
+    c_seg_idx
+}
+
+/// Adjusts `scroll_y` so the caret's wrapped visual segment fits within `view_h` rows.
+/// Leaves `scroll_y` unchanged when the caret is already visible, preserving `C-l` recenter.
+pub fn ensure_caret_visible_wrapped(
+    mut b: Buffer,
+    view_w: u64,
+    view_h: u64,
+    tab_width: u64,
+    wm: ui.tokens.WidthMethod,
+) {
+    let h = if view_h == 0u64 { 1u64 } else { view_h }
+    let w = if view_w == 0u64 { 1u64 } else { view_w }
+    let (caret_line, _col) = b.caret_line_col(wm)
+    if caret_line < b.scroll_y {
+        b.scroll_y = caret_line
+        return
+    }
+    let c_seg_idx = caret_wrapped_seg_idx(mut b, caret_line, w, tab_width, wm)
+    let used = c_seg_idx + 1u64
+    let new_sy = caret_line
+    while new_sy > b.scroll_y && used < h {
+        let prev = new_sy - 1u64
+        let p_rows = wrapped_line_row_count(mut b, prev, w, tab_width, wm)
+        if used + p_rows > h {
+            b.scroll_y = new_sy
+            return
+        }
+        used += p_rows
+        new_sy = prev
+    }
+    if used >= h && new_sy > b.scroll_y {
+        b.scroll_y = new_sy
+    }
+}
+
+/// Centers the caret line vertically in the viewport only if it is currently off-screen.
+/// Leaves `scroll_y` unchanged when the caret is already visible.
+pub fn center_caret_if_offscreen(
+    mut b: Buffer,
+    view_w: u64,
+    view_h: u64,
+    tab_width: u64,
+    wm: ui.tokens.WidthMethod,
+    truncate_lines: bool,
+) {
+    let h = if view_h == 0u64 { 1u64 } else { view_h }
+    let w = if view_w == 0u64 { 1u64 } else { view_w }
+    let (caret_line, _col) = b.caret_line_col(wm)
+    let max_sy = b.line_count().saturating_sub(1u64)
+
+    if truncate_lines {
+        if caret_line >= b.scroll_y && caret_line < b.scroll_y + h {
+            b.ensure_cursor_visible(w, h, wm)
+            return
+        }
+        b.scroll_y = std.num.min<u64>(caret_line.saturating_sub(h / 2u64), max_sy)
+        b.ensure_cursor_visible(w, h, wm)
+        return
+    }
+
+    let c_seg_idx = caret_wrapped_seg_idx(mut b, caret_line, w, tab_width, wm)
+    if caret_line >= b.scroll_y {
+        let vis_used = c_seg_idx + 1u64
+        let ln = caret_line
+        let fits = vis_used <= h
+        while fits && ln > b.scroll_y {
+            ln -= 1u64
+            let p_rows = wrapped_line_row_count(mut b, ln, w, tab_width, wm)
+            if vis_used + p_rows > h {
+                fits = false
+            } else {
+                vis_used += p_rows
+            }
+        }
+        if fits {
+            b.ensure_cursor_visible(w, h, wm)
+            return
+        }
+    }
+
+    let target_top = (h / 2u64) + 1u64
+    let used = c_seg_idx + 1u64
+    let new_sy = caret_line
+    while new_sy > 0u64 && used < target_top {
+        let prev = new_sy - 1u64
+        let p_rows = wrapped_line_row_count(mut b, prev, w, tab_width, wm)
+        if used + p_rows > target_top {
+            break
+        }
+        used += p_rows
+        new_sy = prev
+    }
+    b.scroll_y = std.num.min<u64>(new_sy, max_sy)
+    b.ensure_cursor_visible(w, h, wm)
+}
+
 /// Renders the entire editor frame into `v`.
 pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
     let vw = v.width()
@@ -1658,7 +1793,11 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
     s.width_method = v.width_method
 
     let (ew, eh) = s.editor_dims()
+    let eff_active = s.effective_settings_for(s.active)
     s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+    if !eff_active.truncate_lines {
+        ensure_caret_visible_wrapped(mut s.buffers[s.active], ew, eh, eff_active.tab_width, s.width_method)
+    }
     let lay = s.split_layout()
 
     let th = resolve_theme(s.theme_mode, s.theme_overrides, v.color_depth())

@@ -4970,3 +4970,44 @@ test "ansi SGR parses strikethrough, curly underline, and double underline" {
     let resolved_st = resolve_ansi_style(spans[0].style, tui.Style.plain(), .Truecolor)
     assert resolved_st.strike
 }
+
+test "isearch scrolls and centers off-screen hits (including soft-wrapped lines)" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 40u16
+        s.viewport_rows = 10u16 // editor height = 7
+        s.show_line_numbers = false
+        // 5 lines of 100 'a' chars each wrap to 3 visual rows (15 visual rows total)
+        // followed by a short line containing "NEEDLE" on logical line 5 (< editor_h = 7).
+        let long_line = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let doc = "${long_line}\n${long_line}\n${long_line}\n${long_line}\n${long_line}\nNEEDLE here\n"
+        s.buffers[0u64] = Buffer.new(1u64, "wrap.txt", .None, doc)
+        s.buffers[0u64].caret = 0u64
+        s.buffers[0u64].scroll_y = 0u64
+
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        type_ascii(mut s, "NEEDLE")
+        assert s.buffers[0u64].caret_line_col(.Unicode).0 == 5u64
+        // Logical line 5 is < eh (7), but wrapped rows above it push it off-screen at scroll_y == 0.
+        // Centering with target_top = 7/2 + 1 = 4 places line 5 (1 row) after line 4 (3 rows).
+        assert s.buffers[0u64].scroll_y == 4u64
+
+        // Non-wrapped buffer: off-screen jump to line 20 in height 7 centers scroll_y at 20 - 3 = 17.
+        let short_doc = ""
+        for i in 0u64..30u64 {
+            if i == 20u64 {
+                short_doc = "${short_doc}TARGET\n"
+            } else {
+                short_doc = "${short_doc}line ${i}\n"
+            }
+        }
+        s.buffers[0u64] = Buffer.new(2u64, "short.txt", .None, short_doc)
+        s.buffers[0u64].caret = 0u64
+        s.buffers[0u64].scroll_y = 0u64
+        s.overlay = .None
+        let _ = press_key(mut s, 's', terminal.MOD_CTRL)
+        type_ascii(mut s, "TARGET")
+        assert s.buffers[0u64].caret_line_col(.Unicode).0 == 20u64
+        assert s.buffers[0u64].scroll_y == 17u64
+    }
+}

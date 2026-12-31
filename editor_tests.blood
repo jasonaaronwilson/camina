@@ -4950,3 +4950,23 @@ test "shell password prompts open masked minibuffer and never echo or store secr
         assert s.password_buf == ""
     }
 }
+
+test "ansi SGR parses strikethrough, curly underline, and double underline" {
+    let spans = Vec.new<AnsiSpan>()
+    let st = AnsiState.new()
+    let (txt, _) = apply_ansi_chunk("", 0u64, mut spans, mut st, "\u{1b}[9mstrike\u{1b}[29m \u{1b}[4:3mcurly\u{1b}[4:0m \u{1b}[4:2mdbl\u{1b}[24m \u{1b}[21mdbl2\u{1b}[0m")
+    assert txt == "strike curly dbl dbl2"
+    assert spans.len() >= 4u64
+    assert spans[0].style.strike
+    assert !spans[0].style.underline
+    assert !spans[0].style.undercurl
+    assert spans[1].style.undercurl
+    assert !spans[1].style.underline
+    assert spans[2].style.underline
+    assert !spans[2].style.undercurl
+    assert spans[3].style.underline
+    let resolved = resolve_ansi_style(spans[1].style, tui.Style.plain(), .Truecolor)
+    assert (resolved.attributes & ui.tokens.ATTR_UNDERCURL) != 0u16
+    let resolved_st = resolve_ansi_style(spans[0].style, tui.Style.plain(), .Truecolor)
+    assert resolved_st.strike
+}

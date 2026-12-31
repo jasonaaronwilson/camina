@@ -749,7 +749,25 @@ priv fn draw_active_editor_pane(
                                     multiline: false,
                                 }
                                 v.input_box("editor_buf", seg_slice, opts)
-                                if use_syntax {
+                                if is_ansi {
+                                    let base_st = tui.Style { foreground: th.text.foreground, background: hl_bg }
+                                    let k = first_ansi_span_after(s.buffers[idx].ansi_spans, ls)
+                                    let sn = s.buffers[idx].ansi_spans.len()
+                                    while k < sn && s.buffers[idx].ansi_spans[k].start < le {
+                                        let sp = s.buffers[idx].ansi_spans[k]
+                                        let rel_lo = if sp.start > ls { sp.start - ls } else { 0u64 }
+                                        let rel_hi = if sp.end > ls { std.num.min<u64>(sp.end - ls, le - ls) } else { 0u64 }
+                                        let raw_lo = if has_tab { orig_byte_to_expanded(line_slice, rel_lo, tab_width, wm) } else { rel_lo }
+                                        let raw_hi = if has_tab { orig_byte_to_expanded(line_slice, rel_hi, tab_width, wm) } else { rel_hi }
+                                        let lo = std.num.max<u64>(raw_lo, seg_lo)
+                                        let hi = std.num.min<u64>(raw_hi, seg_hi)
+                                        if hi > lo {
+                                            let st = resolve_ansi_style(sp.style, base_st, depth)
+                                            emit_clipped_span(mut v, seg_lo, lo, hi, st, seg_search)
+                                        }
+                                        k += 1u64
+                                    }
+                                } else if use_syntax {
                                     for k in 0..spans.len() {
                                         let sp = spans[k]
                                         if sp.end > sp.start && !(sp.tone is .Plain | .Space) {
@@ -828,6 +846,24 @@ priv fn draw_active_editor_pane(
                                     }
                                     draw_static_editor_line(mut v, th, ov, seg_slice.clone(), use_syntax, seg_spans, 0u64, seg_pane_w, wm, seg_sel, seg_search, highlight_tws && !has_cont, tab_width)
                                 }
+                            } else if is_ansi {
+                                let seg_ansi = Vec.with_capacity<AnsiSpan>(16u64)
+                                let k = first_ansi_span_after(s.buffers[idx].ansi_spans, ls)
+                                let sn = s.buffers[idx].ansi_spans.len()
+                                while k < sn && s.buffers[idx].ansi_spans[k].start < le {
+                                    let sp = s.buffers[idx].ansi_spans[k]
+                                    let rel_lo = if sp.start > ls { sp.start - ls } else { 0u64 }
+                                    let rel_hi = if sp.end > ls { std.num.min<u64>(sp.end - ls, le - ls) } else { 0u64 }
+                                    let raw_lo = if has_tab { orig_byte_to_expanded(line_slice, rel_lo, tab_width, wm) } else { rel_lo }
+                                    let raw_hi = if has_tab { orig_byte_to_expanded(line_slice, rel_hi, tab_width, wm) } else { rel_hi }
+                                    let lo = std.num.max<u64>(raw_lo, seg_lo)
+                                    let hi = std.num.min<u64>(raw_hi, seg_hi)
+                                    if hi > lo {
+                                        seg_ansi.push(AnsiSpan { start: lo - seg_lo, end: hi - seg_lo, style: sp.style })
+                                    }
+                                    k += 1u64
+                                }
+                                draw_ansi_editor_line(mut v, th, depth, seg_slice.clone(), seg_ansi, 0u64, seg_slice.len(), 0u64, seg_pane_w, wm, seg_sel, seg_search)
                             } else {
                                 let seg_spans = Vec.with_capacity<syntax.Span>(16u64)
                                 if use_syntax {

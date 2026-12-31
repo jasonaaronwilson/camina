@@ -15,7 +15,9 @@ pub struct AnsiStyle {
     pub dim: bool = false,
     pub italic: bool = false,
     pub underline: bool = false,
+    pub undercurl: bool = false,
     pub reverse: bool = false,
+    pub strike: bool = false,
 }
 
 pub fn AnsiStyle.default() -> AnsiStyle {
@@ -29,7 +31,9 @@ pub fn AnsiStyle.is_default(st: AnsiStyle) -> bool {
         && !st.dim
         && !st.italic
         && !st.underline
+        && !st.undercurl
         && !st.reverse
+        && !st.strike
 }
 
 /// Byte-range style span produced by `apply_ansi_chunk`.
@@ -68,11 +72,13 @@ pub fn resolve_ansi_style(st: AnsiStyle, base: tui.Style, depth: std.sys.ColorDe
     tui.Style {
         foreground: fg,
         background: bg,
+        attributes: base.attributes | (if st.undercurl { ui.tokens.ATTR_UNDERCURL } else { 0u16 }),
         bold: st.bold || base.bold,
         dim: st.dim || base.dim,
         italic: st.italic || base.italic,
         underline: st.underline || base.underline,
         reverse: st.reverse || base.reverse,
+        strike: st.strike || base.strike,
     }
 }
 
@@ -86,18 +92,36 @@ priv fn apply_sgr_params(mut st: AnsiStyle, params: [u8]) {
         return
     }
     let nums = Vec.with_capacity<u32>(8u64)
+    let sub_codes = Vec.with_capacity<i32>(8u64)
     let i = 0u64
     let n = params.len()
     while i <= n {
         let val = 0u32
-        while i < n && params[i] != ';' {
+        while i < n && params[i] != ';' && params[i] != ':' {
             let b = params[i]
             if b >= '0' && b <= '9' {
                 val = val * 10u32 + (b - '0').to_u32()
             }
             i += 1u64
         }
+        let sub: i32 = -1i32
+        if i < n && params[i] == ':' {
+            i += 1u64
+            let sv = 0u32
+            while i < n && params[i] != ';' && params[i] != ':' {
+                let b = params[i]
+                if b >= '0' && b <= '9' {
+                    sv = sv * 10u32 + (b - '0').to_u32()
+                }
+                i += 1u64
+            }
+            sub = sv.to_i32()
+            while i < n && params[i] != ';' {
+                i += 1u64
+            }
+        }
         nums.push(val)
+        sub_codes.push(sub)
         if i == n { break }
         i += 1u64
     }
@@ -105,6 +129,7 @@ priv fn apply_sgr_params(mut st: AnsiStyle, params: [u8]) {
     let pn = nums.len()
     while p < pn {
         let code = nums[p]
+        let sub = sub_codes[p]
         if code == 0u32 {
             st = AnsiStyle {}
         } else if code == 1u32 {
@@ -114,9 +139,24 @@ priv fn apply_sgr_params(mut st: AnsiStyle, params: [u8]) {
         } else if code == 3u32 {
             st.italic = true
         } else if code == 4u32 {
-            st.underline = true
+            if sub == 0i32 {
+                st.underline = false
+                st.undercurl = false
+            } else if sub == 3i32 {
+                st.underline = false
+                st.undercurl = true
+            } else {
+                // 4, 4:1 (single), 4:2 (double), 4:4 (dotted), 4:5 (dashed)
+                st.underline = true
+                st.undercurl = false
+            }
         } else if code == 7u32 {
             st.reverse = true
+        } else if code == 9u32 {
+            st.strike = true
+        } else if code == 21u32 {
+            st.underline = true
+            st.undercurl = false
         } else if code == 22u32 {
             st.bold = false
             st.dim = false
@@ -124,8 +164,11 @@ priv fn apply_sgr_params(mut st: AnsiStyle, params: [u8]) {
             st.italic = false
         } else if code == 24u32 {
             st.underline = false
+            st.undercurl = false
         } else if code == 27u32 {
             st.reverse = false
+        } else if code == 29u32 {
+            st.strike = false
         } else if code >= 30u32 && code <= 37u32 {
             st.fg = .Some(ansi_base_color((code - 30u32).to_u8()))
         } else if code == 39u32 {

@@ -120,12 +120,10 @@ pub fn handle_top_menu_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
 }
 
 /// Renders the redesigned top bar:
-/// `[◧] [Menu ▾] <MRU buffer tabs...> [...] [lang] N [◨]`
+/// `[◧] [Menu ▾] <MRU buffer tabs...> [...] [◨]`
 pub fn draw_top_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16) {
     let mru = s.mru_buffer_indices()
     let n = mru.len()
-    let active_lang = s.buffers[s.active].major_mode.display_name()
-    let right_info = "[${active_lang}] ${n}"
     let left_btn_bg = if s.left_panel_open { th.selected } else { th.raised }
     let left_btn_fg = if s.left_panel_open { th.title.foreground } else { th.quiet.foreground }
     let menu_open = s.overlay is .TopMenu
@@ -136,8 +134,7 @@ pub fn draw_top_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16
 
     // Estimate horizontal budget for MRU tabs so remaining buffers collapse to `...`.
     let fixed_left = 12u64 // `◧` (3) + ` Menu ▾ ` (8) + gap (1)
-    let info_w = if vw >= 52u16 { ui.tokens.str_width_with(right_info, s.width_method) + 1u64 } else { 0u64 }
-    let fixed_right = 4u64 + info_w // gap + `◨` (3) + info
+    let fixed_right = 4u64 // gap + `◨` (3)
     let total_vw = vw.to_u64()
     let avail = if total_vw > fixed_left + fixed_right { total_vw - fixed_left - fixed_right } else { 0u64 }
 
@@ -191,9 +188,6 @@ pub fn draw_top_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16
             }
         }
         v.spacer(.Fill, .fixed(1u16))
-        if vw >= 52u16 {
-            v.text(right_info, foreground: th.faint.foreground)
-        }
         v.box_keyed("btn_right_panel", background: right_btn_bg, hover_background: th.selected, padding: .x(1u8)) { mut v =>
             v.on_click(Msg.ToggleRightPanel)
             v.text("◨", foreground: right_btn_fg, bold: s.right_panel_open)

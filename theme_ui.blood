@@ -908,7 +908,7 @@ pub fn draw_select_theme_modal(s: EditorState, mut v: tui.View<Msg>, th: tui.The
                 }
                 v.box_keyed("btn_install", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
                     v.on_click(Msg.OpenInstallTheme)
-                    v.text("i Install VS Code", foreground: th.warn.foreground)
+                    v.text("i Download", foreground: th.warn.foreground)
                 }
                 if is_custom_theme_index(sel) {
                     v.box_keyed("btn_delete", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>

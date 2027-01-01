@@ -3256,7 +3256,7 @@ test "VS Code theme JSONC parser, Open VSX search parser, and install-theme loca
         assert s.execute_command(.InstallTheme) is .Redraw
         assert s.overlay is .InstallTheme
         draw_and_audit(mut app, mut s, "install-theme")
-        assert app.contains("Install VS Code Theme")
+        assert app.contains("Download VS Code Theme")
         assert app.contains("Dracula Official")
 
         s.prompt_input.set_text("/home/u/themes/drac.jsonc")

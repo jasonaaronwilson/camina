@@ -52,7 +52,7 @@ priv fn top_menu_items(group: u64) -> Vec<TopMenuItem> {
         2u64 => {
             out.push(TopMenuItem { label: "Select Theme...", shortcut: "", cmd: .SelectTheme })
             out.push(TopMenuItem { label: "Customize Theme...", shortcut: "", cmd: .CustomizeTheme })
-            out.push(TopMenuItem { label: "Install VS Code Theme...", shortcut: "", cmd: .InstallTheme })
+            out.push(TopMenuItem { label: "Download VS Code Theme...", shortcut: "", cmd: .InstallTheme })
             out.push(TopMenuItem { label: "Line Numbers", shortcut: "", cmd: .ToggleLineNumbers })
             out.push(TopMenuItem { label: "Highlight Line", shortcut: "", cmd: .HlLineMode })
             out.push(TopMenuItem { label: "Split Below", shortcut: "C-x 2", cmd: .SplitWindowBelow })

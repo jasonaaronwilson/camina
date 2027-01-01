@@ -983,7 +983,7 @@ pub fn draw_install_theme_modal(mut s: EditorState, mut v: tui.View<Msg>, th: tu
         trap_focus: true,
     ) { mut v =>
         v.on_backdrop_click(Msg.DismissOverlay)
-        v.text("Install VS Code Theme (Open VSX or local .json/.vsix)", foreground: th.title.foreground, bold: true)
+        v.text("Download VS Code Theme (Open VSX or local .json/.vsix)", foreground: th.title.foreground, bold: true)
         v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
             v.text("> ", foreground: th.accent.foreground, bold: true)
             tui.text_input_themed(mut v, "vsx_query_input", mut s.prompt_input, "Search Open VSX (e.g. dracula) or /path/theme.json...", .{ width: .Fill, background: th.overlay })

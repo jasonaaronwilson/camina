@@ -5380,13 +5380,17 @@ test "describe-bindings and apropos open help buffers and reflect custom binding
         assert command_from_name("apropos") is .Some(.Apropos)
         assert command_from_name("apropos-command") is .Some(.Apropos)
 
-        // Apply a custom binding and verify describe-bindings reflects it
+        // Apply a custom binding and verify describe-bindings reflects it + major/minor modes
+        s.buffers[s.active].set_major_mode(.Markdown)
+        s.buffers[s.active].local_mode_overrides.auto_fill = .Some(true)
         let _ = apply_config_json(mut s, "{\"keybindings\":{\"F6\":\"save-buffer\"}}")
         let _ = s.execute_command(.DescribeBindings)
         assert s.buffers[s.active].name == "*Help*"
         assert s.buffers[s.active].is_ansi
         let help_txt = buffer_text_str(mut s.buffers[s.active])
         assert std.text.contains(help_txt, "=== Key Bindings ===")
+        assert std.text.contains(help_txt, "Major mode:  Markdown")
+        assert std.text.contains(help_txt, "auto-fill-mode")
         assert std.text.contains(help_txt, "C-x C-f")
         assert std.text.contains(help_txt, "find-file")
         assert std.text.contains(help_txt, "Custom Bindings")

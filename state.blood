@@ -3634,12 +3634,43 @@ pub fn EditorState.open_apropos_prompt(mut s: EditorState) {
     s.prompt_input.clear()
 }
 
+priv fn push_minor_mode(mut list: str, name: str) {
+    if list.len() > 0u64 {
+        list.push(", ")
+    }
+    list.push(name)
+}
+
 /// Shows active key bindings (including custom bindings) in `*Help*`.
 priv fn describe_bindings_buffer(mut s: EditorState) {
+    let buf_name = s.buffers[s.active].name.clone()
+    let major_name = s.buffers[s.active].major_mode.display_name()
+    let eff = s.effective_settings_for(s.active)
+    let is_hexl = s.buffers[s.active].kind is .Hexl
+    let is_narrowed = s.buffers[s.active].is_narrowed
+    let minor_modes = std.text.with_capacity(64u64)
+    if is_hexl { push_minor_mode(mut minor_modes, "hexl-mode") }
+    if s.iedit.active { push_minor_mode(mut minor_modes, "iedit-mode") }
+    if is_narrowed { push_minor_mode(mut minor_modes, "narrow") }
+    if eff.auto_fill { push_minor_mode(mut minor_modes, "auto-fill-mode") }
+    if eff.truncate_lines { push_minor_mode(mut minor_modes, "truncate-lines") }
+    if eff.hl_line { push_minor_mode(mut minor_modes, "hl-line-mode") }
+    if eff.line_numbers { push_minor_mode(mut minor_modes, "line-numbers") }
+    if eff.highlight_trailing_ws { push_minor_mode(mut minor_modes, "trailing-ws") }
+
     let header = "=== Key Bindings ==="
     let hdr_len = header.len()
     let out = std.text.with_capacity(2048u64)
     out.push(header)
+    out.push("\n\n")
+    out.push("Buffer:      ${buf_name}\n")
+    out.push("Major mode:  ${major_name}\n")
+    out.push("Minor modes: ")
+    if minor_modes.len() > 0u64 {
+        out.push(minor_modes)
+    } else {
+        out.push("(none)")
+    }
     out.push("\n\n")
 
     push_padded_col(mut out, "Key", 14u64)

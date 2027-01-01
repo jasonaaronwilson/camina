@@ -307,6 +307,9 @@ pub fn apply_cli_options(mut s: EditorState, opts: CliOptions, default_cfg_path:
         cfg_warn = s.load_config()
     }
 
+    if !opts.no_init_file {
+        s.load_personal_dict()
+    }
     if opts.theme is .Some(tname) {
         let _ = apply_theme_preset(tname, mut s.theme_mode, mut s.theme_overrides)
     }

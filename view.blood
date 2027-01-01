@@ -2145,6 +2145,7 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
             .ExtCmdEdit => draw_ext_cmd_edit_modal(mut s, mut v, th, vw, vh),
             .TopMenu => draw_top_menu_overlay(s, mut v, th),
             .HunkMenu { line } => draw_hunk_menu_overlay(mut s, mut v, th, vw, vh, line),
+            .SpellPrompt { is_buffer } => draw_spell_modal(s, mut v, th, vw, vh, is_buffer),
             .WriteFile | .GotoLine | .SetTabWidthPrompt | .SetFillColumnPrompt | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .RenameBuffer | .NewThemePrompt | .ISearch { .. } | .PasswordPrompt { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
             .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmSaveThemeOnQuit | .ConfirmMakeDir | .ConfirmRestoreFile | .AvyJump | .RegisterKey { .. } | .BrowseKillRing => (),
         }
@@ -2221,6 +2222,64 @@ priv fn draw_hunk_menu_overlay(mut s: EditorState, mut v: tui.View<Msg>, th: tui
             }
             v.spacer(.Fill, .fixed(1u16))
             v.text("Click version or 1-${vcount}", foreground: th.faint.foreground)
+        }
+    }
+}
+
+priv fn draw_spell_modal(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16, is_buffer: bool) {
+    let modal_w: u16 = std.num.min<u16>(56u16, if vw > 4u16 { vw - 4u16 } else { vw })
+    let title = if is_buffer { "Spell Check Buffer" } else { "Spell Check Word" }
+    v.overlay(
+        "spell_modal",
+        width: .fixed(modal_w),
+        height: .Hug,
+        anchor: .TopCenter,
+        offset_y: if vh > 8u16 { 2i16 } else { 0i16 },
+        background: th.overlay,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .x(1u8),
+        backdrop: true,
+        trap_focus: true,
+    ) { mut v =>
+        v.on_backdrop_click(Msg.DismissOverlay)
+        v.text(title, foreground: th.title.foreground, bold: true)
+        v.text_untrusted("Unknown: \"${s.spell_word}\"", foreground: th.danger.foreground, bold: true)
+        v.divider(foreground: th.border, border: .Single)
+        if s.spell_suggestions.len() == 0u64 {
+            v.text("(no suggestions found)", foreground: th.faint.foreground, italic: true)
+        } else {
+            for i in 0u64..s.spell_suggestions.len() {
+                let sug = s.spell_suggestions[i]
+                v.indexed(i) { mut v =>
+                    v.row_keyed("spell_sug", width: .Fill, height: .fixed(1u16), background: th.overlay, hover_background: th.selected, gap: 1u8) { mut v =>
+                        v.on_click(Msg.ApplySpellSuggestion { idx: i })
+                        v.text("${i + 1u64}", foreground: th.accent.foreground, bold: true)
+                        v.text_untrusted(sug, foreground: th.text.foreground)
+                    }
+                }
+            }
+        }
+        v.divider(foreground: th.border, border: .Single)
+        v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+            v.box_keyed("btn_spell_ignore", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.SpellIgnore)
+                v.text("i Ignore", foreground: th.warn.foreground)
+            }
+            v.box_keyed("btn_spell_add", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.SpellAddPersonal)
+                v.text("a Add", foreground: th.ok.foreground)
+            }
+            if is_buffer {
+                v.box_keyed("btn_spell_skip", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                    v.on_click(Msg.SpellSkip)
+                    v.text("Space Skip", foreground: th.quiet.foreground)
+                }
+            }
+            v.box_keyed("btn_spell_close", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.DismissOverlay)
+                v.text("Esc Close", foreground: th.faint.foreground)
+            }
         }
     }
 }

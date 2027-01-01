@@ -4695,6 +4695,62 @@ test "live diff marks update on unsaved edits and revert-hunk reverts only the h
     }
 }
 
+test "built-in SCOWL spell checker supports ispell-word and ispell-buffer" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        assert command_from_name("ispell-word") is .Some(.IspellWord)
+        assert command_from_name("ispell-buffer") is .Some(.IspellBuffer)
+
+        let empty_ign = Vec.new<str>()
+        assert spell_check_word("hello", empty_ign)
+        assert spell_check_word("Camina", empty_ign) == false
+        assert !spell_check_word("teh", empty_ign)
+
+        let sugs = spell_suggest("teh", 5u64)
+        assert sugs.len() > 0u64
+        let found_the = for i in 0u64..sugs.len() {
+            if sugs[i] == "the" { break true }
+        } else { false }
+        assert found_the
+
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        s.buffers[s.active] = Buffer.new(1u64, "prose.txt", .None, "hello teh world\n")
+        let _ = s.execute_command(.IspellBuffer)
+        assert s.overlay is .SpellPrompt { is_buffer: true }
+        assert s.spell_word == "teh"
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "spell-modal")
+        assert app.contains("Spell Check Buffer")
+        assert app.contains("teh")
+        // Ignore "teh" -> completes buffer check cleanly
+        let _ = press_key(mut s, 'i', 0u8)
+        assert s.overlay is .None
+        assert s.status_msg == "Spell check complete"
+
+        // Personal dictionary persists acronyms across sessions (~/.camina.dict)
+        std.sys.Fs.make_dir_all("/home/u")?
+        s.set_home_dir(.Some("/home/u"))
+        s.buffers[s.active] = Buffer.new(2u64, "notes.txt", .None, "CRISPR works\n")
+        s.buffers[s.active].caret = 0u64
+        let _ = s.execute_command(.IspellWord)
+        assert s.overlay is .SpellPrompt { is_buffer: false }
+        assert s.spell_word == "CRISPR"
+        let _ = press_key(mut s, 'a', 0u8)
+        assert s.overlay is .None
+        assert std.sys.Fs.read_text("/home/u/.camina.dict")? == "crispr\n"
+
+        let s2 = EditorState.new()
+        s2.set_home_dir(.Some("/home/u"))
+        s2.load_personal_dict()
+        s2.buffers[s2.active] = Buffer.new(1u64, "notes2.txt", .None, "CRISPR works\n")
+        s2.buffers[s2.active].caret = 0u64
+        let _ = s2.execute_command(.IspellWord)
+        assert s2.overlay is .None
+        assert s2.status_msg == "CRISPR is correct"
+    }
+}
+
 test "edge timeline shows Multi (±) marker when HEAD, disk, and current diverge and restores each" {
     provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         let s = EditorState.new()

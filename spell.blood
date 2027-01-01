@@ -1,0 +1,284 @@
+/// Built-in English spell checker backed by the front-coded SCOWL dictionary in `spell_dict.blood`.
+namespace camina
+
+priv const SPELL_LCP_BASE: u8 = 38u8 // '&'
+
+priv fn is_spell_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn to_lower_ascii_word(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.text.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        let b = bs[i]
+        if b >= 'A' && b <= 'Z' {
+            let lb: u8 = b + 32u8
+            let tmp = [lb]
+            out.push(std.text.from_utf8_lossy(tmp))
+        } else {
+            out.push(s[i..i + 1u64])
+        }
+    }
+    out
+}
+
+priv fn apply_word_case(orig: str, repl_lower: str) -> str {
+    let obs: [u8] = orig
+    if obs.len() == 0u64 { return repl_lower.clone() }
+    let first_upper = obs[0] >= 'A' && obs[0] <= 'Z'
+    let all_upper = first_upper
+    for i in 1u64..obs.len() {
+        if obs[i] >= 'a' && obs[i] <= 'z' {
+            all_upper = false
+            break
+        }
+    }
+    if all_upper && obs.len() > 1u64 {
+        let rbs: [u8] = repl_lower
+        let out = std.text.with_capacity(rbs.len())
+        for i in 0u64..rbs.len() {
+            let b = rbs[i]
+            if b >= 'a' && b <= 'z' {
+                let ub: u8 = b - 32u8
+                let tmp = [ub]
+                out.push(std.text.from_utf8_lossy(tmp))
+            } else {
+                out.push(repl_lower[i..i + 1u64])
+            }
+        }
+        return out
+    }
+    if first_upper {
+        let rbs: [u8] = repl_lower
+        if rbs.len() == 0u64 { return repl_lower.clone() }
+        let out = std.text.with_capacity(rbs.len())
+        let b0 = rbs[0]
+        if b0 >= 'a' && b0 <= 'z' {
+            let ub: u8 = b0 - 32u8
+            let tmp = [ub]
+            out.push(std.text.from_utf8_lossy(tmp))
+        } else {
+            out.push(repl_lower[0u64..1u64])
+        }
+        if rbs.len() > 1u64 {
+            out.push(repl_lower[1u64..rbs.len()])
+        }
+        return out
+    }
+    repl_lower.clone()
+}
+
+priv fn bytes_eq_slice(a: [u8], alen: u64, b: [u8]) -> bool {
+    if alen != b.len() { return false }
+    for i in 0u64..alen {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Returns negative if `a[0..alen] < b`, 0 if equal, positive if `a[0..alen] > b`.
+priv fn bytes_cmp_slice(a: [u8], alen: u64, b: [u8]) -> i32 {
+    let lim = std.num.min<u64>(alen, b.len())
+    for i in 0u64..lim {
+        if a[i] < b[i] { return -1i32 }
+        if a[i] > b[i] { return 1i32 }
+    }
+    if alen < b.len() { -1i32 } else if alen > b.len() { 1i32 } else { 0i32 }
+}
+
+priv fn is_word_in_list(lower: str, list: Vec<str>) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == lower { return true }
+    }
+    false
+}
+
+/// Returns whether `raw_word` is spelled correctly according to the embedded SCOWL dictionary
+/// (plus optional session-ignored words).
+pub fn spell_check_word(raw_word: str, ignored: Vec<str>) -> bool {
+    if raw_word.len() <= 1u64 { return true }
+    let lower = to_lower_ascii_word(raw_word)
+    if is_word_in_list(lower, ignored) { return true }
+    let target: [u8] = lower
+    let data: [u8] = SPELL_DICT_DATA
+    let n = data.len()
+    let cur = Vec.filled<u8>(64u64, 0u8)
+    let cur_len = 0u64
+    let pos = 0u64
+    while pos < n {
+        let lcp = (data[pos] - SPELL_LCP_BASE).to_u64()
+        pos += 1u64
+        cur_len = if lcp < cur.len() { lcp } else { cur.len() }
+        while pos < n && data[pos] >= 'a' {
+            if cur_len < cur.len() {
+                cur[cur_len] = data[pos]
+                cur_len += 1u64
+            }
+            pos += 1u64
+        }
+        let cmp = bytes_cmp_slice(cur, cur_len, target)
+        if cmp == 0i32 { return true }
+        if cmp > 0i32 { return false }
+    }
+    false
+}
+
+/// Fast Damerau-Levenshtein distance capped at `max_dist = 2` (returns 3 if farther).
+priv fn damerau_dist_le2(a: [u8], alen: u64, b: [u8]) -> u8 {
+    let blen = b.len()
+    let diff = if alen > blen { alen - blen } else { blen - alen }
+    if diff > 2u64 { return 3u8 }
+    if alen == 0u64 { return blen.to_u8() }
+    if blen == 0u64 { return alen.to_u8() }
+    if alen > 32u64 || blen > 32u64 { return 3u8 }
+
+    // Banded/small matrix: (alen + 1) x (blen + 1)
+    let cols = blen + 1u64
+    let dp = Vec.filled<u8>((alen + 1u64) * cols, 0u8)
+    for i in 0u64..=alen { dp[i * cols] = i.to_u8() }
+    for j in 0u64..=blen { dp[j] = j.to_u8() }
+    for i in 1u64..=alen {
+        let row_min: u8 = 3u8
+        for j in 1u64..=blen {
+            let cost: u8 = if a[i - 1u64] == b[j - 1u64] { 0u8 } else { 1u8 }
+            let del = dp[(i - 1u64) * cols + j] + 1u8
+            let ins = dp[i * cols + (j - 1u64)] + 1u8
+            let sub = dp[(i - 1u64) * cols + (j - 1u64)] + cost
+            let best = if del < ins { del } else { ins }
+            if sub < best { best = sub }
+            if i > 1u64 && j > 1u64 && a[i - 1u64] == b[j - 2u64] && a[i - 2u64] == b[j - 1u64] {
+                let tr = dp[(i - 2u64) * cols + (j - 2u64)] + 1u8
+                if tr < best { best = tr }
+            }
+            dp[i * cols + j] = best
+            if best < row_min { row_min = best }
+        }
+        if row_min > 2u8 { return 3u8 }
+    }
+    dp[alen * cols + blen]
+}
+
+/// Generates up to `max_results` spelling suggestions for `raw_word` (edit distance 1 first, then 2).
+pub fn spell_suggest(raw_word: str, max_results: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if max_results == 0u64 || raw_word.len() == 0u64 { return out }
+    let lower = to_lower_ascii_word(raw_word)
+    let target: [u8] = lower
+    let tlen = target.len()
+    let data: [u8] = SPELL_DICT_DATA
+    let n = data.len()
+    let cur = Vec.filled<u8>(64u64, 0u8)
+    let cur_len = 0u64
+    let pos = 0u64
+
+    let dist1_trans = Vec.new<str>()
+    let dist1_same = Vec.new<str>()
+    let dist1_other = Vec.new<str>()
+    let dist2 = Vec.new<str>()
+    while pos < n {
+        let lcp = (data[pos] - SPELL_LCP_BASE).to_u64()
+        pos += 1u64
+        cur_len = if lcp < cur.len() { lcp } else { cur.len() }
+        while pos < n && data[pos] >= 'a' {
+            if cur_len < cur.len() {
+                cur[cur_len] = data[pos]
+                cur_len += 1u64
+            }
+            pos += 1u64
+        }
+        // Quick length filter before computing edit distance.
+        let ldiff = if cur_len > tlen { cur_len - tlen } else { tlen - cur_len }
+        if ldiff > 2u64 { continue }
+        if cur_len > 0u64 && tlen > 0u64 && cur[0] != target[0] && ldiff > 1u64 { continue }
+        let d = damerau_dist_le2(cur, cur_len, target)
+        if d == 1u8 {
+            if cur_len == tlen {
+                // Count mismatched positions: 2 means a single adjacent transposition (e.g. "teh" -> "the").
+                let mism = 0u64
+                for mi in 0u64..cur_len {
+                    if cur[mi] != target[mi] { mism += 1u64 }
+                }
+                if mism == 2u64 && dist1_trans.len() < max_results {
+                    let s = std.text.from_utf8_lossy(cur[0u64..cur_len])
+                    dist1_trans.push(apply_word_case(raw_word, s))
+                } else if dist1_same.len() < max_results {
+                    let s = std.text.from_utf8_lossy(cur[0u64..cur_len])
+                    dist1_same.push(apply_word_case(raw_word, s))
+                }
+            } else if dist1_other.len() < max_results {
+                let s = std.text.from_utf8_lossy(cur[0u64..cur_len])
+                dist1_other.push(apply_word_case(raw_word, s))
+            }
+        } else if d == 2u8 && dist2.len() < max_results {
+            let s = std.text.from_utf8_lossy(cur[0u64..cur_len])
+            dist2.push(apply_word_case(raw_word, s))
+        }
+    }
+    for i in 0u64..dist1_trans.len() {
+        if out.len() >= max_results { return out }
+        out.push(dist1_trans[i].clone())
+    }
+    for i in 0u64..dist1_same.len() {
+        if out.len() >= max_results { return out }
+        out.push(dist1_same[i].clone())
+    }
+    for i in 0u64..dist1_other.len() {
+        if out.len() >= max_results { return out }
+        out.push(dist1_other[i].clone())
+    }
+    for i in 0u64..dist2.len() {
+        if out.len() >= max_results { return out }
+        out.push(dist2[i].clone())
+    }
+    out
+}
+
+/// Finds the byte bounds `(start, end)` of the ASCII alphabetic word containing `offset`.
+pub fn find_word_bounds_at(text: str, offset: u64) -> Option<(u64, u64)> {
+    let bs: [u8] = text
+    let n = bs.len()
+    if n == 0u64 { return .None }
+    let p = if offset >= n { n - 1u64 } else { offset }
+    if !is_spell_alpha(bs[p]) {
+        if offset > 0u64 && is_spell_alpha(bs[offset - 1u64]) {
+            p = offset - 1u64
+        } else {
+            return .None
+        }
+    }
+    let lo = p
+    while lo > 0u64 && is_spell_alpha(bs[lo - 1u64]) {
+        lo -= 1u64
+    }
+    let hi = p + 1u64
+    while hi < n && is_spell_alpha(bs[hi]) {
+        hi += 1u64
+    }
+    .Some((lo, hi))
+}
+
+/// Finds the next misspelled word `(start, end)` starting at or after `start_off`.
+pub fn find_next_misspelled(text: str, start_off: u64, ignored: Vec<str>) -> Option<(u64, u64)> {
+    let bs: [u8] = text
+    let n = bs.len()
+    let pos = start_off
+    while pos < n {
+        while pos < n && !is_spell_alpha(bs[pos]) {
+            pos += 1u64
+        }
+        if pos >= n { break }
+        let lo = pos
+        while pos < n && is_spell_alpha(bs[pos]) {
+            pos += 1u64
+        }
+        let hi = pos
+        if hi - lo >= 2u64 {
+            let w = text[lo..hi]
+            if !spell_check_word(w, ignored) {
+                return .Some((lo, hi))
+            }
+        }
+    }
+    .None
+}

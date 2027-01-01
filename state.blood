@@ -44,6 +44,10 @@ pub enum Msg {
     PrevEdge,
     NextEdge,
     GitStatusClick { line: u64 },
+    ApplySpellSuggestion { idx: u64 },
+    SpellIgnore,
+    SpellAddPersonal,
+    SpellSkip,
 }
 
 /// Active Emacs key prefix state.
@@ -94,6 +98,7 @@ pub enum OverlayKind {
     PasswordPrompt { buf_id: u64 },
     HunkMenu { line: u64 },
     ConfirmRestoreFile,
+    SpellPrompt { is_buffer: bool },
 }
 
 /// One recorded keyboard event inside an Emacs-style keyboard macro.
@@ -209,6 +214,13 @@ pub struct EditorState {
     pub bell_msg_ticks: u8 = 0u8,
     pub git_status_cwd: str = "",
     pub pending_restore_path: str = "",
+    pub spell_word: str = "",
+    pub spell_start: u64 = 0u64,
+    pub spell_end: u64 = 0u64,
+    pub spell_suggestions: Vec<str> = [],
+    pub spell_ignored: Vec<str> = [],
+    pub personal_dict: Vec<str> = [],
+    pub personal_dict_path: Option<str> = .None,
     pub active_theme_name: str = "dark",
     pub custom_themes: Vec<CustomThemeEntry> = [],
     pub theme_saved_name: str = "dark",
@@ -618,6 +630,64 @@ pub fn EditorState.set_status(mut s: EditorState, move msg: str, is_err: bool) {
     s.status_is_err = is_err
 }
 
+/// Loads saved words from the personal dictionary file (`~/.camina.dict`) into `personal_dict` and `spell_ignored`.
+pub fn EditorState.load_personal_dict(mut s: EditorState) needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.personal_dict_path {
+        .Some(p) => .Some(p.clone()),
+        .None => match s.home_dir {
+            .Some(h) => .Some(std.path.normalize("${h}/.camina.dict")),
+            .None => .None,
+        },
+    }
+    let .Some(path) = move p_opt else { return }
+    s.personal_dict_path = .Some(path.clone())
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return,
+        std.Malformed { .. } => return,
+    }
+    let bs: [u8] = text
+    let n = bs.len()
+    let pos = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(bs, pos, n, '\n')
+        let w = to_lower_ascii_word(text[pos..nl].trim())
+        if w.len() > 0u64 {
+            if !is_word_in_list(w, s.personal_dict) {
+                s.personal_dict.push(w.clone())
+            }
+            if !is_word_in_list(w, s.spell_ignored) {
+                s.spell_ignored.push(w)
+            }
+        }
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+}
+
+priv fn save_personal_dict(s: EditorState) -> bool needs { std.sys.Fs } {
+    let p_opt: Option<str> = match s.personal_dict_path {
+        .Some(p) => .Some(p.clone()),
+        .None => match s.home_dir {
+            .Some(h) => .Some(std.path.normalize("${h}/.camina.dict")),
+            .None => .None,
+        },
+    }
+    let .Some(path) = move p_opt else { return false }
+    let out = std.text.with_capacity(s.personal_dict.len() * 12u64)
+    for i in 0u64..s.personal_dict.len() {
+        out.push(s.personal_dict[i])
+        out.push("\n")
+    }
+    try {
+        std.sys.write_text(path, out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
 /// Stores normalized `$HOME` for shortening file paths in the modeline.
 pub fn EditorState.set_home_dir(mut s: EditorState, home: Option<str>) {
     s.home_dir = match home {
@@ -626,6 +696,9 @@ pub fn EditorState.set_home_dir(mut s: EditorState, home: Option<str>) {
             if t.len() == 0u64 { .None } else { .Some(std.path.normalize(t)) }
         },
         .None => .None,
+    }
+    if s.home_dir is .Some(h) && (s.personal_dict_path is .None) {
+        s.personal_dict_path = .Some(std.path.normalize("${h}/.camina.dict"))
     }
 }
 
@@ -3509,6 +3582,25 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             }
             .Redraw
         },
+        .IspellWord => {
+            let txt = s.buffers[s.active].text_view()
+            match find_word_bounds_at(txt, s.buffers[s.active].caret) {
+                .Some((lo, hi)) => {
+                    let w = txt[lo..hi].clone()
+                    if spell_check_word(w, s.spell_ignored) {
+                        s.set_status("${w} is correct", false)
+                    } else {
+                        open_spell_for_range(mut s, lo, hi, false)
+                    }
+                },
+                .None => ring_visual_bell(mut s, "No word at point"),
+            }
+            .Redraw
+        },
+        .IspellBuffer => {
+            advance_spell_buffer(mut s, 0u64)
+            .Redraw
+        },
     }
 }
 
@@ -4210,7 +4302,57 @@ priv fn handle_password_prompt_key(mut s: EditorState, buf_id: u64, code: u32, k
     .Redraw
 }
 
+priv fn open_spell_for_range(mut s: EditorState, lo: u64, hi: u64, is_buffer: bool) {
+    let txt = s.buffers[s.active].text_view()
+    if hi > txt.len() || lo >= hi { return }
+    let w = txt[lo..hi].clone()
+    s.spell_word = w.clone()
+    s.spell_start = lo
+    s.spell_end = hi
+    s.spell_suggestions = spell_suggest(w, 9u64)
+    s.buffers[s.active].caret = lo
+    s.buffers[s.active].mark = .Some(hi)
+    let (ew, eh) = s.editor_dims()
+    s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+    s.overlay = .SpellPrompt { is_buffer }
+}
+
+priv fn advance_spell_buffer(mut s: EditorState, from_off: u64) {
+    let txt = s.buffers[s.active].text_view()
+    match find_next_misspelled(txt, from_off, s.spell_ignored) {
+        .Some((lo, hi)) => open_spell_for_range(mut s, lo, hi, true),
+        .None => {
+            if s.overlay is .SpellPrompt { .. } {
+                close_overlay(mut s)
+            }
+            s.buffers[s.active].mark = .None
+            s.set_status("Spell check complete", false)
+        },
+    }
+}
+
 priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
+    if s.overlay is .SpellPrompt { is_buffer } {
+        if code == terminal.KEY_ESCAPE || is_ctrl(code, key, mods, 'g') || (mods == 0u8 && (code == 'q' || code == 'Q')) {
+            close_overlay(mut s)
+            s.buffers[s.active].mark = .None
+            return .Redraw
+        }
+        if mods == 0u8 && (code == 'i' || code == 'I') {
+            return s.handle_msg(Msg.SpellIgnore)
+        }
+        if mods == 0u8 && (code == 'a' || code == 'A') {
+            return s.handle_msg(Msg.SpellAddPersonal)
+        }
+        if mods == 0u8 && (code == ' ' || code == 's' || code == 'S') {
+            return if is_buffer { s.handle_msg(Msg.SpellSkip) } else { close_overlay(mut s); .Redraw }
+        }
+        if mods == 0u8 && code >= '1' && code <= '9' {
+            let idx = (code - '1').to_u64()
+            return s.handle_msg(Msg.ApplySpellSuggestion { idx })
+        }
+        return .Redraw
+    }
     if s.overlay is .PasswordPrompt { buf_id } {
         return handle_password_prompt_key(mut s, buf_id, code, key, mods)
     }
@@ -4622,7 +4764,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
         .ExtCmdList => return handle_ext_cmd_list_key(mut s, code, key, mods),
         .ExtCmdEdit => return handle_ext_cmd_edit_key(mut s, code, key, mods),
         .TopMenu => return handle_top_menu_key(mut s, code, key, mods),
-        .None | .AvyJump | .RegisterKey { .. } | .BrowseKillRing | .PasswordPrompt { .. } | .HunkMenu { .. } => .Redraw,
+        .None | .AvyJump | .RegisterKey { .. } | .BrowseKillRing | .PasswordPrompt { .. } | .HunkMenu { .. } | .SpellPrompt { .. } => .Redraw,
     }
 }
 
@@ -5946,6 +6088,73 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
                     }
                 }
             }
+            .Redraw
+        },
+        .ApplySpellSuggestion { idx } => {
+            let is_buf = s.overlay is .SpellPrompt { is_buffer: true }
+            if idx < s.spell_suggestions.len() {
+                let repl = s.spell_suggestions[idx].clone()
+                let lo = s.spell_start
+                let hi = s.spell_end
+                let next_off = lo + repl.len()
+                let _ = s.buffers[s.active].replace_range(lo, hi, repl.clone())
+                s.buffers[s.active].mark = .None
+                sync_other_pane_after_edit(mut s)
+                s.set_status("Replaced ${s.spell_word} -> ${repl}", false)
+                if is_buf {
+                    advance_spell_buffer(mut s, next_off)
+                } else {
+                    close_overlay(mut s)
+                }
+            }
+            .Redraw
+        },
+        .SpellIgnore => {
+            let is_buf = s.overlay is .SpellPrompt { is_buffer: true }
+            let low = to_lower_ascii_word(s.spell_word)
+            if low.len() > 0u64 && !is_word_in_list(low, s.spell_ignored) {
+                s.spell_ignored.push(low)
+            }
+            s.buffers[s.active].mark = .None
+            let next_off = s.spell_end
+            if is_buf {
+                advance_spell_buffer(mut s, next_off)
+            } else {
+                close_overlay(mut s)
+                s.set_status("Ignored ${s.spell_word}", false)
+            }
+            .Redraw
+        },
+        .SpellAddPersonal => {
+            let is_buf = s.overlay is .SpellPrompt { is_buffer: true }
+            let low = to_lower_ascii_word(s.spell_word)
+            if low.len() > 0u64 {
+                if !is_word_in_list(low, s.personal_dict) {
+                    s.personal_dict.push(low.clone())
+                }
+                if !is_word_in_list(low, s.spell_ignored) {
+                    s.spell_ignored.push(low)
+                }
+            }
+            let saved = save_personal_dict(s)
+            s.buffers[s.active].mark = .None
+            let next_off = s.spell_end
+            if is_buf {
+                advance_spell_buffer(mut s, next_off)
+            } else {
+                close_overlay(mut s)
+                if saved {
+                    s.set_status("Added ${s.spell_word} to personal dictionary", false)
+                } else {
+                    s.set_status("Added ${s.spell_word} (session only — save failed)", true)
+                }
+            }
+            .Redraw
+        },
+        .SpellSkip => {
+            let next_off = s.spell_end
+            s.buffers[s.active].mark = .None
+            advance_spell_buffer(mut s, next_off)
             .Redraw
         },
         .ToggleRightPanel => { s.right_panel_open = !s.right_panel_open; .Redraw },

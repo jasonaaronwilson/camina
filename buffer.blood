@@ -1453,6 +1453,11 @@ priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bo
     true
 }
 
+/// Replaces byte range `[lo..hi)` with `text` (undoable via `undo_tree`).
+pub fn Buffer.replace_range(mut b: Buffer, lo: u64, hi: u64, move text: str) -> bool {
+    apply_replace(mut b, lo, hi, move text)
+}
+
 /// Inserts UTF-8 `text` at the current caret.
 pub fn Buffer.insert_text(mut b: Buffer, text: str) -> bool {
     if text.len() == 0u64 { return false }

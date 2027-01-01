@@ -125,6 +125,8 @@ pub enum CommandId {
     ModifyHunk,
     IspellWord,
     IspellBuffer,
+    DescribeBindings,
+    Apropos,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
@@ -231,6 +233,8 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 98u32, title: "modify-hunk", hint: "Open edge timeline popup to inspect or restore hunk versions at point", shortcut: "", group: "Tools" })
     cmds.push(tui.CommandSpec { id: 99u32, title: "ispell-word", hint: "Check spelling of word at point with suggestions", shortcut: "M-$", group: "Edit" })
     cmds.push(tui.CommandSpec { id: 100u32, title: "ispell-buffer", hint: "Check spelling of all words in current buffer", shortcut: "", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 101u32, title: "describe-bindings", hint: "Show all active key bindings in *Help*", shortcut: "", group: "Help" })
+    cmds.push(tui.CommandSpec { id: 102u32, title: "apropos", hint: "Search commands by name, key, or description", shortcut: "", group: "Help" })
     cmds
 }
 
@@ -338,6 +342,8 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         98u32 => .Some(.ModifyHunk),
         99u32 => .Some(.IspellWord),
         100u32 => .Some(.IspellBuffer),
+        101u32 => .Some(.DescribeBindings),
+        102u32 => .Some(.Apropos),
         _ => .None,
     }
 }
@@ -467,6 +473,8 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "modify-hunk" | "hunk-timeline" => .Some(.ModifyHunk),
         "ispell-word" => .Some(.IspellWord),
         "ispell-buffer" => .Some(.IspellBuffer),
+        "describe-bindings" | "describe-keys" => .Some(.DescribeBindings),
+        "apropos" | "apropos-command" => .Some(.Apropos),
         _ => .None,
     }
 }

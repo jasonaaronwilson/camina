@@ -99,6 +99,7 @@ pub enum OverlayKind {
     HunkMenu { line: u64 },
     ConfirmRestoreFile,
     SpellPrompt { is_buffer: bool },
+    AproposPrompt,
 }
 
 /// One recorded keyboard event inside an Emacs-style keyboard macro.
@@ -3601,7 +3602,156 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             advance_spell_buffer(mut s, 0u64)
             .Redraw
         },
+        .DescribeBindings => {
+            describe_bindings_buffer(mut s)
+            .Redraw
+        },
+        .Apropos => {
+            s.open_apropos_prompt()
+            .Redraw
+        },
     }
+}
+
+priv fn push_padded_col(mut out: str, text: str, width: u64) {
+    out.push(text)
+    let len = text.len()
+    if len < width {
+        let i = len
+        while i < width {
+            out.push(" ")
+            i += 1u64
+        }
+    } else {
+        out.push(" ")
+    }
+}
+
+/// Opens the `M-x apropos` minibuffer prompt.
+pub fn EditorState.open_apropos_prompt(mut s: EditorState) {
+    s.prefix = .None
+    s.overlay = .AproposPrompt
+    s.prompt_input.clear()
+}
+
+/// Shows active key bindings (including custom bindings) in `*Help*`.
+priv fn describe_bindings_buffer(mut s: EditorState) {
+    let header = "=== Key Bindings ==="
+    let hdr_len = header.len()
+    let out = std.text.with_capacity(2048u64)
+    out.push(header)
+    out.push("\n\n")
+
+    push_padded_col(mut out, "Key", 14u64)
+    push_padded_col(mut out, "Command", 28u64)
+    out.push("Group\n")
+    out.push("----------------------------------------------------------------\n")
+
+    let bound_count = 0u64
+    for i in 0u64..s.palette_cmds.len() {
+        let c = s.palette_cmds[i]
+        if c.shortcut.len() > 0u64 {
+            push_padded_col(mut out, c.shortcut, 14u64)
+            push_padded_col(mut out, c.title, 28u64)
+            out.push(c.group)
+            out.push("\n")
+            bound_count += 1u64
+        }
+    }
+
+    if s.custom_bindings.len() > 0u64 {
+        out.push("\nCustom Bindings (~/.camina.json):\n")
+        out.push("----------------------------------------------------------------\n")
+        for i in 0u64..s.custom_bindings.len() {
+            let b = s.custom_bindings[i]
+            push_padded_col(mut out, b.label, 14u64)
+            match b.cmd {
+                .Some(cmd) => {
+                    let name = ""
+                    for j in 0u64..s.palette_cmds.len() {
+                        if command_from_id(s.palette_cmds[j].id) is .Some(cid) {
+                            if cid == cmd {
+                                name = s.palette_cmds[j].title.clone()
+                                break
+                            }
+                        }
+                    }
+                    if name.len() > 0u64 {
+                        out.push(name)
+                    } else {
+                        out.push("(command)")
+                    }
+                },
+                .None => out.push("(unbound)"),
+            }
+            out.push("\n")
+        }
+    }
+
+    out.push("\nUse M-x apropos to search all commands (including unbound commands).\n")
+    show_special_buffer(mut s, "*Help*", .Fundamental, move out)
+    let spans = Vec.new<AnsiSpan>()
+    spans.push(AnsiSpan { start: 0u64, end: hdr_len, style: AnsiStyle { bold: true } })
+    s.buffers[s.active].is_ansi = true
+    s.buffers[s.active].ansi_spans = spans
+    s.set_status("Describe bindings (${bound_count} bound)", false)
+}
+
+/// Searches commands by name, shortcut, group, or hint and displays matches in `*Apropos*`.
+priv fn apropos_commands_buffer(mut s: EditorState, query: str) {
+    let trimmed = query.trim()
+    let q_low = lower_str_ascii(trimmed)
+    let header = if trimmed.len() == 0u64 {
+        "=== Apropos: all commands ==="
+    } else {
+        "=== Apropos: \"${trimmed}\" ==="
+    }
+    let hdr_len = header.len()
+
+    let body = std.text.with_capacity(2048u64)
+    let matches = 0u64
+    for i in 0u64..s.palette_cmds.len() {
+        let c = s.palette_cmds[i]
+        let is_match = if q_low.len() == 0u64 {
+            true
+        } else {
+            let t_low = lower_str_ascii(c.title)
+            let h_low = lower_str_ascii(c.hint)
+            let g_low = lower_str_ascii(c.group)
+            let s_low = lower_str_ascii(c.shortcut)
+            std.text.contains(t_low, q_low)
+                || std.text.contains(h_low, q_low)
+                || std.text.contains(g_low, q_low)
+                || std.text.contains(s_low, q_low)
+        }
+        if is_match {
+            push_padded_col(mut body, c.title, 28u64)
+            push_padded_col(mut body, c.shortcut, 14u64)
+            body.push(c.hint)
+            body.push("\n")
+            matches += 1u64
+        }
+    }
+
+    let out = std.text.with_capacity(hdr_len + 128u64 + body.len())
+    out.push(header)
+    out.push("\n\n")
+    if matches == 0u64 {
+        out.push("No commands matching \"${trimmed}\".\n")
+    } else {
+        push_padded_col(mut out, "Command", 28u64)
+        push_padded_col(mut out, "Key", 14u64)
+        out.push("Description\n")
+        out.push("------------------------------------------------------------------------------\n")
+        out.push(body)
+    }
+
+    show_special_buffer(mut s, "*Apropos*", .Fundamental, move out)
+    let spans = Vec.new<AnsiSpan>()
+    spans.push(AnsiSpan { start: 0u64, end: hdr_len, style: AnsiStyle { bold: true } })
+    s.buffers[s.active].is_ansi = true
+    s.buffers[s.active].ansi_spans = spans
+    s.set_status("Apropos: ${matches} match(es)", false)
 }
 
 priv fn submit_palette_row(mut s: EditorState, match_pos: u64) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
@@ -4657,6 +4807,19 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
                         s.last_grep_find_cmd = cmd.clone()
                         run_command_buffer(mut s, "*grep-find*", .GrepFind, cmd)
                     }
+                    return .Redraw
+                },
+                _ => return .Redraw,
+            }
+        },
+        .AproposPrompt => {
+            let act = s.prompt_input.handle_key(overlay_prompt_event(code, key, mods))
+            match act {
+                .Cancel => { cancel_all(mut s); return .Redraw },
+                .Submit => {
+                    let q = s.prompt_input.text().trim()
+                    close_overlay(mut s)
+                    apropos_commands_buffer(mut s, q)
                     return .Redraw
                 },
                 _ => return .Redraw,

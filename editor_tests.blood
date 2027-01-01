@@ -5368,3 +5368,54 @@ test "moving past BOF or EOF triggers visual bell and temporary message" {
         assert s.status_msg == "End of buffer"
     }
 }
+
+test "describe-bindings and apropos open help buffers and reflect custom bindings" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+
+        assert command_from_name("describe-bindings") is .Some(.DescribeBindings)
+        assert command_from_name("describe-keys") is .Some(.DescribeBindings)
+        assert command_from_name("apropos") is .Some(.Apropos)
+        assert command_from_name("apropos-command") is .Some(.Apropos)
+
+        // Apply a custom binding and verify describe-bindings reflects it
+        let _ = apply_config_json(mut s, "{\"keybindings\":{\"F6\":\"save-buffer\"}}")
+        let _ = s.execute_command(.DescribeBindings)
+        assert s.buffers[s.active].name == "*Help*"
+        assert s.buffers[s.active].is_ansi
+        let help_txt = buffer_text_str(mut s.buffers[s.active])
+        assert std.text.contains(help_txt, "=== Key Bindings ===")
+        assert std.text.contains(help_txt, "C-x C-f")
+        assert std.text.contains(help_txt, "find-file")
+        assert std.text.contains(help_txt, "Custom Bindings")
+        assert std.text.contains(help_txt, "F6")
+        assert std.text.contains(help_txt, "save-buffer")
+
+        // M-x apropos opens minibuffer prompt, filters case-insensitively into *Apropos*
+        let _ = s.execute_command(.Apropos)
+        assert s.overlay is .AproposPrompt
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "apropos-prompt")
+        assert app.contains("Apropos command:")
+
+        type_ascii(mut s, "ISPELL")
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].name == "*Apropos*"
+        assert s.buffers[s.active].is_ansi
+        let ap_txt = buffer_text_str(mut s.buffers[s.active])
+        assert std.text.contains(ap_txt, "ispell-word")
+        assert std.text.contains(ap_txt, "ispell-buffer")
+        assert !std.text.contains(ap_txt, "find-file")
+
+        // Empty apropos query lists all commands including unbound ones
+        let _ = s.execute_command(.Apropos)
+        let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
+        let all_txt = buffer_text_str(mut s.buffers[s.active])
+        assert std.text.contains(all_txt, "=== Apropos: all commands ===")
+        assert std.text.contains(all_txt, "describe-bindings")
+        assert std.text.contains(all_txt, "apropos")
+    }
+}

@@ -1895,6 +1895,7 @@ priv fn draw_minibuffer(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme,
         .SetFillColumnPrompt => "Fill column (20-400): ",
         .CompilePrompt => "Compile command: ",
         .GrepFindPrompt => "Run find (like this): ",
+        .AproposPrompt => "Apropos command: ",
         .ShellCommandPrompt => "Shell command: ",
         .RenameBuffer => "Rename buffer: ",
         .NewThemePrompt => "New theme name: ",
@@ -2146,7 +2147,7 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
             .TopMenu => draw_top_menu_overlay(s, mut v, th),
             .HunkMenu { line } => draw_hunk_menu_overlay(mut s, mut v, th, vw, vh, line),
             .SpellPrompt { is_buffer } => draw_spell_modal(s, mut v, th, vw, vh, is_buffer),
-            .WriteFile | .GotoLine | .SetTabWidthPrompt | .SetFillColumnPrompt | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .RenameBuffer | .NewThemePrompt | .ISearch { .. } | .PasswordPrompt { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
+            .WriteFile | .GotoLine | .SetTabWidthPrompt | .SetFillColumnPrompt | .CompilePrompt | .GrepFindPrompt | .AproposPrompt | .ShellCommandPrompt | .RenameBuffer | .NewThemePrompt | .ISearch { .. } | .PasswordPrompt { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
             .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmSaveThemeOnQuit | .ConfirmMakeDir | .ConfirmRestoreFile | .AvyJump | .RegisterKey { .. } | .BrowseKillRing => (),
         }
     }

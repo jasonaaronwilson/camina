@@ -1374,16 +1374,40 @@ pub fn EditorState.show_git_diff(mut s: EditorState) needs { Git } {
 }
 
 /// Runs `git status` and displays it in `*git-status*` (`M-x git-status`).
-pub fn EditorState.show_git_status(mut s: EditorState) needs { Git } {
+priv fn show_git_status_with_header(mut s: EditorState, header: str, quiet_if_not_repo: bool) -> bool needs { Git } {
     match git_repo_status(resolve_git_cwd(mut s)) {
         .Ok { text } => {
             let body = if text.len() == 0u64 { "(Clean working tree)\n" } else { move text }
-            show_special_buffer(mut s, "*git-status*", .Fundamental, move body)
+            let hdr_len = header.len()
+            let content = std.text.with_capacity(hdr_len + 2u64 + body.len())
+            content.push(header)
+            content.push("\n\n")
+            content.push(body)
+            show_special_buffer(mut s, "*git-status*", .Fundamental, move content)
+            let spans = Vec.new<AnsiSpan>()
+            spans.push(AnsiSpan { start: 0u64, end: hdr_len, style: AnsiStyle { bold: true } })
+            s.buffers[s.active].is_ansi = true
+            s.buffers[s.active].ansi_spans = spans
             s.set_status("Git status", false)
+            true
         },
-        .NotARepo => s.set_status("Not a git repository", true),
-        .Failed { message } => s.set_status("git status failed: ${message}", true),
+        .NotARepo => {
+            if !quiet_if_not_repo {
+                s.set_status("Not a git repository", true)
+            }
+            false
+        },
+        .Failed { message } => {
+            if !quiet_if_not_repo {
+                s.set_status("git status failed: ${message}", true)
+            }
+            false
+        },
     }
+}
+
+pub fn EditorState.show_git_status(mut s: EditorState) needs { Git } {
+    let _ = show_git_status_with_header(mut s, "=== Git Status ===", false)
 }
 
 priv fn revert_active_buffer(mut s: EditorState) needs { std.sys.Fs, Git } {

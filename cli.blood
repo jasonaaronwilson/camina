@@ -340,5 +340,8 @@ pub fn apply_cli_options(mut s: EditorState, opts: CliOptions, default_cfg_path:
             }
         }
     }
+    if opts.files.len() == 0u64 {
+        let _ = show_git_status_with_header(mut s, "=== Welcome to Camina — Git Status ===", true)
+    }
     move cfg_warn
 }

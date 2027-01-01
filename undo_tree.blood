@@ -1,7 +1,14 @@
 /// Branching undo-tree history and ASCII tree layout for the left side panel.
 namespace camina
 
-priv const UNDO_TREE_MAX_NODES: u64 = 128u64
+priv const UNDO_TREE_MAX_NODES: u64 = 512u64
+priv const UNDO_COALESCE_MAX_BYTES: u64 = 32u64
+priv const UNDO_LABEL_SNIPPET_MAX: u64 = 18u64
+
+priv const UNDO_KIND_NONE: u8 = 0u8
+priv const UNDO_KIND_INSERT: u8 = 1u8
+priv const UNDO_KIND_DELETE: u8 = 2u8
+priv const UNDO_KIND_OTHER: u8 = 3u8
 
 /// One snapshot node in a buffer's branching undo history graph.
 pub struct UndoNode {
@@ -11,6 +18,7 @@ pub struct UndoNode {
     pub text: str,
     pub caret: u64,
     pub label: str,
+    pub line: u64 = 0u64,
 }
 
 /// Per-buffer branching undo tree (preserves alternate timelines after undo + edit).
@@ -19,6 +27,11 @@ pub struct UndoTree {
     pub current: u64,
     pub saved_node: Option<u64>,
     pub enabled: bool = true,
+    pub coalesce_open: bool = false,
+    pub last_kind: u8 = 0u8,
+    pub last_pos: u64 = 0u64,
+    pub last_line: u64 = 1u64,
+    pub last_snippet: str = "",
 }
 
 /// One formatted line in the ASCII undo tree panel.
@@ -47,17 +60,280 @@ pub fn UndoTree.new(initial_text: str, caret: u64) -> UndoTree {
         text: initial_text.clone(),
         caret,
         label: "init",
+        line: 0u64,
     })
     UndoTree {
         nodes,
         current: 0u64,
         saved_node: .Some(0u64),
         enabled: true,
+        coalesce_open: false,
+        last_kind: UNDO_KIND_NONE,
+        last_pos: caret,
+        last_line: 1u64,
+        last_snippet: "",
     }
 }
 
-/// Records a new state as a child of `current` (never discarding existing redo branches).
-pub fn UndoTree.record(mut t: UndoTree, new_text: str, caret: u64, del_len: u64, ins_len: u64) {
+priv fn has_newline(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        if bs[i] == '\n' { return true }
+    }
+    false
+}
+
+priv fn is_undo_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_only_ws(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() == 0u64 { return true }
+    for i in 0u64..bs.len() {
+        if !is_undo_ws(bs[i]) { return false }
+    }
+    true
+}
+
+priv fn has_non_ws(s: str) -> bool {
+    !is_only_ws(s)
+}
+
+priv fn clamp_utf8_end(bs: [u8], max_bytes: u64) -> u64 {
+    if bs.len() <= max_bytes { return bs.len() }
+    let i = max_bytes
+    while i > 0u64 && (bs[i] & 0xC0u8) == 0x80u8 {
+        i -= 1u64
+    }
+    i
+}
+
+priv fn format_snippet(raw: str) -> str {
+    let bs: [u8] = raw
+    let n = bs.len()
+    let lo = 0u64
+    while lo < n && is_undo_ws(bs[lo]) {
+        lo += 1u64
+    }
+    let hi = n
+    while hi > lo && is_undo_ws(bs[hi - 1u64]) {
+        hi -= 1u64
+    }
+    if lo == hi {
+        if has_newline(raw) { return "↩" }
+        return "space"
+    }
+    let trimmed = raw[lo..hi].clone()
+    let tbs: [u8] = trimmed
+    let out = std.text.with_capacity(std.num.min<u64>(tbs.len(), UNDO_LABEL_SNIPPET_MAX + 4u64))
+    let truncated = tbs.len() > UNDO_LABEL_SNIPPET_MAX
+    let limit = if truncated { clamp_utf8_end(tbs, UNDO_LABEL_SNIPPET_MAX) } else { tbs.len() }
+    let i = 0u64
+    while i < limit {
+        let ch = tbs[i]
+        if ch == '\n' {
+            out.push("↵")
+        } else if ch == '\r' {
+            // skip CR
+        } else if ch == '\t' {
+            out.push(" ")
+        } else {
+            out.push(trimmed[i..i + 1u64])
+        }
+        i += 1u64
+    }
+    if truncated {
+        out.push("…")
+    }
+    out
+}
+
+priv fn format_edit_label(line_1based: u64, kind: u8, snippet: str, del_len: u64, ins_len: u64) -> str {
+    let ln = if line_1based == 0u64 { 1u64 } else { line_1based }
+    if kind == UNDO_KIND_INSERT {
+        if snippet == "\n" {
+            return "L${ln} ↩"
+        }
+        let s = format_snippet(snippet)
+        if s == "↩" { return "L${ln} ↩" }
+        if s == "space" { return "L${ln} +${ins_len} sp" }
+        return "L${ln} + \"${s}\""
+    }
+    if kind == UNDO_KIND_DELETE {
+        if snippet == "\n" {
+            return "L${ln} - ↩"
+        }
+        let s = format_snippet(snippet)
+        if s == "↩" { return "L${ln} - ↩" }
+        if s == "space" { return "L${ln} -${del_len} sp" }
+        return "L${ln} - \"${s}\""
+    }
+    if snippet.len() > 0u64 {
+        let s = format_snippet(snippet)
+        if s == "space" { return "L${ln} ~${del_len}+${ins_len}" }
+        return "L${ln} ~ \"${s}\""
+    }
+    if del_len > 0u64 && ins_len > 0u64 {
+        "L${ln} ~${del_len}+${ins_len}"
+    } else if ins_len > 0u64 {
+        "L${ln} +${ins_len}b"
+    } else if del_len > 0u64 {
+        "L${ln} -${del_len}b"
+    } else {
+        "L${ln} edit"
+    }
+}
+
+priv fn is_single_char_utf8(s: str) -> bool {
+    let bs: [u8] = s
+    let n = bs.len()
+    if n == 0u64 || n > 4u64 { return false }
+    for i in 1u64..n {
+        if (bs[i] & 0xC0u8) != 0x80u8 { return false }
+    }
+    true
+}
+
+priv fn collect_subtree(nodes: Vec<UndoNode>, id: u64, mut keep: Vec<bool>) {
+    if id >= nodes.len() || keep[id] { return }
+    keep[id] = true
+    let cn = nodes[id].children.len()
+    for i in 0u64..cn {
+        collect_subtree(nodes, nodes[id].children[i], mut keep)
+    }
+}
+
+priv fn find_root_child_towards(nodes: Vec<UndoNode>, target: u64) -> Option<u64> {
+    if target == 0u64 || target >= nodes.len() { return .None }
+    let cur = target
+    while cur < nodes.len() {
+        match nodes[cur].parent {
+            .Some(p) => {
+                if p == 0u64 { return .Some(cur) }
+                cur = p
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+/// Drops the oldest reachable nodes when the tree hits `UNDO_TREE_MAX_NODES`,
+/// keeping `current` and its active history intact and remapping node IDs.
+priv fn prune_oldest(mut t: UndoTree) {
+    let n = t.nodes.len()
+    if n < 2u64 { return }
+    let keep = Vec.with_capacity<bool>(n)
+    for _i in 0u64..n {
+        keep.push(false)
+    }
+    let new_root = 0u64
+    let rcn = t.nodes[0].children.len()
+    if rcn == 0u64 { return }
+    if rcn == 1u64 {
+        // Linear chain at root: advance root down one step.
+        new_root = t.nodes[0].children[0]
+        collect_subtree(t.nodes, new_root, mut keep)
+    } else {
+        // Branching at root: drop the oldest child subtree that does not contain `current`.
+        let cur_child = find_root_child_towards(t.nodes, t.current)
+        let drop_id = t.nodes[0].children[0]
+        if cur_child is .Some(cc) && cc == drop_id {
+            // Current is in the oldest branch: advance root to it instead so current is preserved.
+            new_root = cc
+            collect_subtree(t.nodes, new_root, mut keep)
+        } else {
+            keep[0] = true
+            for i in 0u64..rcn {
+                let cid = t.nodes[0].children[i]
+                if cid != drop_id {
+                    collect_subtree(t.nodes, cid, mut keep)
+                }
+            }
+        }
+    }
+
+    let remap = Vec.with_capacity<Option<u64>>(n)
+    let next_id = 0u64
+    for i in 0u64..n {
+        if keep[i] {
+            remap.push(.Some(next_id))
+            next_id += 1u64
+        } else {
+            remap.push(.None)
+        }
+    }
+    if next_id == 0u64 || next_id == n { return }
+
+    let new_nodes = Vec.with_capacity<UndoNode>(next_id)
+    for i in 0u64..n {
+        if !keep[i] { continue }
+        let .Some(nid) = remap[i] else { continue }
+        let old_node = t.nodes[i]
+        let new_parent: Option<u64> = if i == new_root {
+            .None
+        } else {
+            match old_node.parent {
+                .Some(p) => if p < n { remap[p] } else { .None },
+                .None => .None,
+            }
+        }
+        let new_children = Vec.with_capacity<u64>(old_node.children.len())
+        for j in 0u64..old_node.children.len() {
+            let cid = old_node.children[j]
+            if cid < n {
+                if remap[cid] is .Some(ncid) {
+                    new_children.push(ncid)
+                }
+            }
+        }
+        new_nodes.push(UndoNode {
+            id: nid,
+            parent: new_parent,
+            children: new_children,
+            text: old_node.text.clone(),
+            caret: old_node.caret,
+            label: old_node.label.clone(),
+            line: old_node.line,
+        })
+    }
+
+    let new_cur = if t.current < n {
+        match remap[t.current] {
+            .Some(c) => c,
+            .None => 0u64,
+        }
+    } else {
+        0u64
+    }
+    let new_saved: Option<u64> = match t.saved_node {
+        .Some(s) => if s < n { remap[s] } else { .None },
+        .None => .None,
+    }
+    t.nodes = new_nodes
+    t.current = new_cur
+    t.saved_node = new_saved
+    t.coalesce_open = false
+}
+
+/// Closes any open edit coalescing group (called on save, cursor jump, undo/redo).
+pub fn UndoTree.break_coalesce(mut t: UndoTree) {
+    t.coalesce_open = false
+}
+
+/// Records an edit with human-readable snippet, line number, and coalescing for contiguous typing/deletes.
+pub fn UndoTree.record_edit(
+    mut t: UndoTree,
+    new_text: str,
+    caret: u64,
+    edit_at: u64,
+    line_1based: u64,
+    old_slice: str,
+    new_slice: str,
+    del_len: u64,
+    ins_len: u64,
+) {
     if !t.enabled { return }
     if t.nodes.len() == 0u64 { return }
     let cur = t.current
@@ -65,35 +341,108 @@ pub fn UndoTree.record(mut t: UndoTree, new_text: str, caret: u64, del_len: u64,
         t.nodes[cur].caret = caret
         return
     }
-    if t.nodes.len() >= UNDO_TREE_MAX_NODES {
-        return
-    }
-    let id = t.nodes.len()
-    let lbl = if del_len > 0u64 && ins_len > 0u64 {
-        "~${del_len}+${ins_len}"
-    } else if ins_len > 0u64 {
-        "+${ins_len}b"
-    } else if del_len > 0u64 {
-        "-${del_len}b"
+
+    let kind: u8 = if ins_len > 0u64 && del_len == 0u64 {
+        UNDO_KIND_INSERT
+    } else if del_len > 0u64 && ins_len == 0u64 {
+        UNDO_KIND_DELETE
     } else {
-        "edit"
+        UNDO_KIND_OTHER
     }
+
+    let is_saved_cur = t.saved_node is .Some(s) && s == cur
+    let has_children = cur < t.nodes.len() && t.nodes[cur].children.len() > 0u64
+    let can_merge_base = t.coalesce_open
+        && !is_saved_cur
+        && !has_children
+        && cur < t.nodes.len()
+        && kind == t.last_kind
+        && t.last_snippet.len() < UNDO_COALESCE_MAX_BYTES
+
+    if can_merge_base && kind == UNDO_KIND_INSERT {
+        let single = is_single_char_utf8(new_slice) && !has_newline(new_slice)
+        let contiguous = edit_at == t.last_pos
+        let break_on_ws = is_only_ws(new_slice) && has_non_ws(t.last_snippet)
+        if single && contiguous && !break_on_ws {
+            t.last_snippet.push(new_slice)
+            t.last_pos = caret
+            t.nodes[cur].text = new_text.clone()
+            t.nodes[cur].caret = caret
+            t.nodes[cur].label = format_edit_label(t.last_line, kind, t.last_snippet, 0u64, t.last_snippet.len())
+            return
+        }
+    } else if can_merge_base && kind == UNDO_KIND_DELETE {
+        let single = is_single_char_utf8(old_slice) && !has_newline(old_slice)
+        let is_backspace = edit_at + del_len == t.last_pos
+        let is_fwd_del = edit_at == t.last_pos
+        if single && (is_backspace || is_fwd_del) {
+            let combined = std.text.with_capacity(old_slice.len() + t.last_snippet.len())
+            if is_backspace {
+                combined.push(old_slice)
+                combined.push(t.last_snippet)
+            } else {
+                combined.push(t.last_snippet)
+                combined.push(old_slice)
+            }
+            t.last_snippet = combined
+            t.last_pos = caret
+            t.nodes[cur].text = new_text.clone()
+            t.nodes[cur].caret = caret
+            t.nodes[cur].label = format_edit_label(t.last_line, kind, t.last_snippet, t.last_snippet.len(), 0u64)
+            return
+        }
+    }
+
+    while t.nodes.len() >= UNDO_TREE_MAX_NODES {
+        let before = t.nodes.len()
+        prune_oldest(mut t)
+        if t.nodes.len() >= before { break }
+    }
+
+    let cur_now = t.current
+    let id = t.nodes.len()
+    let snippet = if kind == UNDO_KIND_INSERT {
+        new_slice.clone()
+    } else if kind == UNDO_KIND_DELETE {
+        old_slice.clone()
+    } else if new_slice.len() > 0u64 {
+        new_slice.clone()
+    } else {
+        old_slice.clone()
+    }
+    let eff_line = if line_1based == 0u64 { 1u64 } else { line_1based }
+    let lbl = format_edit_label(eff_line, kind, snippet, del_len, ins_len)
     t.nodes.push(UndoNode {
         id,
-        parent: .Some(cur),
+        parent: .Some(cur_now),
         children: Vec.new<u64>(),
         text: new_text.clone(),
         caret,
         label: lbl,
+        line: eff_line,
     })
-    if cur < t.nodes.len() {
-        t.nodes[cur].children.push(id)
+    if cur_now < t.nodes.len() {
+        t.nodes[cur_now].children.push(id)
     }
     t.current = id
+
+    let open_next = (kind == UNDO_KIND_INSERT && is_single_char_utf8(new_slice) && !has_newline(new_slice))
+        || (kind == UNDO_KIND_DELETE && is_single_char_utf8(old_slice) && !has_newline(old_slice))
+    t.coalesce_open = open_next
+    t.last_kind = kind
+    t.last_pos = caret
+    t.last_line = if line_1based == 0u64 { 1u64 } else { line_1based }
+    t.last_snippet = snippet
+}
+
+/// Records a new state as a child of `current` (never discarding existing redo branches).
+pub fn UndoTree.record(mut t: UndoTree, new_text: str, caret: u64, del_len: u64, ins_len: u64) {
+    t.record_edit(new_text, caret, caret, 1u64, "", "", del_len, ins_len)
 }
 
 /// Steps to the parent node, returning the target node ID if one exists.
 pub fn UndoTree.step_undo(mut t: UndoTree) -> Option<u64> {
+    t.coalesce_open = false
     if t.current >= t.nodes.len() { return .None }
     match t.nodes[t.current].parent {
         .Some(p) => {
@@ -106,6 +455,7 @@ pub fn UndoTree.step_undo(mut t: UndoTree) -> Option<u64> {
 
 /// Steps to the most recent child node, returning the target node ID if one exists.
 pub fn UndoTree.step_redo(mut t: UndoTree) -> Option<u64> {
+    t.coalesce_open = false
     if t.current >= t.nodes.len() { return .None }
     let ch_len = t.nodes[t.current].children.len()
     if ch_len == 0u64 { return .None }
@@ -116,6 +466,7 @@ pub fn UndoTree.step_redo(mut t: UndoTree) -> Option<u64> {
 
 /// Cycles to the next sibling branch of `current` (if `current` has a parent with >=2 children).
 pub fn UndoTree.next_branch(mut t: UndoTree) -> Option<u64> {
+    t.coalesce_open = false
     if t.current >= t.nodes.len() { return .None }
     let .Some(p) = t.nodes[t.current].parent else { return .None }
     if p >= t.nodes.len() { return .None }
@@ -133,9 +484,10 @@ pub fn UndoTree.next_branch(mut t: UndoTree) -> Option<u64> {
     .Some(target)
 }
 
-/// Marks the current node as matching the saved state on disk.
+/// Marks the current node as matching the saved state on disk and ends any coalescing run.
 pub fn UndoTree.mark_saved(mut t: UndoTree) {
     t.saved_node = .Some(t.current)
+    t.coalesce_open = false
 }
 
 /// Whether the current node differs from the saved node.
@@ -151,12 +503,25 @@ pub fn UndoTree.node_count(t: UndoTree) -> u64 {
     t.nodes.len()
 }
 
+priv fn strip_line_prefix(label: str, line_1based: u64) -> str {
+    if line_1based == 0u64 { return label.clone() }
+    let pfx = "L${line_1based} "
+    let pn = pfx.len()
+    if label.len() > pn && label[0u64..pn] == pfx {
+        label[pn..label.len()].clone()
+    } else {
+        label.clone()
+    }
+}
+
 priv fn push_tree_dfs(
     t: UndoTree,
     node_id: u64,
     branch_prefix: str,
     is_last: bool,
     is_root: bool,
+    is_branch_child: bool,
+    parent_line: u64,
     mut rows: Vec<UndoTreeRow>,
 ) {
     if node_id >= t.nodes.len() { return }
@@ -164,13 +529,21 @@ priv fn push_tree_dfs(
     let is_sav = t.saved_node is .Some(s) && s == node_id
     let pfx = if is_root {
         ""
+    } else if !is_branch_child {
+        branch_prefix.clone()
     } else if is_last {
         "${branch_prefix}└─"
     } else {
         "${branch_prefix}├─"
     }
-    let marker = if is_cur { "*" } else if is_sav { "s" } else { "o" }
-    let lbl = "#${node_id} ${t.nodes[node_id].label}"
+    let marker = if is_cur { "*" } else if is_sav { "●" } else { "○" }
+    let node_line = t.nodes[node_id].line
+    let raw_lbl = t.nodes[node_id].label
+    let lbl = if !is_root && node_line > 0u64 && node_line == parent_line {
+        strip_line_prefix(raw_lbl, node_line)
+    } else {
+        raw_lbl.clone()
+    }
     rows.push(UndoTreeRow {
         node_id,
         prefix: pfx,
@@ -179,25 +552,26 @@ priv fn push_tree_dfs(
         is_current: is_cur,
         is_saved: is_sav,
     })
-    let child_prefix = if is_root {
-        ""
+    let child_prefix = if is_root || !is_branch_child {
+        branch_prefix.clone()
     } else if is_last {
         "${branch_prefix}  "
     } else {
         "${branch_prefix}│ "
     }
     let cn = t.nodes[node_id].children.len()
+    let children_branch = cn > 1u64
     for i in 0u64..cn {
         let cid = t.nodes[node_id].children[i]
-        push_tree_dfs(t, cid, child_prefix.clone(), i + 1u64 == cn, false, mut rows)
+        push_tree_dfs(t, cid, child_prefix.clone(), i + 1u64 == cn, false, children_branch, node_line, mut rows)
     }
 }
 
-/// Flattens the undo tree into display rows with ASCII/box-drawing branch connectors.
+/// Flattens the undo tree into display rows with box-drawing connectors only at real branches.
 pub fn build_undo_tree_rows(t: UndoTree) -> Vec<UndoTreeRow> {
     let rows = Vec.with_capacity<UndoTreeRow>(t.nodes.len())
     if t.nodes.len() == 0u64 { return rows }
-    push_tree_dfs(t, 0u64, "", true, true, mut rows)
+    push_tree_dfs(t, 0u64, "", true, true, false, 0u64, mut rows)
     rows
 }
 
@@ -215,7 +589,8 @@ priv fn split_lines_simple(s: str) -> Vec<str> {
     out
 }
 
-/// Computes a compact line-level diff between `current`'s parent and `current`.
+/// Computes a compact line-level diff between `current`'s parent and `current`,
+/// trimming matching prefix and suffix lines so insertions/deletions stay local.
 pub fn build_undo_diff_preview(t: UndoTree, max_lines: u64) -> Vec<UndoDiffLine> {
     let out = Vec.with_capacity<UndoDiffLine>(8u64)
     if max_lines == 0u64 || t.current >= t.nodes.len() { return out }
@@ -226,20 +601,26 @@ pub fn build_undo_diff_preview(t: UndoTree, max_lines: u64) -> Vec<UndoDiffLine>
     let on = old_lines.len()
     let nn = new_lines.len()
     let common = std.num.min<u64>(on, nn)
-    for i in 0u64..common {
-        if out.len() >= max_lines { return out }
-        if old_lines[i] != new_lines[i] {
+    let p = 0u64
+    while p < common && old_lines[p] == new_lines[p] {
+        p += 1u64
+    }
+    let old_rem = on - p
+    let new_rem = nn - p
+    let s = 0u64
+    while s < old_rem && s < new_rem && old_lines[on - 1u64 - s] == new_lines[nn - 1u64 - s] {
+        s += 1u64
+    }
+    let old_end = on - s
+    let new_end = nn - s
+    let skip_empty_old = on == 1u64 && p == 0u64 && old_end == 1u64 && old_lines[0].len() == 0u64 && new_end > p
+    if !skip_empty_old {
+        for i in p..old_end {
+            if out.len() >= max_lines { return out }
             out.push(UndoDiffLine { is_add: false, text: old_lines[i].clone() })
-            if out.len() < max_lines {
-                out.push(UndoDiffLine { is_add: true, text: new_lines[i].clone() })
-            }
         }
     }
-    for i in common..on {
-        if out.len() >= max_lines { return out }
-        out.push(UndoDiffLine { is_add: false, text: old_lines[i].clone() })
-    }
-    for i in common..nn {
+    for i in p..new_end {
         if out.len() >= max_lines { return out }
         out.push(UndoDiffLine { is_add: true, text: new_lines[i].clone() })
     }

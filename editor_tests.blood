@@ -4525,9 +4525,9 @@ test "undo-tree preserves alternate branches, renders ASCII tree in left panel, 
             full_frame.push("\n")
         }
         assert std.text.contains(full_frame, "Undo Tree")
-        assert std.text.contains(full_frame, "#0 init")
-        assert std.text.contains(full_frame, "#1")
-        assert std.text.contains(full_frame, "#2")
+        assert std.text.contains(full_frame, "init")
+        assert std.text.contains(full_frame, "alpha")
+        assert std.text.contains(full_frame, "beta")
         assert std.text.contains(full_frame, "Diff:")
 
         // Switch to sibling branch ("alpha base\n") via undo-tree-next-branch
@@ -4537,6 +4537,47 @@ test "undo-tree preserves alternate branches, renders ASCII tree in left panel, 
         // Jump directly to branch 2 via Msg.JumpUndoNode
         let _ = s.handle_msg(Msg.JumpUndoNode { node_id: 2u64 })
         assert s.buffers[s.active].text_view() == "beta base\n"
+    }
+}
+
+test "undo-tree coalesces typing, breaks on save, trims diffs, and prunes instead of dropping edits" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let b = Buffer.new(1u64, "notes.txt", .None, "")
+
+        // Typing "hello" one character at a time coalesces into one readable node.
+        let _ = b.insert_text("h")
+        let _ = b.insert_text("e")
+        let _ = b.insert_text("l")
+        let _ = b.insert_text("l")
+        let _ = b.insert_text("o")
+        assert b.undo_tree.node_count() == 2u64
+        assert b.undo_tree.nodes[1].label == "L1 + \"hello\""
+
+        // Save creates a coalescing boundary so the next edit stays separate.
+        b.mark_saved("/tmp/notes.txt", "notes.txt")
+        let _ = b.insert_text("!")
+        assert b.undo_tree.node_count() == 3u64
+        assert b.undo_tree.nodes[1].text == "hello"
+        assert b.undo_tree.nodes[2].text == "hello!"
+
+        // Prefix/suffix trimming keeps line insertion diffs local.
+        let t = UndoTree.new("a\nb\nc\n", 0u64)
+        t.record_edit("x\na\nb\nc\n", 2u64, 0u64, 1u64, "", "x\n", 0u64, 2u64)
+        let diffs = build_undo_diff_preview(t, 10u64)
+        assert diffs.len() == 1u64
+        assert diffs[0].is_add
+        assert diffs[0].text == "x"
+
+        // Exceeding the cap prunes old history instead of dropping new edits.
+        let p = UndoTree.new("v0", 2u64)
+        for i in 1u64..540u64 {
+            let txt = "v${i}"
+            p.record_edit(txt, txt.len(), 0u64, 1u64, "", "v", 0u64, txt.len())
+        }
+        assert p.node_count() <= 512u64
+        assert p.nodes[p.current].text == "v539"
+        assert p.step_undo() is .Some(_)
+        assert p.nodes[p.current].text == "v538"
     }
 }
 

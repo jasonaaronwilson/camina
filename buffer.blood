@@ -886,6 +886,9 @@ priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bo
             b.saved_undo_len = .None
         }
     }
+    let lo = std.num.min<u64>(start, end)
+    let hi = std.num.max<u64>(start, end)
+    let old_slice = if hi > lo && hi <= b.cache.len() { b.cache[lo..hi].clone() } else { "" }
     let rev = b.doc.rev()
     let sel = ui.doc.Selection { anchor: start, caret: end }
     let .Some(delta) = b.doc.apply(rev, ui.doc.Edit.Replace { selection: sel, text: move text }) else {
@@ -900,6 +903,8 @@ priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bo
     }
     b.cache_valid = false
     b.sync()
+    let new_hi = delta.at + delta.inserted_len
+    let new_slice = if delta.inserted_len > 0u64 && new_hi <= b.cache.len() { b.cache[delta.at..new_hi].clone() } else { "" }
     shift_git_marks(mut b, old_lines, b.line_starts.len(), edit_line, at_line_start)
     b.caret = ui.doc.boundary(b.cache, delta.at + delta.inserted_len, ui.doc.Edge.After)
     b.mark = .None
@@ -915,8 +920,10 @@ priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bo
     } else {
         b.cache.clone()
     }
+    let edit_at_full = if b.is_narrowed { b.narrow_prefix.len() + delta.at } else { delta.at }
     let caret_full = if b.is_narrowed { b.narrow_prefix.len() + b.caret } else { b.caret }
-    b.undo_tree.record(full_now, caret_full, delta.deleted_len, delta.inserted_len)
+    let line_1based = edit_line + 1u64
+    b.undo_tree.record_edit(full_now, caret_full, edit_at_full, line_1based, old_slice, new_slice, delta.deleted_len, delta.inserted_len)
     true
 }
 
@@ -1205,6 +1212,7 @@ priv fn restore_undo_node(mut b: Buffer, node_id: u64) -> bool {
     let at_line_start = edit_line < old_lines && diff_at == b.line_starts[edit_line]
 
     b.undo_tree.current = node_id
+    b.undo_tree.break_coalesce()
     b.is_narrowed = false
     b.narrow_prefix = ""
     b.narrow_suffix = ""

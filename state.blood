@@ -3381,7 +3381,8 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
                 s.iedit = IeditState.empty()
                 sync_other_pane_after_edit(mut s)
                 s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
-                s.set_status("Undo tree: node #${s.buffers[s.active].undo_tree.current}", false)
+                let cur_id = s.buffers[s.active].undo_tree.current
+                s.set_status("Undo tree: ${s.buffers[s.active].undo_tree.nodes[cur_id].label}", false)
             } else {
                 s.set_status("No alternate branch at this node", false)
             }
@@ -5715,7 +5716,7 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
                 sync_other_pane_after_edit(mut s)
                 let (ew, eh) = s.editor_dims()
                 s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
-                s.set_status("Undo tree: node #${node_id}", false)
+                s.set_status("Undo tree: ${s.buffers[s.active].undo_tree.nodes[node_id].label}", false)
             }
             .Redraw
         },

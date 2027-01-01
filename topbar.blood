@@ -11,7 +11,13 @@ pub struct TopMenuItem {
 
 /// Returns the width of each collapsible side panel for viewport width `vw`.
 pub fn side_panel_width(vw: u16) -> u16 {
-    if vw >= 72u16 { 22u16 } else if vw >= 52u16 { 16u16 } else { 0u16 }
+    if vw >= 160u16 { 44u16 }
+    else if vw >= 130u16 { 38u16 }
+    else if vw >= 100u16 { 32u16 }
+    else if vw >= 80u16 { 26u16 }
+    else if vw >= 72u16 { 22u16 }
+    else if vw >= 52u16 { 16u16 }
+    else { 0u16 }
 }
 
 /// Number of top-level categories in the top-bar menu.

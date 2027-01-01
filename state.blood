@@ -196,6 +196,8 @@ pub struct EditorState {
     pub theme_overrides: ThemeOverrides = ThemeOverrides.empty(),
     pub cursor_blink_on: bool = true,
     pub cursor_idle_ticks: u64 = 0u64,
+    pub visual_bell_ticks: u8 = 0u8,
+    pub bell_msg_ticks: u8 = 0u8,
     pub active_theme_name: str = "dark",
     pub custom_themes: Vec<CustomThemeEntry> = [],
     pub theme_saved_name: str = "dark",
@@ -5078,22 +5080,47 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
     let iedit_prev_occ = if iedit_was { s.iedit.occs[iedit_idx] } else { IeditOccurrence { start: 0u64, end: 0u64 } }
 
     if is_ctrl(code, key, mods, 'f') || (code == terminal.KEY_RIGHT && m == 0u8) {
+        let before = s.buffers[s.active].caret
         s.buffers[s.active].move_forward_char()
+        if s.buffers[s.active].caret == before && before == s.buffers[s.active].text_len() {
+            ring_visual_bell(mut s, "End of buffer")
+        }
     } else if is_ctrl(code, key, mods, 'b') || (code == terminal.KEY_LEFT && m == 0u8) {
+        let before = s.buffers[s.active].caret
         s.buffers[s.active].move_backward_char()
+        if s.buffers[s.active].caret == before && before == 0u64 {
+            ring_visual_bell(mut s, "Beginning of buffer")
+        }
     } else if is_ctrl(code, key, mods, 'n') || (code == terminal.KEY_DOWN && m == 0u8) {
+        let before_line = s.buffers[s.active].caret_line_col(wm).0
+        let last_line = s.buffers[s.active].line_count().saturating_sub(1u64)
         s.buffers[s.active].move_next_line(wm)
+        if before_line >= last_line && s.buffers[s.active].caret_line_col(wm).0 >= last_line {
+            ring_visual_bell(mut s, "End of buffer")
+        }
     } else if is_ctrl(code, key, mods, 'p') || (code == terminal.KEY_UP && m == 0u8) {
+        let before_line = s.buffers[s.active].caret_line_col(wm).0
         s.buffers[s.active].move_prev_line(wm)
+        if before_line == 0u64 && s.buffers[s.active].caret_line_col(wm).0 == 0u64 {
+            ring_visual_bell(mut s, "Beginning of buffer")
+        }
     } else if is_ctrl(code, key, mods, 'a') || (code == terminal.KEY_HOME && m == 0u8) {
         s.buffers[s.active].move_line_start_ex(s.last_was_bol)
         is_bol = true
     } else if is_ctrl(code, key, mods, 'e') || (code == terminal.KEY_END && m == 0u8) {
         s.buffers[s.active].move_line_end()
     } else if is_alt(code, key, mods, 'f') {
+        let before = s.buffers[s.active].caret
         s.buffers[s.active].move_forward_word()
+        if s.buffers[s.active].caret == before && before == s.buffers[s.active].text_len() {
+            ring_visual_bell(mut s, "End of buffer")
+        }
     } else if is_alt(code, key, mods, 'b') {
+        let before = s.buffers[s.active].caret
         s.buffers[s.active].move_backward_word()
+        if s.buffers[s.active].caret == before && before == 0u64 {
+            ring_visual_bell(mut s, "Beginning of buffer")
+        }
     } else if is_ctrl_alt(code, key, mods, 'f') {
         let res = s.buffers[s.active].move_forward_sexp()
         report_sexp_move(mut s, res)
@@ -5121,9 +5148,17 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         s.open_shell_command_prompt()
         return .Redraw
     } else if is_ctrl(code, key, mods, 'v') || (code == terminal.KEY_PAGE_DOWN && m == 0u8) {
+        let before = s.buffers[s.active].caret
         s.buffers[s.active].move_page_down(eh, wm)
+        if s.buffers[s.active].caret == before && before == s.buffers[s.active].text_len() {
+            ring_visual_bell(mut s, "End of buffer")
+        }
     } else if is_alt(code, key, mods, 'v') || (code == terminal.KEY_PAGE_UP && m == 0u8) {
+        let before = s.buffers[s.active].caret
         s.buffers[s.active].move_page_up(eh, wm)
+        if s.buffers[s.active].caret == before && before == 0u64 {
+            ring_visual_bell(mut s, "Beginning of buffer")
+        }
     } else if is_alt_lt(code, mods) {
         s.buffers[s.active].move_buffer_start()
     } else if is_alt_gt(code, mods) {
@@ -5421,6 +5456,12 @@ priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8
     handle_normal_key(mut s, code, key, mods)
 }
 
+priv fn ring_visual_bell(mut s: EditorState, msg: str) {
+    s.visual_bell_ticks = 1u8
+    s.bell_msg_ticks = 2u8
+    s.set_status(msg.clone(), false)
+}
+
 /// Handles the keystroke immediately following `C-q` (`quoted-insert`).
 priv fn handle_quoted_insert_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action {
     let mb = mod_bits(mods)
@@ -5500,6 +5541,12 @@ pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mod
     if is_modifier_only_key(code, key) { return .None }
     s.cursor_blink_on = true
     s.cursor_idle_ticks = 0u64
+    if s.visual_bell_ticks > 0u8 || s.bell_msg_ticks > 0u8 {
+        s.visual_bell_ticks = 0u8
+        s.bell_msg_ticks = 0u8
+        s.status_msg = ""
+        s.status_is_err = false
+    }
     let was_recording = s.macro_recording && !s.macro_playing
     let act: tui.Action = if !(s.overlay is .None) {
         handle_overlay_key(mut s, code, key, mods)
@@ -5705,12 +5752,25 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
             if s.drain_subproc_events() { .Redraw } else { .None }
         },
         .CursorBlinkTick => {
-            if s.theme_overrides.cursor is .None || !(s.overlay is .None) {
-                return .None
+            let need_redraw = false
+            if s.visual_bell_ticks > 0u8 {
+                s.visual_bell_ticks -= 1u8
+                need_redraw = true
             }
-            s.cursor_idle_ticks += 1u64
-            s.cursor_blink_on = !s.cursor_blink_on
-            .Redraw
+            if s.bell_msg_ticks > 0u8 {
+                s.bell_msg_ticks -= 1u8
+                if s.bell_msg_ticks == 0u8 {
+                    s.status_msg = ""
+                    s.status_is_err = false
+                    need_redraw = true
+                }
+            }
+            if !(s.theme_overrides.cursor is .None) && (s.overlay is .None) {
+                s.cursor_idle_ticks += 1u64
+                s.cursor_blink_on = !s.cursor_blink_on
+                need_redraw = true
+            }
+            if need_redraw { .Redraw } else { .None }
         },
     }
 }

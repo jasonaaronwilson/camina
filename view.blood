@@ -1515,10 +1515,11 @@ priv fn draw_modeline(
         },
         .None => elide_path_front(s.buffers[idx].name, label_budget, wm),
     }
-    let bg = if is_active { th.raised } else { th.sunken }
-    let name_fg = if is_active { th.title.foreground } else { th.quiet.foreground }
+    let bell_flash = is_active && s.visual_bell_ticks > 0u8
+    let bg = if bell_flash { th.warn.foreground } else if is_active { th.raised } else { th.sunken }
+    let name_fg = if bell_flash { th.base } else if is_active { th.title.foreground } else { th.quiet.foreground }
     let name_attrs = if is_active { th.title.attributes } else { 0u16 }
-    let pos_fg = if is_active { th.text.foreground } else { th.faint.foreground }
+    let pos_fg = if bell_flash { th.base } else if is_active { th.text.foreground } else { th.faint.foreground }
     let pad = tui.Insets { left: left_pad_u64.to_u8(), right: 1u8 }
 
     let read_only = s.buffers[idx].kind is .Image | .Hexl
@@ -1529,7 +1530,9 @@ priv fn draw_modeline(
     } else {
         "---"
     }
-    let state_fg = if dirty {
+    let state_fg = if bell_flash {
+        th.base
+    } else if dirty {
         th.warn.foreground
     } else if is_active {
         th.ok.foreground

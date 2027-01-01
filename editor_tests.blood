@@ -5077,3 +5077,40 @@ test "C-q quoted-insert inserts literal control chars like ^L, TAB, and ESC" {
         assert s.buffers[0u64].text_view() == "\u{0c}\t\u{1b}\u{07}"
     }
 }
+
+test "moving past BOF or EOF triggers visual bell and temporary message" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.buffers[0u64] = Buffer.new(1u64, "bell.txt", .None, "hello")
+        s.buffers[0u64].caret = 0u64
+
+        // C-b at beginning of buffer rings bell and shows temporary message
+        let _ = press_key(mut s, 'b', terminal.MOD_CTRL)
+        assert s.visual_bell_ticks > 0u8
+        assert s.bell_msg_ticks > 0u8
+        assert s.status_msg == "Beginning of buffer"
+
+        // First tick ends visual flash while message remains briefly
+        let _ = s.handle_msg(.CursorBlinkTick)
+        assert s.visual_bell_ticks == 0u8
+        assert s.status_msg == "Beginning of buffer"
+
+        // Second tick clears temporary message
+        let _ = s.handle_msg(.CursorBlinkTick)
+        assert s.bell_msg_ticks == 0u8
+        assert s.status_msg == ""
+
+        // Move to EOF and press C-f -> "End of buffer" + visual bell
+        s.buffers[0u64].move_buffer_end()
+        let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
+        assert s.visual_bell_ticks > 0u8
+        assert s.status_msg == "End of buffer"
+
+        // C-n on last line also triggers "End of buffer"
+        let _ = s.handle_msg(.CursorBlinkTick)
+        let _ = s.handle_msg(.CursorBlinkTick)
+        let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
+        assert s.visual_bell_ticks > 0u8
+        assert s.status_msg == "End of buffer"
+    }
+}

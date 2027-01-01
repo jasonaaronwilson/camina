@@ -39,6 +39,7 @@ pub enum Msg {
     InsertKillEntry { idx: u64 },
     OpenHunkMenu { line: u64 },
     RevertHunkAtLine { line: u64 },
+    ApplyEdgeVersion { line: u64, idx: u64 },
 }
 
 /// Active Emacs key prefix state.
@@ -4179,6 +4180,10 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
         if code == terminal.KEY_ENTER || (mods == 0u8 && (code == 'r' || code == 'R')) {
             return s.handle_msg(Msg.RevertHunkAtLine { line })
         }
+        if mods == 0u8 && code >= '1' && code <= '9' {
+            let idx = (code - '1').to_u64()
+            return s.handle_msg(Msg.ApplyEdgeVersion { line, idx })
+        }
         return .Redraw
     }
     if s.overlay is .AvyJump {
@@ -5765,7 +5770,7 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
             .Redraw
         },
         .OpenHunkMenu { line } => {
-            if s.buffers[s.active].hunk_preview_at_line(line) is .Some(_) {
+            if s.buffers[s.active].edge_timeline_at_line(line) is .Some(_) {
                 s.overlay = .HunkMenu { line }
             } else {
                 s.set_status("No diff hunk at line ${line + 1u64}", false)
@@ -5786,6 +5791,23 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
                 s.set_status("Reverted hunk", false)
             } else {
                 s.set_status("No diff hunk at line ${line + 1u64}", false)
+            }
+            .Redraw
+        },
+        .ApplyEdgeVersion { line, idx } => {
+            if s.overlay is .HunkMenu { .. } {
+                close_overlay(mut s)
+            }
+            if s.buffers[s.active].kind is .Hexl {
+                s.set_status("Buffer is read-only (hexl-mode)", false)
+            } else if s.buffers[s.active].apply_edge_version_at_line(line, idx) is .Some(lbl) {
+                s.iedit = IeditState.empty()
+                sync_other_pane_after_edit(mut s)
+                let (ew, eh) = s.editor_dims()
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+                s.set_status("Restored edge to ${lbl}", false)
+            } else {
+                s.set_status("Already at that version", false)
             }
             .Redraw
         },

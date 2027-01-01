@@ -62,6 +62,8 @@ priv fn gutter_git_color(mark: GitLineMark, th: tui.Theme, ov: ThemeOverrides) -
             .Some(sp) => resolve_color_spec(sp, th.depth, th.danger.foreground),
             .None => th.danger.foreground,
         },
+        .Multi => th.accent.foreground,
+        .History => th.quiet.foreground,
         .None => th.faint.foreground,
     }
 }
@@ -71,6 +73,8 @@ priv fn gutter_git_glyph(mark: GitLineMark) -> str {
         .Added => "+",
         .Modified => "~",
         .Deleted => "-",
+        .Multi => "±",
+        .History => ".",
         .None => " ",
     }
 }
@@ -2112,13 +2116,16 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
 }
 
 priv fn draw_hunk_menu_overlay(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16, line: u64) {
-    let .Some(prev) = s.buffers[s.active].hunk_preview_at_line(line) else {
+    let .Some(tl) = s.buffers[s.active].edge_timeline_at_line(line) else {
         return
     }
     let modal_w: u16 = std.num.min<u16>(76u16, if vw > 4u16 { vw - 4u16 } else { vw })
-    let max_lines: u64 = 12u64
-    let shown = 0u64
-    let title = "Hunk (line ${line + 1u64})"
+    let vcount = tl.versions.len()
+    let title = if vcount > 2u64 {
+        "Edge (line ${line + 1u64}) — ${vcount} versions"
+    } else {
+        "Hunk (line ${line + 1u64})"
+    }
     v.overlay(
         "hunk_menu",
         width: .fixed(modal_w),
@@ -2135,18 +2142,36 @@ priv fn draw_hunk_menu_overlay(mut s: EditorState, mut v: tui.View<Msg>, th: tui
         v.on_backdrop_click(Msg.DismissOverlay)
         v.text(title, foreground: th.title.foreground, bold: true)
         v.divider(foreground: th.border, border: .Single)
-        for i in 0u64..prev.old_lines.len() {
-            if shown >= max_lines { break }
-            v.text_untrusted("- ${prev.old_lines[i]}", foreground: th.danger.foreground)
-            shown += 1u64
-        }
-        for i in 0u64..prev.new_lines.len() {
-            if shown >= max_lines { break }
-            v.text_untrusted("+ ${prev.new_lines[i]}", foreground: th.ok.foreground)
-            shown += 1u64
-        }
-        if prev.old_lines.len() + prev.new_lines.len() > max_lines {
-            v.text("...", foreground: th.faint.foreground)
+        for vi in 0u64..vcount {
+            let ver = tl.versions[vi]
+            let is_cur = ver.is_current
+            let hdr_fg = if is_cur { th.ok.foreground } else if vi == 0u64 { th.danger.foreground } else { th.accent.foreground }
+            let hdr_bg = if is_cur { th.selected } else { th.overlay }
+            let tag = if is_cur { "* ${ver.label} (current)" } else { "${vi + 1u64} ${ver.label}" }
+            v.indexed(vi) { mut v =>
+                v.col_keyed("edge_ver", width: .Fill, background: hdr_bg, hover_background: if is_cur { hdr_bg } else { th.raised }) { mut v =>
+                    if !is_cur {
+                        v.on_click(Msg.ApplyEdgeVersion { line, idx: vi })
+                    }
+                    v.text(tag, foreground: hdr_fg, bold: true)
+                    if ver.lines.len() == 0u64 {
+                        v.text("  (empty)", foreground: th.faint.foreground)
+                    } else {
+                        let cap = std.num.min<u64>(ver.lines.len(), if vcount > 4u64 { 2u64 } else { 4u64 })
+                        for li in 0u64..cap {
+                            let pfx = if is_cur { "  + " } else { "  - " }
+                            let lfg = if is_cur { th.ok.foreground } else { th.text.foreground }
+                            v.text_untrusted("${pfx}${ver.lines[li]}", foreground: lfg)
+                        }
+                        if ver.lines.len() > cap {
+                            v.text("  ... (${ver.lines.len() - cap} more)", foreground: th.faint.foreground)
+                        }
+                    }
+                }
+            }
+            if vi + 1u64 < vcount {
+                v.divider(foreground: th.border, border: .Single)
+            }
         }
         v.divider(foreground: th.border, border: .Single)
         v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
@@ -2158,6 +2183,8 @@ priv fn draw_hunk_menu_overlay(mut s: EditorState, mut v: tui.View<Msg>, th: tui
                 v.on_click(Msg.DismissOverlay)
                 v.text("Esc Close", foreground: th.faint.foreground)
             }
+            v.spacer(.Fill, .fixed(1u16))
+            v.text("Click version or 1-${vcount}", foreground: th.faint.foreground)
         }
     }
 }

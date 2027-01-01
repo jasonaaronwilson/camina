@@ -43,6 +43,7 @@ pub struct Buffer {
     priv git_marks: Vec<GitLineMark>,
     priv has_git_diff: bool,
     pub diff_base: Option<str> = .None,
+    pub disk_base: Option<str> = .None,
     pub kind: BufferKind = .File,
     pub is_ansi: bool = false,
     pub ansi_spans: Vec<AnsiSpan>,
@@ -323,6 +324,20 @@ pub fn Buffer.mark_saved(mut b: Buffer, path: str, move new_name: str) {
     b.dirty = false
     b.saved_undo_len = .Some(b.doc.undo_len())
     b.undo_tree.mark_saved()
+    b.sync()
+    let full = if b.is_narrowed {
+        let s = std.text.with_capacity(b.narrow_prefix.len() + b.cache.len() + b.narrow_suffix.len())
+        s.push(b.narrow_prefix)
+        s.push(b.cache)
+        s.push(b.narrow_suffix)
+        s
+    } else {
+        b.cache.clone()
+    }
+    b.disk_base = .Some(full)
+    if b.diff_base is .Some(_) {
+        recompute_live_diff_marks(mut b)
+    }
 }
 
 /// Replaces buffer contents with freshly read disk text (resetting history and cursor).
@@ -347,6 +362,7 @@ pub fn Buffer.replace_all_from_disk(mut b: Buffer, move raw_text: str) {
     b.cache_valid = false
     b.sync()
     b.undo_tree = UndoTree.new(b.cache.clone(), 0u64)
+    b.disk_base = .Some(b.cache.clone())
 }
 
 /// Restricts the visible and editable portion of the buffer to bytes `[lo..hi)`.
@@ -444,10 +460,18 @@ pub fn Buffer.clear_git_marks(mut b: Buffer) {
     b.has_git_diff = false
 }
 
-/// Sets the base snapshot (`HEAD` or saved text) used for live in-memory gutter marks and hunk revert.
+/// Sets the base snapshot (`HEAD`) used for live in-memory gutter marks and hunk revert.
 pub fn Buffer.set_diff_base(mut b: Buffer, move base: Option<str>) {
     b.diff_base = move base
     recompute_live_diff_marks(mut b)
+}
+
+/// Sets the saved-on-disk snapshot used alongside `HEAD` and `opened` for edge time travel.
+pub fn Buffer.set_disk_base(mut b: Buffer, move base: Option<str>) {
+    b.disk_base = move base
+    if b.diff_base is .Some(_) {
+        recompute_live_diff_marks(mut b)
+    }
 }
 
 priv fn recompute_live_diff_marks(mut b: Buffer) {
@@ -466,9 +490,266 @@ priv fn recompute_live_diff_marks(mut b: Buffer) {
     } else {
         b.cache.clone()
     }
-    let hunks = compute_diff_hunks(base, full)
-    let marks = marks_from_hunks(hunks, b.line_count())
+    let total_lines = b.line_count()
+    let hunks = compute_diff_hunks(base.clone(), full.clone())
+    let marks = marks_from_hunks(hunks, total_lines)
+    let disk_opt: Option<str> = match b.disk_base {
+        .Some(d) => if d != base && d != full { .Some(d.clone()) } else { .None },
+        .None => .None,
+    }
+    if move disk_opt is .Some(disk_txt) {
+        let dh = compute_diff_hunks(disk_txt, full.clone())
+        let dmarks = marks_from_hunks(dh, total_lines)
+        if dmarks.len() > 0u64 {
+            if marks.len() == 0u64 {
+                marks = Vec.filled<GitLineMark>(total_lines, .None)
+            }
+            let lim = std.num.min<u64>(marks.len(), dmarks.len())
+            for i in 0u64..lim {
+                if !(dmarks[i] is .None) {
+                    if marks[i] is .None {
+                        marks[i] = .History
+                    } else if !(marks[i] is .History) {
+                        marks[i] = .Multi
+                    }
+                }
+            }
+        }
+    }
+    // Also surface a quiet `.` marker for lines matching HEAD where the previous undo node differed (roll-forward).
+    let prev_opt: Option<str> = if b.undo_tree.current < b.undo_tree.nodes.len() {
+        match b.undo_tree.nodes[b.undo_tree.current].parent {
+            .Some(pid) => if pid < b.undo_tree.nodes.len() && b.undo_tree.nodes[pid].text != full {
+                .Some(b.undo_tree.nodes[pid].text.clone())
+            } else {
+                .None
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    if move prev_opt is .Some(prev_txt) {
+        let ph = compute_diff_hunks(prev_txt, full)
+        let pmarks = marks_from_hunks(ph, total_lines)
+        if pmarks.len() > 0u64 {
+            if marks.len() == 0u64 {
+                marks = Vec.filled<GitLineMark>(total_lines, .None)
+            }
+            let lim = std.num.min<u64>(marks.len(), pmarks.len())
+            for i in 0u64..lim {
+                if !(pmarks[i] is .None) && (marks[i] is .None) {
+                    marks[i] = .History
+                }
+            }
+        }
+    }
     b.set_git_marks(move marks)
+}
+
+/// One distinct snapshot version of a single edge (hunk) in the buffer.
+pub struct EdgeVersion {
+    pub label: str,
+    pub lines: Vec<str>,
+    pub trailing_nl: bool,
+    pub is_current: bool,
+}
+
+/// Timeline of distinct known versions for one edge covering `[start_line .. end_line)`.
+pub struct EdgeTimeline {
+    pub start_line: u64,
+    pub end_line: u64,
+    pub versions: Vec<EdgeVersion>,
+}
+
+priv fn str_vecs_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn slice_edge_from_snapshot(snap: str, cur_text: str, start_line: u64, end_line: u64) -> (Vec<str>, bool) {
+    let out = Vec.new<str>()
+    let snap_lines = split_diff_lines(snap)
+    let cur_lines = split_diff_lines(cur_text)
+    let hunks = compute_diff_hunks(snap, cur_text)
+    // Walk current lines [start_line .. end_line) and collect matching snapshot lines via hunks.
+    let old_lo = start_line
+    let old_hi = end_line
+    let shift_lo = 0i64
+    let shift_hi = 0i64
+    let exact_hit = false
+    for i in 0u64..hunks.len() {
+        let h = hunks[i]
+        let h_end = h.new_start + h.new_count
+        if h.new_start <= start_line && h_end >= end_line {
+            // Current edge sits entirely inside this hunk.
+            let before = start_line - h.new_start
+            let after = h_end - end_line
+            if before == 0u64 && after == 0u64 {
+                old_lo = h.old_start
+                old_hi = h.old_start + h.old_count
+                exact_hit = true
+                break
+            }
+        }
+        if h_end <= start_line {
+            shift_lo += h.old_count.to_i64() - h.new_count.to_i64()
+        }
+        if h_end <= end_line {
+            shift_hi += h.old_count.to_i64() - h.new_count.to_i64()
+        }
+    }
+    if !exact_hit {
+        let lo_i = start_line.to_i64() + shift_lo
+        let hi_i = end_line.to_i64() + shift_hi
+        old_lo = if lo_i < 0i64 { 0u64 } else { lo_i.to_u64() }
+        old_hi = if hi_i < 0i64 { 0u64 } else { hi_i.to_u64() }
+    }
+    if old_lo > snap_lines.len() { old_lo = snap_lines.len() }
+    if old_hi > snap_lines.len() { old_hi = snap_lines.len() }
+    if old_hi < old_lo { old_hi = old_lo }
+    let _ = cur_lines
+    for k in old_lo..old_hi {
+        out.push(snap_lines[k].clone())
+    }
+    let has_nl = snap.ends_with("\n") || cur_text.ends_with("\n")
+    (out, has_nl)
+}
+
+priv fn push_distinct_edge_version(mut versions: Vec<EdgeVersion>, label: str, move lines: Vec<str>, trailing_nl: bool, is_current: bool) {
+    for i in 0u64..versions.len() {
+        if str_vecs_eq(versions[i].lines, lines) {
+            if is_current {
+                versions[i].is_current = true
+            }
+            return
+        }
+    }
+    versions.push(EdgeVersion { label: label.clone(), lines: move lines, trailing_nl, is_current })
+}
+
+priv fn find_hunk_at_line(base_text: str, cur_text: str, total_lines: u64, target_line: u64) -> Option<DiffHunk> {
+    let hunks = compute_diff_hunks(base_text, cur_text)
+    for i in 0u64..hunks.len() {
+        let h = hunks[i]
+        let hit = if h.new_count == 0u64 {
+            let anchor = if h.new_start == 0u64 {
+                0u64
+            } else {
+                std.num.min<u64>(h.new_start - 1u64, total_lines.saturating_sub(1u64))
+            }
+            target_line == anchor
+        } else {
+            target_line >= h.new_start && target_line < h.new_start + h.new_count
+        }
+        if hit { return .Some(h) }
+    }
+    .None
+}
+
+/// Computes the distinct known versions (`HEAD`, `opened`, `disk`, `current`) for the edge at 0-based `target_line`.
+pub fn Buffer.edge_timeline_at_line(mut b: Buffer, target_line: u64) -> Option<EdgeTimeline> {
+    b.sync()
+    if b.is_narrowed { return .None }
+    let total_lines = b.line_count()
+    let found: Option<DiffHunk> = .None
+    if b.diff_base is .Some(head_b) {
+        found = find_hunk_at_line(head_b, b.cache, total_lines, target_line)
+    }
+    if found is .None {
+        if b.disk_base is .Some(disk_b) {
+            found = find_hunk_at_line(disk_b, b.cache, total_lines, target_line)
+        }
+    }
+    if found is .None && b.undo_tree.current < b.undo_tree.nodes.len() {
+        if b.undo_tree.nodes[b.undo_tree.current].parent is .Some(pid) {
+            if pid < b.undo_tree.nodes.len() {
+                found = find_hunk_at_line(b.undo_tree.nodes[pid].text, b.cache, total_lines, target_line)
+            }
+        }
+    }
+    let .Some(hunk) = found else { return .None }
+    let start_line = hunk.new_start
+    let end_line = hunk.new_start + hunk.new_count
+
+    let versions = Vec.new<EdgeVersion>()
+    // 1. HEAD (if diff_base is set)
+    if b.diff_base is .Some(head_txt) {
+        let (h_lines, h_nl) = slice_edge_from_snapshot(head_txt, b.cache, start_line, end_line)
+        push_distinct_edge_version(mut versions, "HEAD", move h_lines, h_nl, false)
+    }
+    // 2. opened (UndoTree root node 0)
+    if b.undo_tree.nodes.len() > 0u64 {
+        let open_txt = b.undo_tree.nodes[0].text
+        let (o_lines, o_nl) = slice_edge_from_snapshot(open_txt, b.cache, start_line, end_line)
+        push_distinct_edge_version(mut versions, "opened", move o_lines, o_nl, false)
+    }
+    // 3. Intermediate UndoTree edits that touched this edge (deduplicated)
+    let tn = b.undo_tree.nodes.len()
+    let max_total_versions = 9u64
+    if tn > 1u64 {
+        for ni in 1u64..tn {
+            if versions.len() + 2u64 >= max_total_versions { break }
+            let node_txt = b.undo_tree.nodes[ni].text
+            if node_txt == b.cache { continue }
+            let (n_lines, n_nl) = slice_edge_from_snapshot(node_txt, b.cache, start_line, end_line)
+            let is_sav_node = b.undo_tree.saved_node is .Some(sn) && sn == ni
+            let lbl = if is_sav_node {
+                "disk"
+            } else {
+                "edit: ${b.undo_tree.nodes[ni].label}"
+            }
+            push_distinct_edge_version(mut versions, lbl, move n_lines, n_nl, false)
+        }
+    }
+    // 4. disk (last saved version on disk)
+    if b.disk_base is .Some(disk_txt) {
+        let (d_lines, d_nl) = slice_edge_from_snapshot(disk_txt, b.cache, start_line, end_line)
+        push_distinct_edge_version(mut versions, "disk", move d_lines, d_nl, false)
+    }
+    // 5. current
+    let cur_lines = split_diff_lines(b.cache)
+    let c_lines = Vec.new<str>()
+    for ci in start_line..end_line {
+        if ci < cur_lines.len() { c_lines.push(cur_lines[ci].clone()) }
+    }
+    push_distinct_edge_version(mut versions, "current", move c_lines, b.cache.ends_with("\n"), true)
+
+    .Some(EdgeTimeline { start_line, end_line, versions })
+}
+
+/// Replaces just the edge at `target_line` with `versions[version_idx]` from its `EdgeTimeline`.
+pub fn Buffer.apply_edge_version_at_line(mut b: Buffer, target_line: u64, version_idx: u64) -> Option<str> {
+    let .Some(tl) = b.edge_timeline_at_line(target_line) else { return .None }
+    if version_idx >= tl.versions.len() { return .None }
+    let ver = tl.versions[version_idx]
+    if ver.is_current { return .None }
+    b.sync()
+    let start_off = if tl.start_line < b.line_starts.len() {
+        b.line_starts[tl.start_line]
+    } else {
+        b.cache.len()
+    }
+    let end_off = if tl.end_line < b.line_starts.len() {
+        b.line_starts[tl.end_line]
+    } else {
+        b.cache.len()
+    }
+    let repl = std.text.with_capacity(64u64)
+    for k in 0u64..ver.lines.len() {
+        repl.push(ver.lines[k])
+        if k + 1u64 < ver.lines.len() || ver.trailing_nl {
+            repl.push("\n")
+        }
+    }
+    if apply_replace(mut b, start_off, end_off, move repl) {
+        .Some(ver.label.clone())
+    } else {
+        .None
+    }
 }
 
 /// Line-level preview of a single diff hunk for the gutter click popup.
@@ -1049,9 +1330,7 @@ priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bo
     b.sync()
     let new_hi = delta.at + delta.inserted_len
     let new_slice = if delta.inserted_len > 0u64 && new_hi <= b.cache.len() { b.cache[delta.at..new_hi].clone() } else { "" }
-    if b.diff_base is .Some(_) {
-        recompute_live_diff_marks(mut b)
-    } else {
+    if !(b.diff_base is .Some(_)) {
         shift_git_marks(mut b, old_lines, b.line_starts.len(), edit_line, at_line_start)
     }
     b.caret = ui.doc.boundary(b.cache, delta.at + delta.inserted_len, ui.doc.Edge.After)
@@ -1072,6 +1351,9 @@ priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bo
     let caret_full = if b.is_narrowed { b.narrow_prefix.len() + b.caret } else { b.caret }
     let line_1based = edit_line + 1u64
     b.undo_tree.record_edit(full_now, caret_full, edit_at_full, line_1based, old_slice, new_slice, delta.deleted_len, delta.inserted_len)
+    if b.diff_base is .Some(_) {
+        recompute_live_diff_marks(mut b)
+    }
     true
 }
 

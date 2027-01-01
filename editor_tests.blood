@@ -4604,10 +4604,11 @@ test "live diff marks update on unsaved edits and revert-hunk reverts only the h
         assert b.git_line_mark(5u64) == .Added
 
         // Revert only the first hunk ("TOP alpha" -> "alpha"); "zeta" stays intact!
+        // Line 0 now matches HEAD again, with a quiet `.` (.History) marker so you can roll forward.
         b.caret = 0u64
         assert b.revert_hunk_at_caret()
         assert b.text_view() == "alpha\nbeta\ngamma\ndelta\nepsilon\nzeta\n"
-        assert b.git_line_mark(0u64) == .None
+        assert b.git_line_mark(0u64) == .History
         assert b.git_line_mark(5u64) == .Added
 
         // Gutter click opens hunk preview overlay and 'r' reverts only that hunk.
@@ -4623,13 +4624,62 @@ test "live diff marks update on unsaved edits and revert-hunk reverts only the h
         let app = tui.TestApp.new<Msg>(80u16, 24u16)
         draw_and_audit(mut app, mut s, "hunk-menu")
         assert app.contains("Hunk (line 1)")
+        assert app.contains("HEAD")
         assert app.contains("- one")
         assert app.contains("+ MOD one")
         assert app.contains("r Revert")
         let _ = press_key(mut s, 'r', 0u8)
         assert s.overlay is .None
         assert s.buffers[s.active].text_view() == "one\ntwo\nthree\n"
-        assert !s.buffers[s.active].has_git_marks()
+        assert s.buffers[s.active].git_line_mark(0u64) == .History
+        // Clicking the `.` marker lets you roll forward back to "MOD one".
+        let _ = s.handle_msg(Msg.OpenHunkMenu { line: 0u64 })
+        assert s.overlay is .HunkMenu { line: 0u64 }
+        let _ = press_key(mut s, '2', 0u8)
+        assert s.buffers[s.active].text_view() == "MOD one\ntwo\nthree\n"
+    }
+}
+
+test "edge timeline shows Multi (±) marker when HEAD, disk, and current diverge and restores each" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 80u16
+        s.viewport_rows = 24u16
+        // Start with HEAD = "head\nkeep\n"
+        s.buffers[s.active] = Buffer.new(1u64, "edge.txt", .Some("/tmp/edge.txt"), "head\nkeep\n")
+        s.buffers[s.active].set_diff_base(.Some("head\nkeep\n"))
+
+        // Edit line 1 to "saved" and mark saved on disk -> normal Modified mark (~).
+        s.buffers[s.active].caret = 0u64
+        let _ = s.buffers[s.active].insert_text("saved-")
+        s.buffers[s.active].mark_saved("/tmp/edge.txt", "edge.txt")
+        assert s.buffers[s.active].git_line_mark(0u64) == .Modified
+
+        // Edit line 1 again without saving -> HEAD, disk, and current all differ -> Multi (±)!
+        s.buffers[s.active].caret = 0u64
+        let _ = s.buffers[s.active].insert_text("unsaved-")
+        assert s.buffers[s.active].git_line_mark(0u64) == .Multi
+
+        let .Some(tl) = s.buffers[s.active].edge_timeline_at_line(0u64) else {
+            assert false
+            return
+        }
+        assert tl.versions.len() == 3u64
+        assert tl.versions[0].label == "HEAD"
+        assert tl.versions[1].label == "disk"
+        assert tl.versions[2].label == "current"
+
+        // Open popup and press '2' to restore just this edge to "disk" ("saved-head\nkeep\n").
+        let _ = s.handle_msg(Msg.OpenHunkMenu { line: 0u64 })
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "edge-timeline")
+        assert app.contains("3 versions")
+        assert app.contains("1 HEAD")
+        assert app.contains("2 disk")
+        let _ = press_key(mut s, '2', 0u8)
+        assert s.overlay is .None
+        assert s.buffers[s.active].text_view() == "saved-head\nkeep\n"
+        assert s.buffers[s.active].git_line_mark(0u64) == .Modified
     }
 }
 

@@ -9,6 +9,8 @@ pub enum GitLineMark {
     Added,
     Modified,
     Deleted,
+    Multi,
+    History,
 }
 
 /// Result of running a `git` subprocess.

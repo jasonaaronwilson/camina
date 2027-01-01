@@ -37,6 +37,8 @@ pub enum Msg {
     CursorBlinkTick,
     JumpUndoNode { node_id: u64 },
     InsertKillEntry { idx: u64 },
+    OpenHunkMenu { line: u64 },
+    RevertHunkAtLine { line: u64 },
 }
 
 /// Active Emacs key prefix state.
@@ -85,6 +87,7 @@ pub enum OverlayKind {
     RegisterKey { op: RegisterOp },
     BrowseKillRing,
     PasswordPrompt { buf_id: u64 },
+    HunkMenu { line: u64 },
 }
 
 /// One recorded keyboard event inside an Emacs-style keyboard macro.
@@ -4168,6 +4171,16 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
     if s.overlay is .PasswordPrompt { buf_id } {
         return handle_password_prompt_key(mut s, buf_id, code, key, mods)
     }
+    if s.overlay is .HunkMenu { line } {
+        if code == terminal.KEY_ESCAPE || is_ctrl(code, key, mods, 'g') || (mods == 0u8 && (code == 'q' || code == 'Q')) {
+            close_overlay(mut s)
+            return .Redraw
+        }
+        if code == terminal.KEY_ENTER || (mods == 0u8 && (code == 'r' || code == 'R')) {
+            return s.handle_msg(Msg.RevertHunkAtLine { line })
+        }
+        return .Redraw
+    }
     if s.overlay is .AvyJump {
         return handle_avy_key(mut s, code, key, mods)
     }
@@ -4537,7 +4550,7 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
         .ExtCmdList => return handle_ext_cmd_list_key(mut s, code, key, mods),
         .ExtCmdEdit => return handle_ext_cmd_edit_key(mut s, code, key, mods),
         .TopMenu => return handle_top_menu_key(mut s, code, key, mods),
-        .None | .AvyJump | .RegisterKey { .. } | .BrowseKillRing | .PasswordPrompt { .. } => .Redraw,
+        .None | .AvyJump | .RegisterKey { .. } | .BrowseKillRing | .PasswordPrompt { .. } | .HunkMenu { .. } => .Redraw,
     }
 }
 
@@ -5749,6 +5762,31 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
                 s.kill_filter = ""
             }
             insert_kill_history_idx(mut s, idx)
+            .Redraw
+        },
+        .OpenHunkMenu { line } => {
+            if s.buffers[s.active].hunk_preview_at_line(line) is .Some(_) {
+                s.overlay = .HunkMenu { line }
+            } else {
+                s.set_status("No diff hunk at line ${line + 1u64}", false)
+            }
+            .Redraw
+        },
+        .RevertHunkAtLine { line } => {
+            if s.overlay is .HunkMenu { .. } {
+                close_overlay(mut s)
+            }
+            if s.buffers[s.active].kind is .Hexl {
+                s.set_status("Buffer is read-only (hexl-mode)", false)
+            } else if s.buffers[s.active].revert_hunk_at_line(line) {
+                s.iedit = IeditState.empty()
+                sync_other_pane_after_edit(mut s)
+                let (ew, eh) = s.editor_dims()
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+                s.set_status("Reverted hunk", false)
+            } else {
+                s.set_status("No diff hunk at line ${line + 1u64}", false)
+            }
             .Redraw
         },
         .ToggleRightPanel => { s.right_panel_open = !s.right_panel_open; .Redraw },

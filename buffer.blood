@@ -471,18 +471,23 @@ priv fn recompute_live_diff_marks(mut b: Buffer) {
     b.set_git_marks(move marks)
 }
 
-/// Reverts only the diff hunk under the caret back to `diff_base`, leaving all other hunks untouched.
-pub fn Buffer.revert_hunk_at_caret(mut b: Buffer) -> bool {
+/// Line-level preview of a single diff hunk for the gutter click popup.
+pub struct HunkPreview {
+    pub hunk: DiffHunk,
+    pub old_lines: Vec<str>,
+    pub new_lines: Vec<str>,
+}
+
+/// Returns the diff hunk overlapping 0-based `target_line` along with its old and new lines.
+pub fn Buffer.hunk_preview_at_line(mut b: Buffer, target_line: u64) -> Option<HunkPreview> {
     let base_opt: Option<str> = match b.diff_base {
         .Some(t) => .Some(t.clone()),
         .None => .None,
     }
-    let .Some(base) = move base_opt else { return false }
+    let .Some(base) = move base_opt else { return .None }
     b.sync()
-    if b.is_narrowed { return false }
+    if b.is_narrowed { return .None }
     let hunks = compute_diff_hunks(base, b.cache)
-    if hunks.len() == 0u64 { return false }
-    let cur_line = b.line_of_offset(b.caret)
     let found: Option<DiffHunk> = .None
     for i in 0u64..hunks.len() {
         let h = hunks[i]
@@ -492,9 +497,58 @@ pub fn Buffer.revert_hunk_at_caret(mut b: Buffer) -> bool {
             } else {
                 std.num.min<u64>(h.new_start - 1u64, b.line_count().saturating_sub(1u64))
             }
-            cur_line == anchor
+            target_line == anchor
         } else {
-            cur_line >= h.new_start && cur_line < h.new_start + h.new_count
+            target_line >= h.new_start && target_line < h.new_start + h.new_count
+        }
+        if hit {
+            found = .Some(h)
+            break
+        }
+    }
+    let .Some(hunk) = found else { return .None }
+    let base_lines = split_diff_lines(base)
+    let cur_lines = split_diff_lines(b.cache)
+    let old_out = Vec.new<str>()
+    for k in 0u64..hunk.old_count {
+        let bi = hunk.old_start + k
+        if bi < base_lines.len() {
+            old_out.push(base_lines[bi].clone())
+        }
+    }
+    let new_out = Vec.new<str>()
+    for k in 0u64..hunk.new_count {
+        let ci = hunk.new_start + k
+        if ci < cur_lines.len() {
+            new_out.push(cur_lines[ci].clone())
+        }
+    }
+    .Some(HunkPreview { hunk, old_lines: old_out, new_lines: new_out })
+}
+
+/// Reverts only the diff hunk overlapping 0-based `target_line` back to `diff_base`.
+pub fn Buffer.revert_hunk_at_line(mut b: Buffer, target_line: u64) -> bool {
+    let base_opt: Option<str> = match b.diff_base {
+        .Some(t) => .Some(t.clone()),
+        .None => .None,
+    }
+    let .Some(base) = move base_opt else { return false }
+    b.sync()
+    if b.is_narrowed { return false }
+    let hunks = compute_diff_hunks(base, b.cache)
+    if hunks.len() == 0u64 { return false }
+    let found: Option<DiffHunk> = .None
+    for i in 0u64..hunks.len() {
+        let h = hunks[i]
+        let hit = if h.new_count == 0u64 {
+            let anchor = if h.new_start == 0u64 {
+                0u64
+            } else {
+                std.num.min<u64>(h.new_start - 1u64, b.line_count().saturating_sub(1u64))
+            }
+            target_line == anchor
+        } else {
+            target_line >= h.new_start && target_line < h.new_start + h.new_count
         }
         if hit {
             found = .Some(h)
@@ -503,7 +557,6 @@ pub fn Buffer.revert_hunk_at_caret(mut b: Buffer) -> bool {
     }
     let .Some(hunk) = found else { return false }
     let base_lines = split_diff_lines(base)
-    let total_lines = b.line_count()
     let start_off = if hunk.new_start < b.line_starts.len() {
         b.line_starts[hunk.new_start]
     } else {
@@ -525,8 +578,13 @@ pub fn Buffer.revert_hunk_at_caret(mut b: Buffer) -> bool {
             }
         }
     }
-    let _ = total_lines
     apply_replace(mut b, start_off, end_off, move repl)
+}
+
+/// Reverts only the diff hunk under the caret back to `diff_base`, leaving all other hunks untouched.
+pub fn Buffer.revert_hunk_at_caret(mut b: Buffer) -> bool {
+    let cur_line = b.line_of_offset(b.caret)
+    b.revert_hunk_at_line(cur_line)
 }
 
 /// Whether this buffer currently has any non-empty cached git diff gutter markers.

@@ -103,7 +103,12 @@ priv fn draw_gutter(
                     let m = buf.git_line_mark(ln)
                     if !(m is .None) {
                         let txt = if show_line_numbers { gutter_git_glyph(m) } else { "${gutter_git_glyph(m)} " }
-                        v.text(txt, width: .fixed(git_col_w), height: .fixed(1u16), foreground: gutter_git_color(m, th, ov), background: row_bg, bold: is_active)
+                        v.indexed(ln) { mut v =>
+                            v.box_keyed("git_gutter", width: .fixed(git_col_w), height: .fixed(1u16), background: row_bg, hover_background: th.selected) { mut v =>
+                                v.on_click(Msg.OpenHunkMenu { line: ln })
+                                v.text(txt, width: .fixed(git_col_w), height: .fixed(1u16), foreground: gutter_git_color(m, th, ov), background: row_bg, bold: is_active)
+                            }
+                        }
                     } else if is_hl {
                         let txt = if show_line_numbers { " " } else { "  " }
                         v.text(txt, width: .fixed(git_col_w), height: .fixed(1u16), background: row_bg)
@@ -613,7 +618,12 @@ priv fn draw_gutter_row_cell(
             let m = buf.git_line_mark(ln)
             if !(m is .None) {
                 let txt = if show_ln { gutter_git_glyph(m) } else { "${gutter_git_glyph(m)} " }
-                v.text(txt, width: .fixed(git_col_w), height: .fixed(1u16), foreground: gutter_git_color(m, th, ov), background: row_bg, bold: true)
+                v.indexed(ln) { mut v =>
+                    v.box_keyed("git_gutter_w", width: .fixed(git_col_w), height: .fixed(1u16), background: row_bg, hover_background: th.selected) { mut v =>
+                        v.on_click(Msg.OpenHunkMenu { line: ln })
+                        v.text(txt, width: .fixed(git_col_w), height: .fixed(1u16), foreground: gutter_git_color(m, th, ov), background: row_bg, bold: true)
+                    }
+                }
             } else {
                 let txt = if show_ln { " " } else { "  " }
                 v.text(txt, width: .fixed(git_col_w), height: .fixed(1u16), background: row_bg)
@@ -2094,8 +2104,60 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
             .ExtCmdList => draw_ext_cmd_list_modal(s, mut v, th, vw, vh),
             .ExtCmdEdit => draw_ext_cmd_edit_modal(mut s, mut v, th, vw, vh),
             .TopMenu => draw_top_menu_overlay(s, mut v, th),
+            .HunkMenu { line } => draw_hunk_menu_overlay(mut s, mut v, th, vw, vh, line),
             .WriteFile | .GotoLine | .SetTabWidthPrompt | .SetFillColumnPrompt | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .RenameBuffer | .NewThemePrompt | .ISearch { .. } | .PasswordPrompt { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
             .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmSaveThemeOnQuit | .ConfirmMakeDir | .AvyJump | .RegisterKey { .. } | .BrowseKillRing => (),
+        }
+    }
+}
+
+priv fn draw_hunk_menu_overlay(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16, vh: u16, line: u64) {
+    let .Some(prev) = s.buffers[s.active].hunk_preview_at_line(line) else {
+        return
+    }
+    let modal_w: u16 = std.num.min<u16>(76u16, if vw > 4u16 { vw - 4u16 } else { vw })
+    let max_lines: u64 = 12u64
+    let shown = 0u64
+    let title = "Hunk (line ${line + 1u64})"
+    v.overlay(
+        "hunk_menu",
+        width: .fixed(modal_w),
+        height: .Hug,
+        anchor: .TopCenter,
+        offset_y: if vh > 8u16 { 2i16 } else { 0i16 },
+        background: th.overlay,
+        border: .Rounded,
+        border_color: th.border_focus,
+        padding: .x(1u8),
+        backdrop: true,
+        trap_focus: true,
+    ) { mut v =>
+        v.on_backdrop_click(Msg.DismissOverlay)
+        v.text(title, foreground: th.title.foreground, bold: true)
+        v.divider(foreground: th.border, border: .Single)
+        for i in 0u64..prev.old_lines.len() {
+            if shown >= max_lines { break }
+            v.text_untrusted("- ${prev.old_lines[i]}", foreground: th.danger.foreground)
+            shown += 1u64
+        }
+        for i in 0u64..prev.new_lines.len() {
+            if shown >= max_lines { break }
+            v.text_untrusted("+ ${prev.new_lines[i]}", foreground: th.ok.foreground)
+            shown += 1u64
+        }
+        if prev.old_lines.len() + prev.new_lines.len() > max_lines {
+            v.text("...", foreground: th.faint.foreground)
+        }
+        v.divider(foreground: th.border, border: .Single)
+        v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+            v.box_keyed("btn_hunk_revert", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.RevertHunkAtLine { line })
+                v.text("r Revert", foreground: th.danger.foreground, bold: true)
+            }
+            v.box_keyed("btn_hunk_close", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
+                v.on_click(Msg.DismissOverlay)
+                v.text("Esc Close", foreground: th.faint.foreground)
+            }
         }
     }
 }

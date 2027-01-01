@@ -50,6 +50,7 @@ pub enum Prefix {
     CtrlC,
     MetaG,
     Esc,
+    QuotedInsert,
     Custom { first: KeyStroke },
 }
 
@@ -3427,6 +3428,15 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
             s.last_was_kill = false
             .Redraw
         },
+        .QuotedInsert => {
+            if s.buffers[s.active].kind is .Hexl {
+                s.set_status("Buffer is read-only (hexl-mode)", false)
+            } else {
+                s.prefix = .QuotedInsert
+                s.set_status("C-q-", false)
+            }
+            .Redraw
+        },
     }
 }
 
@@ -5122,6 +5132,14 @@ priv fn handle_normal_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> 
         s.buffers[s.active].recenter(eh)
         s.status_msg = ""
         s.status_is_err = false
+    } else if is_ctrl(code, key, mods, 'q') {
+        if s.buffers[s.active].kind is .Hexl {
+            s.set_status("Buffer is read-only (hexl-mode)", false)
+        } else {
+            s.prefix = .QuotedInsert
+            s.set_status("C-q-", false)
+        }
+        return .Redraw
     } else if is_alt(code, key, mods, 'q') {
         s.fill_paragraph_active()
     } else if is_alt(code, key, mods, '/') {
@@ -5403,6 +5421,79 @@ priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8
     handle_normal_key(mut s, code, key, mods)
 }
 
+/// Handles the keystroke immediately following `C-q` (`quoted-insert`).
+priv fn handle_quoted_insert_key(mut s: EditorState, code: u32, key: u32, mods: u8) -> tui.Action {
+    let mb = mod_bits(mods)
+    let has_ctrl = (mb & terminal.MOD_CTRL) != 0u8
+    let cp_opt: Option<u32> = if has_ctrl {
+        let base_ch = if key >= 0x41u32 && key <= 0x5au32 {
+            key + 0x20u32
+        } else if key >= 0x61u32 && key <= 0x7au32 {
+            key
+        } else if code >= 0x41u32 && code <= 0x5au32 {
+            code + 0x20u32
+        } else if code >= 0x61u32 && code <= 0x7au32 {
+            code
+        } else {
+            0u32
+        }
+        if base_ch >= 0x61u32 && base_ch <= 0x7au32 {
+            .Some(base_ch - 0x60u32)
+        } else if code == 0x20u32 || key == 0x20u32 || code == 0x40u32 || key == 0x40u32 {
+            .Some(0u32)
+        } else if code >= 0x01u32 && code <= 0x1fu32 {
+            .Some(code)
+        } else if code >= 0x5bu32 && code <= 0x5fu32 {
+            .Some(code - 0x40u32)
+        } else {
+            .None
+        }
+    } else if code == terminal.KEY_TAB {
+        .Some(0x09u32)
+    } else if code == terminal.KEY_ENTER {
+        .Some(0x0au32)
+    } else if code == terminal.KEY_ESCAPE {
+        .Some(0x1bu32)
+    } else if code == terminal.KEY_BACKSPACE {
+        .Some(0x7fu32)
+    } else if code >= 0x20u32 && code <= 0x10ffffu32 && !(code >= 0xd800u32 && code <= 0xdfffu32) {
+        .Some(code)
+    } else {
+        .None
+    }
+    let .Some(cp) = cp_opt else {
+        s.set_status("Unsupported quoted key", false)
+        return .Redraw
+    }
+    let .Some(ch) = std.text.Char.check(cp) else {
+        s.set_status("Invalid scalar value", false)
+        return .Redraw
+    }
+    let ins = ""
+    ins.push_char(ch)
+    let _ = s.buffers[s.active].insert_text(ins)
+    sync_other_pane_after_edit(mut s)
+    let (ew, eh) = s.editor_dims()
+    s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+    s.last_was_kill = false
+    if cp >= 0x01u32 && cp <= 0x1au32 {
+        let lbl = ""
+        if std.text.Char.check(cp + 0x40u32) is .Some(lc) {
+            lbl.push_char(lc)
+        }
+        s.set_status("Inserted ^${lbl}", false)
+    } else if cp == 0x00u32 {
+        s.set_status("Inserted ^@", false)
+    } else if cp == 0x1bu32 {
+        s.set_status("Inserted ^[", false)
+    } else if cp == 0x7fu32 {
+        s.set_status("Inserted ^?", false)
+    } else {
+        s.set_status("", false)
+    }
+    .Redraw
+}
+
 /// Dispatches a single key press event (ignoring releases).
 pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     if kind == terminal.KEY_RELEASE { return .None }
@@ -5443,6 +5534,11 @@ pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mod
             .CtrlXREsc => {
                 s.prefix_arg = .None
                 handle_ctrl_x_r_esc_key(mut s, code, key, mods)
+            },
+            .QuotedInsert => {
+                s.prefix = .None
+                s.prefix_arg = .None
+                handle_quoted_insert_key(mut s, code, key, mods)
             },
             .CtrlC => {
                 s.prefix_arg = .None

@@ -120,6 +120,7 @@ pub enum CommandId {
     BrowseKillRing,
     SmartscanNext,
     SmartscanPrev,
+    QuotedInsert,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
@@ -221,6 +222,7 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 93u32, title: "browse-kill-ring", hint: "Search and insert from last 20 cuts in the right panel", shortcut: "M-y", group: "Edit" })
     cmds.push(tui.CommandSpec { id: 94u32, title: "smartscan-next", hint: "Jump to next exact occurrence of symbol at point", shortcut: "M-n", group: "Navigation" })
     cmds.push(tui.CommandSpec { id: 95u32, title: "smartscan-prev", hint: "Jump to previous exact occurrence of symbol at point", shortcut: "M-p", group: "Navigation" })
+    cmds.push(tui.CommandSpec { id: 96u32, title: "quoted-insert", hint: "Insert the next keystroke literally (e.g. C-q C-l for ^L)", shortcut: "C-q", group: "Edit" })
     cmds
 }
 
@@ -323,6 +325,7 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         93u32 => .Some(.BrowseKillRing),
         94u32 => .Some(.SmartscanNext),
         95u32 => .Some(.SmartscanPrev),
+        96u32 => .Some(.QuotedInsert),
         _ => .None,
     }
 }
@@ -447,6 +450,7 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "browse-kill-ring" | "kill-ring" => .Some(.BrowseKillRing),
         "smartscan-next" | "symbol-next" => .Some(.SmartscanNext),
         "smartscan-prev" | "symbol-prev" => .Some(.SmartscanPrev),
+        "quoted-insert" => .Some(.QuotedInsert),
         _ => .None,
     }
 }

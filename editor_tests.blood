@@ -5044,3 +5044,36 @@ test "software cursor uses configured color on blank lines and whitespace and bl
         assert s.handle_msg(.CursorBlinkTick) is .None
     }
 }
+
+test "C-q quoted-insert inserts literal control chars like ^L, TAB, and ESC" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.buffers[0u64] = Buffer.new(1u64, "quote.txt", .None, "")
+        s.buffers[0u64].caret = 0u64
+
+        // C-q C-l inserts literal form feed (0x0c) and renders visually as "^L"
+        let _ = press_key(mut s, 'q', terminal.MOD_CTRL)
+        assert s.prefix is .QuotedInsert
+        let _ = press_key(mut s, 'l', terminal.MOD_CTRL)
+        assert s.prefix is .None
+        assert s.buffers[0u64].text_view() == "\u{0c}"
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "quoted-insert-ff")
+        assert std.text.contains(app.rt.capture_row(1u64), "^L")
+
+        // C-q TAB inserts literal tab
+        let _ = press_key(mut s, 'q', terminal.MOD_CTRL)
+        let _ = press_key(mut s, terminal.KEY_TAB, 0u8)
+        assert s.buffers[0u64].text_view() == "\u{0c}\t"
+
+        // C-q ESC inserts literal escape (0x1b)
+        let _ = press_key(mut s, 'q', terminal.MOD_CTRL)
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        assert s.buffers[0u64].text_view() == "\u{0c}\t\u{1b}"
+
+        // C-q C-g inserts literal BEL (0x07) instead of cancelling
+        let _ = press_key(mut s, 'q', terminal.MOD_CTRL)
+        let _ = press_key(mut s, 'g', terminal.MOD_CTRL)
+        assert s.buffers[0u64].text_view() == "\u{0c}\t\u{1b}\u{07}"
+    }
+}

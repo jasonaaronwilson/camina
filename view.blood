@@ -375,6 +375,56 @@ priv fn draw_avy_editor_line(
     }
 }
 
+priv fn is_display_ctrl_byte(b: u8) -> bool {
+    (b < 0x20u8 && b != 0x09u8) || b == 0x7fu8
+}
+
+priv fn line_has_ctrl(line: view str) -> bool {
+    let bs: [u8] = line
+    for i in 0u64..bs.len() {
+        if is_display_ctrl_byte(bs[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn expand_ctrl_line(line: str) -> str {
+    let bs: [u8] = line
+    let out = ""
+    let i = 0u64
+    while i < bs.len() {
+        let b = bs[i]
+        if is_display_ctrl_byte(b) {
+            out.push_char('^')
+            if b == 0x7fu8 {
+                out.push_char('?')
+            } else if std.text.Char.check((b + 0x40u8).to_u32()) is .Some(ch) {
+                out.push_char(ch)
+            }
+            i += 1u64
+        } else {
+            let next = std.text.next_grapheme(line, i)
+            let end = if next > i { next } else { i + 1u64 }
+            out.push(line[i..end])
+            i = end
+        }
+    }
+    out
+}
+
+priv fn orig_byte_to_ctrl_expanded(line: view str, target: u64) -> u64 {
+    let bs: [u8] = line
+    let limit = std.num.min<u64>(target, bs.len())
+    let extra = 0u64
+    for i in 0u64..limit {
+        if is_display_ctrl_byte(bs[i]) {
+            extra += 1u64
+        }
+    }
+    limit + extra
+}
+
 priv fn draw_static_editor_line(
     mut v: tui.View<Msg>,
     th: tui.Theme,
@@ -391,7 +441,9 @@ priv fn draw_static_editor_line(
     tab_width: u64,
 ) {
     let has_tab = line_has_tab(line_slice)
-    let disp_line = if has_tab { expand_tabs_line(line_slice, tab_width, wm) } else { line_slice.clone() }
+    let tab_line = if has_tab { expand_tabs_line(line_slice, tab_width, wm) } else { line_slice.clone() }
+    let has_ctrl = line_has_ctrl(tab_line)
+    let disp_line = if has_ctrl { expand_ctrl_line(tab_line) } else { tab_line }
     let eff_sel = if has_tab { map_range_for_tabs(line_slice, sel_vis, tab_width, wm) } else { sel_vis }
     let eff_search = if has_tab { map_range_for_tabs(line_slice, search_vis, tab_width, wm) } else { search_vis }
     let (lead_spaces, byte_start, byte_end) = slice_line_horizontal(disp_line, scroll_x, pane_w, wm)
@@ -834,7 +886,9 @@ priv fn draw_active_editor_pane(
                         syntax.lex_line(mut lexer, line_slice, mut spans)
                     }
                     let has_tab = line_has_tab(line_slice)
-                    let disp_line = if has_tab { expand_tabs_line(line_slice.clone(), tab_width, wm) } else { line_slice.clone() }
+                    let tab_line = if has_tab { expand_tabs_line(line_slice.clone(), tab_width, wm) } else { line_slice.clone() }
+                    let has_ctrl = !is_ansi && line_has_ctrl(tab_line)
+                    let disp_line = if has_ctrl { expand_ctrl_line(tab_line.clone()) } else { tab_line }
                     let segs = wrap_line_segments(disp_line, pane_w, wm)
                     let sel_line = clamp_line_range(sel_opt, ls, le)
                     let search_line = clamp_line_range(search_opt, ls, le)
@@ -842,7 +896,8 @@ priv fn draw_active_editor_pane(
                     let eff_search = if has_tab { map_range_for_tabs(line_slice, search_line, tab_width, wm) } else { search_line }
                     let disp_caret_off = if ln == caret_line {
                         let rel_caret = if s.buffers[idx].caret > ls { s.buffers[idx].caret - ls } else { 0u64 }
-                        if has_tab { orig_byte_to_expanded(line_slice, rel_caret, tab_width, wm) } else { rel_caret }
+                        let t_off = if has_tab { orig_byte_to_expanded(line_slice, rel_caret, tab_width, wm) } else { rel_caret }
+                        if has_ctrl { orig_byte_to_ctrl_expanded(tab_line, t_off) } else { t_off }
                     } else {
                         0u64
                     }
@@ -1122,18 +1177,24 @@ priv fn draw_active_editor_pane(
                             draw_avy_editor_line(mut v, th, disp_line, scroll_x, pane_w, wm, line_hints, row_bg)
                         } else if ln == caret_line {
                             let has_tab = line_has_tab(line_slice)
-                            let disp_line = if has_tab { expand_tabs_line(line_slice.clone(), tab_width, wm) } else { line_slice.clone() }
-                            let disp_caret_col = if has_tab {
-                                let rel_caret = if s.buffers[idx].caret > ls { s.buffers[idx].caret - ls } else { 0u64 }
-                                visual_col_with_tabs(line_slice, rel_caret, tab_width, wm)
+                            let tab_line = if has_tab { expand_tabs_line(line_slice.clone(), tab_width, wm) } else { line_slice.clone() }
+                            let has_ctrl = !is_ansi && line_has_ctrl(tab_line)
+                            let disp_line = if has_ctrl { expand_ctrl_line(tab_line.clone()) } else { tab_line }
+                            let rel_caret_base = if s.buffers[idx].caret > ls { s.buffers[idx].caret - ls } else { 0u64 }
+                            let disp_caret_off = if has_tab || has_ctrl {
+                                let t_off = if has_tab { orig_byte_to_expanded(line_slice, rel_caret_base, tab_width, wm) } else { rel_caret_base }
+                                if has_ctrl { orig_byte_to_ctrl_expanded(tab_line, t_off) } else { t_off }
+                            } else {
+                                rel_caret_base
+                            }
+                            let disp_caret_col = if has_tab || has_ctrl {
+                                ui.tokens.str_width_range_with(disp_line, 0u64, std.num.min<u64>(disp_caret_off, disp_line.len()), wm, 0u64)
                             } else {
                                 caret_col
                             }
                             let eff_search = if has_tab { map_range_for_tabs(line_slice, search_line, tab_width, wm) } else { search_line }
                             let eff_sel = if has_tab { map_range_for_tabs(line_slice, sel_line, tab_width, wm) } else { sel_line }
                             if cursor_st_opt is .Some(cursor_st) {
-                                let rel_caret_raw = if s.buffers[idx].caret > ls { s.buffers[idx].caret - ls } else { 0u64 }
-                                let disp_caret_off = if has_tab { orig_byte_to_expanded(line_slice, rel_caret_raw, tab_width, wm) } else { rel_caret_raw }
                                 draw_soft_cursor_segment(
                                     mut v, th, ov, depth, line_slice, disp_line.clone(),
                                     0u64, disp_line.len(), scroll_x, pane_w, disp_caret_off,
@@ -1405,6 +1466,7 @@ priv fn draw_modeline(
             .CtrlC => "C-c-",
             .MetaG => "M-g-",
             .Esc => "ESC-",
+            .QuotedInsert => "C-q-",
             .Custom { first } => "${format_key_stroke(first)}-",
             .None => "",
         }

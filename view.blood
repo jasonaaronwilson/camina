@@ -826,6 +826,42 @@ priv fn draw_active_editor_pane(
         draw_image_pane(s, mut v, th, editor_h, s.buffers[idx])
         return
     }
+    if s.buffers[idx].name == "*git-status*" {
+        let row_h: tui.Sizing = if fixed_height { .fixed(editor_h.to_u16()) } else { .Fill }
+        let total = s.buffers[idx].line_count()
+        let top_ln = s.buffers[idx].scroll_y
+        v.keyed(pane_key) { mut v =>
+            v.col(width: .Fill, height: row_h, background: th.base, padding: .x(1u8), clip: true) { mut v =>
+                let shown = 0u64
+                let ln = top_ln
+                while shown < editor_h && ln < total {
+                    let (ls, le) = s.buffers[idx].line_bounds(ln)
+                    let line_s = s.buffers[idx].text_view()[ls..le]
+                    if ln == 0u64 {
+                        v.text_untrusted(line_s, width: .Fill, height: .fixed(1u16), foreground: th.title.foreground, bold: true)
+                    } else if parse_git_status_link(line_s) is .Some((_rel, is_del)) {
+                        let fg = if is_del { th.danger.foreground } else { th.link.foreground }
+                        let suffix = if is_del { "  (click to restore)" } else { "" }
+                        v.indexed(ln) { mut v =>
+                            v.row_keyed("gs_link", width: .Fill, height: .fixed(1u16), background: th.base, hover_background: th.selected, gap: 0u8) { mut v =>
+                                v.on_click(Msg.GitStatusClick { line: ln })
+                                v.text_untrusted(line_s, foreground: fg, attributes: ui.tokens.ATTR_UNDERLINE)
+                                if suffix.len() > 0u64 {
+                                    v.text(suffix, foreground: th.faint.foreground)
+                                }
+                            }
+                        }
+                    } else {
+                        v.text_untrusted(line_s, width: .Fill, height: .fixed(1u16), foreground: th.text.foreground)
+                    }
+                    ln += 1u64
+                    shown += 1u64
+                }
+                v.spacer(.Fill, .Fill)
+            }
+        }
+        return
+    }
     let gutter_w = s.gutter_width_for(idx)
     let vw = s.viewport_cols.to_u64()
     let pane_w = if vw > gutter_w { vw - gutter_w } else { 1u64 }
@@ -1581,7 +1617,7 @@ priv fn draw_modeline(
 
 priv fn draw_echo_area(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme) {
     v.row_keyed("echo", width: .Fill, height: .fixed(1u16), background: th.sunken, padding: .x(1u8)) { mut v =>
-        if s.overlay is .ConfirmQuit | .ConfirmKillBuffer | .ConfirmMakeDir {
+        if s.overlay is .ConfirmQuit | .ConfirmKillBuffer | .ConfirmMakeDir | .ConfirmRestoreFile {
             v.text_untrusted(s.status_msg, foreground: th.warn.foreground, bold: true)
         } else if s.status_msg.len() > 0u64 {
             let fg = if s.status_is_err { th.danger.foreground } else { th.text.foreground }
@@ -2110,7 +2146,7 @@ pub fn draw_editor(mut s: EditorState, mut v: tui.View<Msg>) {
             .TopMenu => draw_top_menu_overlay(s, mut v, th),
             .HunkMenu { line } => draw_hunk_menu_overlay(mut s, mut v, th, vw, vh, line),
             .WriteFile | .GotoLine | .SetTabWidthPrompt | .SetFillColumnPrompt | .CompilePrompt | .GrepFindPrompt | .ShellCommandPrompt | .RenameBuffer | .NewThemePrompt | .ISearch { .. } | .PasswordPrompt { .. } => draw_minibuffer(mut s, mut v, th, vw, vh),
-            .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmSaveThemeOnQuit | .ConfirmMakeDir | .AvyJump | .RegisterKey { .. } | .BrowseKillRing => (),
+            .None | .ConfirmKillBuffer | .ConfirmQuit | .ConfirmSaveThemeOnQuit | .ConfirmMakeDir | .ConfirmRestoreFile | .AvyJump | .RegisterKey { .. } | .BrowseKillRing => (),
         }
     }
 }

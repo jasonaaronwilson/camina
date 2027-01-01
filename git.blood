@@ -467,3 +467,64 @@ pub fn git_head_text_for_file(file_path: str) -> Option<str> needs { Git } {
     }
     .Some(res.stdout)
 }
+
+/// Parses a single line from `git status` output into `(relative_path, is_deleted)`.
+pub fn parse_git_status_link(raw_line: str) -> Option<(str, bool)> {
+    let bs: [u8] = raw_line
+    if bs.len() == 0u64 || bs[0] != '\t' {
+        return .None
+    }
+    let rest = raw_line[1u64..raw_line.len()].trim()
+    if rest.len() == 0u64 {
+        return .None
+    }
+    if rest.starts_with("deleted:") {
+        let p = rest[8u64..rest.len()].trim()
+        if p.len() > 0u64 { return .Some((p.clone(), true)) }
+        return .None
+    }
+    if rest.starts_with("modified:") {
+        let p = rest[9u64..rest.len()].trim()
+        if p.len() > 0u64 { return .Some((p.clone(), false)) }
+        return .None
+    }
+    if rest.starts_with("new file:") {
+        let p = rest[9u64..rest.len()].trim()
+        if p.len() > 0u64 { return .Some((p.clone(), false)) }
+        return .None
+    }
+    if rest.starts_with("both modified:") {
+        let p = rest[14u64..rest.len()].trim()
+        if p.len() > 0u64 { return .Some((p.clone(), false)) }
+        return .None
+    }
+    if rest.starts_with("renamed:") {
+        let after = rest[8u64..rest.len()].trim()
+        let ab: [u8] = after
+        let arrow = -1i64
+        if ab.len() >= 4u64 {
+            for i in 0u64..(ab.len() - 3u64) {
+                if ab[i] == ' ' && ab[i + 1u64] == '-' && ab[i + 2u64] == '>' && ab[i + 3u64] == ' ' {
+                    arrow = i.to_i64()
+                }
+            }
+        }
+        let target = if arrow >= 0i64 {
+            after[(arrow.to_u64() + 4u64)..after.len()].trim()
+        } else {
+            after
+        }
+        if target.len() > 0u64 { return .Some((target.clone(), false)) }
+        return .None
+    }
+    // Untracked file entry (tab-indented path without a colon prefix).
+    if rest.starts_with("typechange:") || rest.starts_with("copied:") {
+        return .None
+    }
+    .Some((rest.clone(), false))
+}
+
+/// Restores a deleted (or modified) file from `HEAD` via `git checkout -- <path>`.
+pub fn git_restore_file(cwd: str, path: str) -> GitRunResult needs { Git } {
+    Git.run(cwd, ["-c", "color.ui=never", "checkout", "--", path.clone()])
+}

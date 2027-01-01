@@ -43,6 +43,7 @@ pub enum Msg {
     JumpEdgeLine { line: u64 },
     PrevEdge,
     NextEdge,
+    GitStatusClick { line: u64 },
 }
 
 /// Active Emacs key prefix state.
@@ -92,6 +93,7 @@ pub enum OverlayKind {
     BrowseKillRing,
     PasswordPrompt { buf_id: u64 },
     HunkMenu { line: u64 },
+    ConfirmRestoreFile,
 }
 
 /// One recorded keyboard event inside an Emacs-style keyboard macro.
@@ -205,6 +207,8 @@ pub struct EditorState {
     pub cursor_idle_ticks: u64 = 0u64,
     pub visual_bell_ticks: u8 = 0u8,
     pub bell_msg_ticks: u8 = 0u8,
+    pub git_status_cwd: str = "",
+    pub pending_restore_path: str = "",
     pub active_theme_name: str = "dark",
     pub custom_themes: Vec<CustomThemeEntry> = [],
     pub theme_saved_name: str = "dark",
@@ -1375,8 +1379,10 @@ pub fn EditorState.show_git_diff(mut s: EditorState) needs { Git } {
 
 /// Runs `git status` and displays it in `*git-status*` (`M-x git-status`).
 priv fn show_git_status_with_header(mut s: EditorState, header: str, quiet_if_not_repo: bool) -> bool needs { Git } {
-    match git_repo_status(resolve_git_cwd(mut s)) {
+    let cwd = resolve_git_cwd(mut s)
+    match git_repo_status(cwd.clone()) {
         .Ok { text } => {
+            s.git_status_cwd = cwd
             let body = if text.len() == 0u64 { "(Clean working tree)\n" } else { move text }
             let hdr_len = header.len()
             let content = std.text.with_capacity(hdr_len + 2u64 + body.len())
@@ -4291,11 +4297,11 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
         cancel_all(mut s)
         return .Redraw
     }
-    if is_ctrl(code, key, mods, 'y') && !(s.overlay is .ConfirmQuit | .ConfirmKillBuffer | .ConfirmMakeDir) {
+    if is_ctrl(code, key, mods, 'y') && !(s.overlay is .ConfirmQuit | .ConfirmKillBuffer | .ConfirmMakeDir | .ConfirmRestoreFile) {
         let txt = resolve_yank_text(mut s)
         return if txt.len() > 0u64 { handle_paste(mut s, txt) } else { .Redraw }
     }
-    if !(s.overlay is .ConfirmQuit | .ConfirmKillBuffer | .ConfirmMakeDir | .TopMenu | .SelectTheme | .CustomizeTheme | .InstallTheme | .ExtCmdList | .ConfirmSaveThemeOnQuit) {
+    if !(s.overlay is .ConfirmQuit | .ConfirmKillBuffer | .ConfirmMakeDir | .ConfirmRestoreFile | .TopMenu | .SelectTheme | .CustomizeTheme | .InstallTheme | .ExtCmdList | .ConfirmSaveThemeOnQuit) {
         if handle_prompt_emacs_word_key(mut s, code, key, mods) {
             return .Redraw
         }
@@ -4305,6 +4311,31 @@ priv fn handle_overlay_key(mut s: EditorState, code: u32, key: u32, mods: u8) ->
         .ConfirmSaveThemeOnQuit => return .Redraw,
         .ConfirmKillBuffer => return handle_confirm_key(mut s, code, key, mods, true),
         .ConfirmMakeDir => return handle_confirm_mkdir_key(mut s, code, key, mods),
+        .ConfirmRestoreFile => {
+            if code == terminal.KEY_ESCAPE || (mods == 0u8 && (code == 'n' || code == 'N')) {
+                s.pending_restore_path = ""
+                close_overlay(mut s)
+                s.set_status("Cancelled", false)
+                return .Redraw
+            }
+            if code == terminal.KEY_ENTER || (mods == 0u8 && (code == 'y' || code == 'Y')) {
+                let rel = s.pending_restore_path.clone()
+                let cwd = s.git_status_cwd.clone()
+                s.pending_restore_path = ""
+                close_overlay(mut s)
+                if rel.len() > 0u64 {
+                    let res = git_restore_file(cwd, rel.clone())
+                    if res.ok {
+                        let _ = show_git_status_with_header(mut s, "=== Git Status ===", false)
+                        s.set_status("Restored ${rel}", false)
+                    } else {
+                        s.set_status("Failed to restore ${rel}", true)
+                    }
+                }
+                return .Redraw
+            }
+            return .Redraw
+        },
         .CommandPalette | .SwitchBuffer | .FindFile => {
             if code == terminal.KEY_ESCAPE {
                 cancel_all(mut s)
@@ -5890,6 +5921,30 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
                 let (ew, eh) = s.editor_dims()
                 s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
                 s.set_status("Edge at line ${target + 1u64}", false)
+            }
+            .Redraw
+        },
+        .GitStatusClick { line } => {
+            if s.buffers[s.active].name == "*git-status*" {
+                let (ls, le) = s.buffers[s.active].line_bounds(line)
+                let txt = s.buffers[s.active].text_view()
+                if le <= txt.len() && ls <= le {
+                    let row_str = txt[ls..le]
+                    if parse_git_status_link(row_str) is .Some((rel, is_del)) {
+                        if is_del {
+                            s.pending_restore_path = rel.clone()
+                            s.overlay = .ConfirmRestoreFile
+                            s.set_status("Restore deleted file ${rel}? (y/n)", false)
+                        } else {
+                            let full = if s.git_status_cwd.len() > 0u64 {
+                                std.path.normalize("${s.git_status_cwd}/${rel}")
+                            } else {
+                                rel
+                            }
+                            s.open_path(full)
+                        }
+                    }
+                }
             }
             .Redraw
         },

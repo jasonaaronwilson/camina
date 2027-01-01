@@ -40,6 +40,9 @@ pub enum Msg {
     OpenHunkMenu { line: u64 },
     RevertHunkAtLine { line: u64 },
     ApplyEdgeVersion { line: u64, idx: u64 },
+    JumpEdgeLine { line: u64 },
+    PrevEdge,
+    NextEdge,
 }
 
 /// Active Emacs key prefix state.
@@ -3387,7 +3390,7 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
         },
         .UndoTreeVisualize => {
             s.left_panel_open = !s.left_panel_open
-            s.set_status(if s.left_panel_open { "Undo tree opened (click node to jump)" } else { "Undo tree closed" }, false)
+            s.set_status(if s.left_panel_open { "Edges panel opened (click edge to jump)" } else { "Edges panel closed" }, false)
             .Redraw
         },
         .UndoTreeNextBranch => {
@@ -5808,6 +5811,52 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
                 s.set_status("Restored edge to ${lbl}", false)
             } else {
                 s.set_status("Already at that version", false)
+            }
+            .Redraw
+        },
+        .JumpEdgeLine { line } => {
+            s.buffers[s.active].jump_to_line_start(line)
+            let (ew, eh) = s.editor_dims()
+            s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+            s.set_status("Edge at line ${line + 1u64}", false)
+            .Redraw
+        },
+        .PrevEdge => {
+            let edges = s.buffers[s.active].list_diff_edges(1u64)
+            if edges.len() == 0u64 {
+                s.set_status("No diff edges", false)
+            } else {
+                let cur_line = s.buffers[s.active].line_of_offset(s.buffers[s.active].caret)
+                let target = edges[edges.len() - 1u64].line
+                for i in 0u64..edges.len() {
+                    if edges[i].line < cur_line {
+                        target = edges[i].line
+                    }
+                }
+                s.buffers[s.active].jump_to_line_start(target)
+                let (ew, eh) = s.editor_dims()
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+                s.set_status("Edge at line ${target + 1u64}", false)
+            }
+            .Redraw
+        },
+        .NextEdge => {
+            let edges = s.buffers[s.active].list_diff_edges(1u64)
+            if edges.len() == 0u64 {
+                s.set_status("No diff edges", false)
+            } else {
+                let cur_line = s.buffers[s.active].line_of_offset(s.buffers[s.active].caret)
+                let target = edges[0].line
+                for i in 0u64..edges.len() {
+                    if edges[i].line > cur_line {
+                        target = edges[i].line
+                        break
+                    }
+                }
+                s.buffers[s.active].jump_to_line_start(target)
+                let (ew, eh) = s.editor_dims()
+                s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
+                s.set_status("Edge at line ${target + 1u64}", false)
             }
             .Redraw
         },

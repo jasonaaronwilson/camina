@@ -721,6 +721,102 @@ pub fn Buffer.edge_timeline_at_line(mut b: Buffer, target_line: u64) -> Option<E
     .Some(EdgeTimeline { start_line, end_line, versions })
 }
 
+/// One diff edge summary for the left `Edges` navigator panel (with compressed context lines).
+pub struct EdgeListEntry {
+    pub line: u64,
+    pub mark: GitLineMark,
+    pub prev_ctx: Option<str>,
+    pub main_lines: Vec<str>,
+    pub next_ctx: Option<str>,
+}
+
+/// Compresses runs of spaces/tabs into a single space (effectively tab width = 1) for compact edge previews.
+priv fn compress_edge_ws(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len()
+    let out = std.text.with_capacity(n)
+    let in_ws = false
+    let started = false
+    for i in 0u64..n {
+        let ch = bs[i]
+        if ch == ' ' || ch == '\t' || ch == '\r' {
+            if started {
+                in_ws = true
+            }
+        } else {
+            if in_ws {
+                out.push(" ")
+                in_ws = false
+            }
+            out.push(s[i..i + 1u64])
+            started = true
+        }
+    }
+    out
+}
+
+/// Moves the caret to the start of 0-based `target_line`.
+pub fn Buffer.jump_to_line_start(mut b: Buffer, target_line: u64) {
+    b.sync()
+    let total = b.line_starts.len()
+    if total == 0u64 {
+        b.caret = 0u64
+        return
+    }
+    let ln = std.num.min<u64>(target_line, total - 1u64)
+    b.caret = b.line_starts[ln]
+    b.mark = .None
+    b.goal_col = .None
+    b.recenter_phase = 0u8
+}
+
+/// Lists all diff edges in the buffer (in line order) with preceding/trailing context lines.
+pub fn Buffer.list_diff_edges(mut b: Buffer, max_main_lines: u64) -> Vec<EdgeListEntry> {
+    let out = Vec.new<EdgeListEntry>()
+    b.sync()
+    let total = b.line_count()
+    if total == 0u64 { return out }
+    let cur_lines = split_diff_lines(b.cache)
+    let n_lines = cur_lines.len()
+    let cap_main = if max_main_lines == 0u64 { 1u64 } else { max_main_lines }
+
+    let ln = 0u64
+    while ln < total {
+        let m = b.git_line_mark(ln)
+        if m is .None {
+            ln += 1u64
+            continue
+        }
+        let start = ln
+        while ln + 1u64 < total && !(b.git_line_mark(ln + 1u64) is .None) {
+            ln += 1u64
+        }
+        let end_excl = ln + 1u64
+        let prev_ctx: Option<str> = if start > 0u64 && start - 1u64 < n_lines {
+            let p = compress_edge_ws(cur_lines[start - 1u64])
+            if p.len() > 0u64 { .Some(p) } else { .None }
+        } else {
+            .None
+        }
+        let main_lines = Vec.new<str>()
+        let take_end = std.num.min<u64>(end_excl, start + cap_main)
+        for i in start..take_end {
+            if i < n_lines {
+                main_lines.push(compress_edge_ws(cur_lines[i]))
+            }
+        }
+        let next_ctx: Option<str> = if end_excl < n_lines {
+            let nx = compress_edge_ws(cur_lines[end_excl])
+            if nx.len() > 0u64 { .Some(nx) } else { .None }
+        } else {
+            .None
+        }
+        out.push(EdgeListEntry { line: start, mark: m, prev_ctx, main_lines, next_ctx })
+        ln = end_excl
+    }
+    out
+}
+
 /// Replaces just the edge at `target_line` with `versions[version_idx]` from its `EdgeTimeline`.
 pub fn Buffer.apply_edge_version_at_line(mut b: Buffer, target_line: u64, version_idx: u64) -> Option<str> {
     let .Some(tl) = b.edge_timeline_at_line(target_line) else { return .None }

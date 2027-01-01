@@ -201,16 +201,26 @@ pub fn draw_top_bar(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, vw: u16
     }
 }
 
-/// Renders the left Undo Tree panel or right Kill Ring history panel.
-pub fn draw_side_panel(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, is_left: bool, panel_w: u16) {
+/// Renders the left Edges navigator panel or right Kill Ring history panel.
+pub fn draw_side_panel(mut s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, is_left: bool, panel_w: u16) {
     if panel_w == 0u16 { return }
     let key = if is_left { "left_panel" } else { "right_panel" }
-    let title = if is_left { "Undo Tree" } else { "Kill Ring" }
+    let title = if is_left { "Edges" } else { "Kill Ring" }
     let close_msg = if is_left { Msg.ToggleLeftPanel } else { Msg.ToggleRightPanel }
     v.col_keyed(key, width: .fixed(panel_w), height: .Fill, background: th.raised, border: .Single, border_color: th.border, padding: .x(1u8), clip: true) { mut v =>
         v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
             v.text(title, foreground: th.title.foreground, bold: true)
             v.spacer(.Fill, .fixed(1u16))
+            if is_left {
+                v.box_keyed("edge_prev", background: th.raised, hover_background: th.selected, padding: .x(0u8)) { mut v =>
+                    v.on_click(Msg.PrevEdge)
+                    v.text("↑", foreground: th.quiet.foreground)
+                }
+                v.box_keyed("edge_next", background: th.raised, hover_background: th.selected, padding: .x(0u8)) { mut v =>
+                    v.on_click(Msg.NextEdge)
+                    v.text("↓", foreground: th.quiet.foreground)
+                }
+            }
             v.box_keyed("panel_close", background: th.raised, hover_background: th.selected, padding: .x(0u8)) { mut v =>
                 v.on_click(close_msg)
                 v.text("x", foreground: th.faint.foreground)
@@ -253,59 +263,49 @@ pub fn draw_side_panel(s: EditorState, mut v: tui.View<Msg>, th: tui.Theme, is_l
             }
             return
         }
-        let tree = s.buffers[s.active].undo_tree
-        let rows = build_undo_tree_rows(tree)
-        let diffs = build_undo_diff_preview(tree, 6u64)
-        let total_rows = rows.len()
-        let avail = if s.viewport_rows > 6u16 { (s.viewport_rows - 6u16).to_u64() } else { 4u64 }
-        let diff_reserve = if diffs.len() > 0u64 { diffs.len() + 2u64 } else { 0u64 }
-        let tree_cap = if avail > diff_reserve { avail - diff_reserve } else { 2u64 }
-        let cur_row = 0u64
-        for ri in 0u64..total_rows {
-            if rows[ri].is_current {
-                cur_row = ri
-                break
+        let edges = s.buffers[s.active].list_diff_edges(2u64)
+        if edges.len() == 0u64 {
+            v.text("(no diff edges)", foreground: th.faint.foreground, italic: true)
+            v.spacer(.Fill, .Fill)
+            return
+        }
+        let cur_line = s.buffers[s.active].line_of_offset(s.buffers[s.active].caret)
+        let active_edge = 0u64
+        for ei in 0u64..edges.len() {
+            if edges[ei].line <= cur_line {
+                active_edge = ei
             }
         }
-        let start = if total_rows > tree_cap && cur_row >= tree_cap {
-            cur_row + 1u64 - tree_cap
-        } else {
-            0u64
-        }
-        let end = std.num.min<u64>(total_rows, start + tree_cap)
-        for ri in start..end {
-            let r = rows[ri]
-            let row_bg = if r.is_current { th.selected } else { th.raised }
-            let m_fg = if r.is_current {
-                th.accent.foreground
-            } else if r.is_saved {
-                th.ok.foreground
-            } else {
-                th.quiet.foreground
-            }
-            let l_fg = if r.is_current { th.text.foreground } else { th.quiet.foreground }
-            v.indexed(r.node_id) { mut v =>
-                v.row_keyed("ut_row", width: .Fill, height: .fixed(1u16), background: row_bg, hover_background: th.selected, gap: 0u8) { mut v =>
-                    v.on_click(Msg.JumpUndoNode { node_id: r.node_id })
-                    if r.prefix.len() > 0u64 {
-                        v.text(r.prefix, foreground: th.faint.foreground, background: row_bg)
+        let ov = s.theme_overrides
+        for ei in 0u64..edges.len() {
+            let e = edges[ei]
+            let is_cur = ei == active_edge
+            let card_bg = if is_cur { th.selected } else { th.raised }
+            let glyph = gutter_git_glyph(e.mark)
+            let g_fg = gutter_git_color(e.mark, th, ov)
+            v.indexed(e.line) { mut v =>
+                v.col_keyed("edge_card", width: .Fill, background: card_bg, hover_background: th.selected) { mut v =>
+                    v.on_click(Msg.JumpEdgeLine { line: e.line })
+                    v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
+                        v.text(glyph, foreground: g_fg, background: card_bg, bold: true)
+                        v.text("L${e.line + 1u64}", foreground: if is_cur { th.title.foreground } else { th.quiet.foreground }, background: card_bg, bold: is_cur)
                     }
-                    v.text("${r.marker} ", foreground: m_fg, background: row_bg, bold: r.is_current || r.is_saved)
-                    v.text_untrusted(r.label, foreground: l_fg, background: row_bg, bold: r.is_current)
+                    if e.prev_ctx is .Some(pc) {
+                        v.text_untrusted("  ${pc}", foreground: th.faint.foreground, background: card_bg)
+                    }
+                    for mi in 0u64..e.main_lines.len() {
+                        v.text_untrusted("${glyph} ${e.main_lines[mi]}", foreground: if is_cur { th.text.foreground } else { th.quiet.foreground }, background: card_bg, bold: is_cur)
+                    }
+                    if e.next_ctx is .Some(nc) {
+                        v.text_untrusted("  ${nc}", foreground: th.faint.foreground, background: card_bg)
+                    }
                 }
+            }
+            if ei + 1u64 < edges.len() {
+                v.divider(foreground: th.border, border: .Single)
             }
         }
         v.spacer(.Fill, .Fill)
-        if diffs.len() > 0u64 {
-            v.divider(foreground: th.border, border: .Single)
-            v.text("Diff:", foreground: th.title.foreground, bold: true)
-            for di in 0u64..diffs.len() {
-                let d = diffs[di]
-                let prefix = if d.is_add { "+ " } else { "- " }
-                let fg = if d.is_add { th.ok.foreground } else { th.danger.foreground }
-                v.text_untrusted("${prefix}${d.text}", foreground: fg)
-            }
-        }
     }
 }
 

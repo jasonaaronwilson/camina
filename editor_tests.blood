@@ -3385,7 +3385,7 @@ test "top bar side panels, cascading menu, and MRU buffer tabs with overflow" {
         assert s.handle_msg(.ToggleRightPanel) is .Redraw
         assert s.right_panel_open
         draw_and_audit(mut app, mut s, "topbar-panels")
-        assert app.contains("Undo Tree")
+        assert app.contains("Edges")
         assert app.contains("Kill Ring")
         assert s.handle_msg(.ToggleLeftPanel) is .Redraw
         assert s.handle_msg(.ToggleRightPanel) is .Redraw
@@ -4513,22 +4513,18 @@ test "undo-tree preserves alternate branches, renders ASCII tree in left panel, 
         assert s.buffers[s.active].undo_tree.node_count() == 3u64
         assert s.buffers[s.active].undo_tree.nodes[0].children.len() == 2u64
 
-        // Open left panel with C-c u and verify Undo Tree + diff render
+        // Open left panel with C-c u and verify Edges panel renders
         let _ = press_key(mut s, 'c', terminal.MOD_CTRL)
         let _ = press_key(mut s, 'u', 0u8)
         assert s.left_panel_open
         let app = tui.TestApp.new<Msg>(100u16, 24u16)
-        draw_and_audit(mut app, mut s, "undo-tree")
+        draw_and_audit(mut app, mut s, "edges-panel")
         let full_frame = std.text.with_capacity(2400u64)
         for r in 0u64..24u64 {
             full_frame.push(app.row(r))
             full_frame.push("\n")
         }
-        assert std.text.contains(full_frame, "Undo Tree")
-        assert std.text.contains(full_frame, "init")
-        assert std.text.contains(full_frame, "alpha")
-        assert std.text.contains(full_frame, "beta")
-        assert std.text.contains(full_frame, "Diff:")
+        assert std.text.contains(full_frame, "Edges")
 
         // Switch to sibling branch ("alpha base\n") via undo-tree-next-branch
         let _ = s.execute_command(.UndoTreeNextBranch)
@@ -4537,6 +4533,53 @@ test "undo-tree preserves alternate branches, renders ASCII tree in left panel, 
         // Jump directly to branch 2 via Msg.JumpUndoNode
         let _ = s.handle_msg(Msg.JumpUndoNode { node_id: 2u64 })
         assert s.buffers[s.active].text_view() == "beta base\n"
+    }
+}
+
+test "edges panel lists compressed context lines and navigates with PrevEdge/NextEdge" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.viewport_cols = 100u16
+        s.viewport_rows = 24u16
+        let base = "before1\n\t\tindented   old\nafter1\nmid\nbefore2\nline2\nafter2\n"
+        s.buffers[s.active] = Buffer.new(1u64, "edges.txt", .None, base.clone())
+        s.buffers[s.active].set_diff_base(.Some(base))
+        // Edit line 1 (indented) and line 5 (line2)
+        s.buffers[s.active].jump_to_line_start(1u64)
+        let _ = s.buffers[s.active].insert_text("EDITED ")
+        s.buffers[s.active].jump_to_line_start(5u64)
+        let _ = s.buffers[s.active].insert_text("NEW ")
+        s.left_panel_open = true
+
+        let edges = s.buffers[s.active].list_diff_edges(2u64)
+        assert edges.len() == 2u64
+        assert edges[0].line == 1u64
+        assert edges[0].prev_ctx is .Some("before1")
+        assert edges[0].main_lines[0] == "EDITED indented old"
+        assert edges[0].next_ctx is .Some("after1")
+        assert edges[1].line == 5u64
+
+        // Render panel and verify context lines appear
+        let app = tui.TestApp.new<Msg>(100u16, 24u16)
+        draw_and_audit(mut app, mut s, "edges-nav")
+        let full = std.text.with_capacity(2400u64)
+        for r in 0u64..24u64 {
+            full.push(app.row(r))
+            full.push("\n")
+        }
+        assert std.text.contains(full, "Edges")
+        assert std.text.contains(full, "before1")
+        assert std.text.contains(full, "EDITED indented old")
+        assert std.text.contains(full, "after1")
+
+        // Walk up/down between edges with PrevEdge / NextEdge
+        let _ = s.handle_msg(Msg.PrevEdge)
+        assert s.buffers[s.active].line_of_offset(s.buffers[s.active].caret) == 1u64
+        let _ = s.handle_msg(Msg.NextEdge)
+        assert s.buffers[s.active].line_of_offset(s.buffers[s.active].caret) == 5u64
+        // Wraps from last edge back to first
+        let _ = s.handle_msg(Msg.NextEdge)
+        assert s.buffers[s.active].line_of_offset(s.buffers[s.active].caret) == 1u64
     }
 }
 

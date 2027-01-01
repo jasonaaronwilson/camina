@@ -42,6 +42,7 @@ pub struct Buffer {
     priv last_delta: Option<ui.doc.EditDelta>,
     priv git_marks: Vec<GitLineMark>,
     priv has_git_diff: bool,
+    pub diff_base: Option<str> = .None,
     pub kind: BufferKind = .File,
     pub is_ansi: bool = false,
     pub ansi_spans: Vec<AnsiSpan>,
@@ -441,6 +442,91 @@ pub fn Buffer.set_git_marks(mut b: Buffer, move marks: Vec<GitLineMark>) {
 pub fn Buffer.clear_git_marks(mut b: Buffer) {
     b.git_marks.clear()
     b.has_git_diff = false
+}
+
+/// Sets the base snapshot (`HEAD` or saved text) used for live in-memory gutter marks and hunk revert.
+pub fn Buffer.set_diff_base(mut b: Buffer, move base: Option<str>) {
+    b.diff_base = move base
+    recompute_live_diff_marks(mut b)
+}
+
+priv fn recompute_live_diff_marks(mut b: Buffer) {
+    let base_opt: Option<str> = match b.diff_base {
+        .Some(t) => .Some(t.clone()),
+        .None => .None,
+    }
+    let .Some(base) = move base_opt else { return }
+    b.sync()
+    let full = if b.is_narrowed {
+        let s = std.text.with_capacity(b.narrow_prefix.len() + b.cache.len() + b.narrow_suffix.len())
+        s.push(b.narrow_prefix)
+        s.push(b.cache)
+        s.push(b.narrow_suffix)
+        s
+    } else {
+        b.cache.clone()
+    }
+    let hunks = compute_diff_hunks(base, full)
+    let marks = marks_from_hunks(hunks, b.line_count())
+    b.set_git_marks(move marks)
+}
+
+/// Reverts only the diff hunk under the caret back to `diff_base`, leaving all other hunks untouched.
+pub fn Buffer.revert_hunk_at_caret(mut b: Buffer) -> bool {
+    let base_opt: Option<str> = match b.diff_base {
+        .Some(t) => .Some(t.clone()),
+        .None => .None,
+    }
+    let .Some(base) = move base_opt else { return false }
+    b.sync()
+    if b.is_narrowed { return false }
+    let hunks = compute_diff_hunks(base, b.cache)
+    if hunks.len() == 0u64 { return false }
+    let cur_line = b.line_of_offset(b.caret)
+    let found: Option<DiffHunk> = .None
+    for i in 0u64..hunks.len() {
+        let h = hunks[i]
+        let hit = if h.new_count == 0u64 {
+            let anchor = if h.new_start == 0u64 {
+                0u64
+            } else {
+                std.num.min<u64>(h.new_start - 1u64, b.line_count().saturating_sub(1u64))
+            }
+            cur_line == anchor
+        } else {
+            cur_line >= h.new_start && cur_line < h.new_start + h.new_count
+        }
+        if hit {
+            found = .Some(h)
+            break
+        }
+    }
+    let .Some(hunk) = found else { return false }
+    let base_lines = split_diff_lines(base)
+    let total_lines = b.line_count()
+    let start_off = if hunk.new_start < b.line_starts.len() {
+        b.line_starts[hunk.new_start]
+    } else {
+        b.cache.len()
+    }
+    let end_line = hunk.new_start + hunk.new_count
+    let end_off = if end_line < b.line_starts.len() {
+        b.line_starts[end_line]
+    } else {
+        b.cache.len()
+    }
+    let repl = std.text.with_capacity(64u64)
+    for k in 0u64..hunk.old_count {
+        let bi = hunk.old_start + k
+        if bi < base_lines.len() {
+            repl.push(base_lines[bi])
+            if bi + 1u64 < base_lines.len() || base.ends_with("\n") {
+                repl.push("\n")
+            }
+        }
+    }
+    let _ = total_lines
+    apply_replace(mut b, start_off, end_off, move repl)
 }
 
 /// Whether this buffer currently has any non-empty cached git diff gutter markers.
@@ -905,7 +991,11 @@ priv fn apply_replace(mut b: Buffer, start: u64, end: u64, move text: str) -> bo
     b.sync()
     let new_hi = delta.at + delta.inserted_len
     let new_slice = if delta.inserted_len > 0u64 && new_hi <= b.cache.len() { b.cache[delta.at..new_hi].clone() } else { "" }
-    shift_git_marks(mut b, old_lines, b.line_starts.len(), edit_line, at_line_start)
+    if b.diff_base is .Some(_) {
+        recompute_live_diff_marks(mut b)
+    } else {
+        shift_git_marks(mut b, old_lines, b.line_starts.len(), edit_line, at_line_start)
+    }
     b.caret = ui.doc.boundary(b.cache, delta.at + delta.inserted_len, ui.doc.Edge.After)
     b.mark = .None
     b.goal_col = .None
@@ -1181,7 +1271,11 @@ priv fn step_history(mut b: Buffer, redo: bool) -> bool {
     b.last_delta = .Some(delta)
     b.cache_valid = false
     b.sync()
-    shift_git_marks(mut b, old_lines, b.line_starts.len(), edit_line, at_line_start)
+    if b.diff_base is .Some(_) {
+        recompute_live_diff_marks(mut b)
+    } else {
+        shift_git_marks(mut b, old_lines, b.line_starts.len(), edit_line, at_line_start)
+    }
     b.caret = ui.doc.boundary(b.cache, delta.at + delta.inserted_len, ui.doc.Edge.After)
     b.mark = .None
     b.goal_col = .None
@@ -1225,7 +1319,11 @@ priv fn restore_undo_node(mut b: Buffer, node_id: u64) -> bool {
     }
     b.cache_valid = false
     b.sync()
-    shift_git_marks(mut b, old_lines, b.line_starts.len(), edit_line, at_line_start)
+    if b.diff_base is .Some(_) {
+        recompute_live_diff_marks(mut b)
+    } else {
+        shift_git_marks(mut b, old_lines, b.line_starts.len(), edit_line, at_line_start)
+    }
     b.caret = clamp_char_offset(b.cache, target_caret)
     b.mark = .None
     b.goal_col = .None

@@ -288,3 +288,180 @@ pub fn git_repo_status(cwd: str) -> GitCmdOutput needs { Git } {
         .Failed { message: first_nonempty_line(res.stderr) }
     }
 }
+
+/// One contiguous line-level diff hunk mapping base lines `[old_start .. old_start+old_count)`
+/// to current buffer lines `[new_start .. new_start+new_count)`.
+pub struct DiffHunk {
+    pub old_start: u64,
+    pub old_count: u64,
+    pub new_start: u64,
+    pub new_count: u64,
+}
+
+/// Splits `text` into lines without emitting a phantom trailing empty line after a final `\n`.
+pub fn split_diff_lines(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let bs: [u8] = text
+    let n = bs.len()
+    if n == 0u64 { return out }
+    let pos = 0u64
+    while pos < n {
+        let nl = std.bytes.find_byte(bs, pos, n, '\n')
+        let end = if nl > pos && bs[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+        out.push(text[pos..end].clone())
+        if nl >= n { break }
+        pos = nl + 1u64
+    }
+    out
+}
+
+priv fn push_or_merge_hunk(mut hunks: Vec<DiffHunk>, old_start: u64, old_count: u64, new_start: u64, new_count: u64) {
+    if old_count == 0u64 && new_count == 0u64 { return }
+    let hl = hunks.len()
+    if hl > 0u64 {
+        let prev = hunks[hl - 1u64]
+        if prev.old_start + prev.old_count == old_start && prev.new_start + prev.new_count == new_start {
+            hunks[hl - 1u64] = DiffHunk {
+                old_start: prev.old_start,
+                old_count: prev.old_count + old_count,
+                new_start: prev.new_start,
+                new_count: prev.new_count + new_count,
+            }
+            return
+        }
+    }
+    hunks.push(DiffHunk { old_start, old_count, new_start, new_count })
+}
+
+/// Computes line-level diff hunks between `base_text` and `cur_text`.
+/// Uses prefix/suffix trimming plus bounded LCS DP for accurate multi-hunk adds, edits, and deletes.
+pub fn compute_diff_hunks(base_text: str, cur_text: str) -> Vec<DiffHunk> {
+    let hunks = Vec.new<DiffHunk>()
+    if base_text == cur_text { return hunks }
+    let old_lines = split_diff_lines(base_text)
+    let new_lines = split_diff_lines(cur_text)
+    let on = old_lines.len()
+    let nn = new_lines.len()
+    let common = std.num.min<u64>(on, nn)
+
+    let p = 0u64
+    while p < common && old_lines[p] == new_lines[p] {
+        p += 1u64
+    }
+    let old_rem = on - p
+    let new_rem = nn - p
+    let s = 0u64
+    while s < old_rem && s < new_rem && old_lines[on - 1u64 - s] == new_lines[nn - 1u64 - s] {
+        s += 1u64
+    }
+    let m = on - p - s
+    let n = nn - p - s
+    if m == 0u64 && n == 0u64 { return hunks }
+    if m == 0u64 || n == 0u64 || m * n > 200_000u64 {
+        hunks.push(DiffHunk { old_start: p, old_count: m, new_start: p, new_count: n })
+        return hunks
+    }
+
+    // Bottom-up LCS table of size (m + 1) x (n + 1).
+    let cols = n + 1u64
+    let dp = Vec.filled<u32>((m + 1u64) * cols, 0u32)
+    let i = m
+    while i > 0u64 {
+        i -= 1u64
+        let j = n
+        while j > 0u64 {
+            j -= 1u64
+            let idx = i * cols + j
+            if old_lines[p + i] == new_lines[p + j] {
+                dp[idx] = dp[(i + 1u64) * cols + (j + 1u64)] + 1u32
+            } else {
+                let down = dp[(i + 1u64) * cols + j]
+                let right = dp[i * cols + (j + 1u64)]
+                dp[idx] = if down >= right { down } else { right }
+            }
+        }
+    }
+
+    let oi = 0u64
+    let ni = 0u64
+    while oi < m || ni < n {
+        if oi < m && ni < n && old_lines[p + oi] == new_lines[p + ni] {
+            oi += 1u64
+            ni += 1u64
+        } else if oi < m && (ni == n || dp[(oi + 1u64) * cols + ni] >= dp[oi * cols + (ni + 1u64)]) {
+            push_or_merge_hunk(mut hunks, p + oi, 1u64, p + ni, 0u64)
+            oi += 1u64
+        } else {
+            push_or_merge_hunk(mut hunks, p + oi, 0u64, p + ni, 1u64)
+            ni += 1u64
+        }
+    }
+    hunks
+}
+
+/// Converts line-level `DiffHunk`s into per-line gutter marks (empty `Vec` when clean).
+pub fn marks_from_hunks(hunks: Vec<DiffHunk>, total_lines: u64) -> Vec<GitLineMark> {
+    if total_lines == 0u64 || hunks.len() == 0u64 {
+        return Vec.new<GitLineMark>()
+    }
+    let marks = Vec.filled<GitLineMark>(total_lines, .None)
+    let any_mark = false
+    for hi in 0u64..hunks.len() {
+        let h = hunks[hi]
+        if h.old_count == 0u64 && h.new_count > 0u64 {
+            for k in 0u64..h.new_count {
+                let ln = h.new_start + k
+                if ln < total_lines {
+                    marks[ln] = .Added
+                    any_mark = true
+                }
+            }
+        } else if h.old_count > 0u64 && h.new_count == 0u64 {
+            let ln = if h.new_start == 0u64 {
+                0u64
+            } else {
+                std.num.min<u64>(h.new_start - 1u64, total_lines - 1u64)
+            }
+            if marks[ln] is .None {
+                marks[ln] = .Deleted
+                any_mark = true
+            }
+        } else if h.old_count > 0u64 && h.new_count > 0u64 {
+            let mod_cnt = std.num.min<u64>(h.old_count, h.new_count)
+            for k in 0u64..mod_cnt {
+                let ln = h.new_start + k
+                if ln < total_lines {
+                    marks[ln] = .Modified
+                    any_mark = true
+                }
+            }
+            if h.new_count > h.old_count {
+                for k in h.old_count..h.new_count {
+                    let ln = h.new_start + k
+                    if ln < total_lines {
+                        marks[ln] = .Added
+                        any_mark = true
+                    }
+                }
+            }
+        }
+    }
+    if !any_mark {
+        return Vec.new<GitLineMark>()
+    }
+    marks
+}
+
+/// Fetches the `HEAD` contents of `file_path` for live in-memory diffing and hunk revert.
+pub fn git_head_text_for_file(file_path: str) -> Option<str> needs { Git } {
+    let (cwd, fname) = git_dir_and_file(file_path)
+    if fname.len() == 0u64 {
+        return .None
+    }
+    let spec = "HEAD:./${fname}"
+    let res = Git.run(cwd, ["-c", "color.ui=never", "show", spec])
+    if !res.ok {
+        return .None
+    }
+    .Some(res.stdout)
+}

@@ -121,6 +121,7 @@ pub enum CommandId {
     SmartscanNext,
     SmartscanPrev,
     QuotedInsert,
+    RevertHunk,
 }
 
 /// Builds the full list of commands shown in the `M-x` fuzzy pop-up palette.
@@ -223,6 +224,7 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 94u32, title: "smartscan-next", hint: "Jump to next exact occurrence of symbol at point", shortcut: "M-n", group: "Navigation" })
     cmds.push(tui.CommandSpec { id: 95u32, title: "smartscan-prev", hint: "Jump to previous exact occurrence of symbol at point", shortcut: "M-p", group: "Navigation" })
     cmds.push(tui.CommandSpec { id: 96u32, title: "quoted-insert", hint: "Insert the next keystroke literally (e.g. C-q C-l for ^L)", shortcut: "C-q", group: "Edit" })
+    cmds.push(tui.CommandSpec { id: 97u32, title: "revert-hunk", hint: "Revert the git diff hunk at point without touching other regions", shortcut: "", group: "Tools" })
     cmds
 }
 
@@ -326,6 +328,7 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
         94u32 => .Some(.SmartscanNext),
         95u32 => .Some(.SmartscanPrev),
         96u32 => .Some(.QuotedInsert),
+        97u32 => .Some(.RevertHunk),
         _ => .None,
     }
 }
@@ -451,6 +454,7 @@ pub fn command_from_name(raw: str) -> Option<CommandId> {
         "smartscan-next" | "symbol-next" => .Some(.SmartscanNext),
         "smartscan-prev" | "symbol-prev" => .Some(.SmartscanPrev),
         "quoted-insert" => .Some(.QuotedInsert),
+        "revert-hunk" | "git-revert-hunk" => .Some(.RevertHunk),
         _ => .None,
     }
 }

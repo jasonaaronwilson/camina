@@ -3466,7 +3466,16 @@ pub fn EditorState.execute_command(mut s: EditorState, cmd: CommandId) -> tui.Ac
                 s.buffers[s.active].ensure_cursor_visible(ew, eh, wm)
                 s.set_status("Reverted hunk", false)
             } else {
-                s.set_status("No diff hunk at point", false)
+                ring_visual_bell(mut s, "No diff hunk at point")
+            }
+            .Redraw
+        },
+        .ModifyHunk => {
+            let cur_line = s.buffers[s.active].line_of_offset(s.buffers[s.active].caret)
+            if s.buffers[s.active].edge_timeline_at_line(cur_line) is .Some(_) {
+                s.overlay = .HunkMenu { line: cur_line }
+            } else {
+                ring_visual_bell(mut s, "No diff hunk at point")
             }
             .Redraw
         },
@@ -5776,7 +5785,7 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
             if s.buffers[s.active].edge_timeline_at_line(line) is .Some(_) {
                 s.overlay = .HunkMenu { line }
             } else {
-                s.set_status("No diff hunk at line ${line + 1u64}", false)
+                ring_visual_bell(mut s, "No diff hunk at line ${line + 1u64}")
             }
             .Redraw
         },
@@ -5793,7 +5802,7 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
                 s.buffers[s.active].ensure_cursor_visible(ew, eh, s.width_method)
                 s.set_status("Reverted hunk", false)
             } else {
-                s.set_status("No diff hunk at line ${line + 1u64}", false)
+                ring_visual_bell(mut s, "No diff hunk at line ${line + 1u64}")
             }
             .Redraw
         },

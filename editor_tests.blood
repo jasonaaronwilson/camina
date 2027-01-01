@@ -4628,6 +4628,8 @@ test "live diff marks update on unsaved edits and revert-hunk reverts only the h
     provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         assert command_from_name("revert-hunk") is .Some(.RevertHunk)
         assert command_from_name("git-revert-hunk") is .Some(.RevertHunk)
+        assert command_from_name("modify-hunk") is .Some(.ModifyHunk)
+        assert command_from_name("hunk-timeline") is .Some(.ModifyHunk)
 
         let base = "alpha\nbeta\ngamma\ndelta\nepsilon\n"
         let b = Buffer.new(1u64, "doc.txt", .None, base.clone())
@@ -4675,11 +4677,21 @@ test "live diff marks update on unsaved edits and revert-hunk reverts only the h
         assert s.overlay is .None
         assert s.buffers[s.active].text_view() == "one\ntwo\nthree\n"
         assert s.buffers[s.active].git_line_mark(0u64) == .History
-        // Clicking the `.` marker lets you roll forward back to "MOD one".
+        // Clicking the `→` marker lets you roll forward back to "MOD one".
         let _ = s.handle_msg(Msg.OpenHunkMenu { line: 0u64 })
         assert s.overlay is .HunkMenu { line: 0u64 }
         let _ = press_key(mut s, '2', 0u8)
         assert s.buffers[s.active].text_view() == "MOD one\ntwo\nthree\n"
+
+        // M-x modify-hunk opens the edge timeline on a modified line, and revert-hunk rings visual bell on a clean line.
+        s.buffers[s.active].jump_to_line_start(0u64)
+        let _ = s.execute_command(.ModifyHunk)
+        assert s.overlay is .HunkMenu { line: 0u64 }
+        let _ = press_key(mut s, terminal.KEY_ESCAPE, 0u8)
+        s.buffers[s.active].jump_to_line_start(2u64)
+        let _ = s.execute_command(.RevertHunk)
+        assert s.visual_bell_ticks == 1u8
+        assert s.status_msg == "No diff hunk at point"
     }
 }
 

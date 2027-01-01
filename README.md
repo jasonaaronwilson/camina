@@ -1,15 +1,17 @@
-# camina
+# Camina
 
-This is a batteries included (and opinionated) "modern" TUI only emacs
-clone. If AI generated software isn't to you're liking, then you'll be
-*very* disappointed.
+This is an opinionated batteries included modern editor with tight git
+integration.
 
-Even though it is statically compiled, it is still extensible by
-writing normal shell scripts/executables and hooking them up (there is
-a wizard to make hooking them up quite simple).
+(This is AI generated and the code is still somewhat sloppy, but the
+ideas around diff edge navigation and redo/undo are nice GUI ideas
+worth stealing.)
+
+Even though camina currently has no scripting language, it is still
+extensible by hooking up to external tools via a simple wizard.
 
 In the future I will be experimenting with some more significant
-depatures from emacs and stealing more tricks from other editors (and
+departures from emacs and stealing tricks from other editors (and
 renaming to camina an moving to renamed repo).
 
 What follows is AI generated README.md which I will hopefully get

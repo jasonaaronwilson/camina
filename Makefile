@@ -29,3 +29,6 @@ uninstall:
 
 clean:
 	rm -f $(BIN)
+
+how-big:
+	@find . -name "*.blood" | xargs wc --lines

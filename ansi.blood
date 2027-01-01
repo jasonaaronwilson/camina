@@ -4,7 +4,7 @@
 /// Intentionally NOT a full terminal emulator: preserves infinite scrollback while supporting
 /// SGR colors/attributes, `\r` carriage return, `\b` backspace, `ESC[K` erase-in-line,
 /// `ESC[C`/`D`/`G` horizontal cursor moves, and stripping unknown CSI/OSC sequences.
-namespace emax
+namespace camina
 
 /// Resolved SGR text attributes for a span in an ANSI-styled buffer.
 @derive(Copy, std.Eq, std.Show)

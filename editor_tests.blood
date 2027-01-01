@@ -1,5 +1,5 @@
-/// Unit and headless `tui.TestApp` integration tests for Emax.
-namespace emax
+/// Unit and headless `tui.TestApp` integration tests for Camina.
+namespace camina
 
 priv layer GitDisabled: Git {
     fn run(_cwd: str, _args: Vec<str>) -> GitRunResult {
@@ -375,7 +375,7 @@ test "C-x C-f fuzzy find-file descends directories opens files and creates new f
 
 test "real TempDir file round-trip save and reload" {
     provide { std.sys.Host, GitLive, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
-        let td = std.r#test.TempDir.with_prefix("emax-")?
+        let td = std.r#test.TempDir.with_prefix("camina-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let fp = td.join("demo.blood")?
         std.sys.write_text(fp, "namespace demo\n")?
@@ -1102,7 +1102,7 @@ test "M-q fill-paragraph reflows text and markdown buffers and refuses source bu
     }
 }
 
-test "config ~/.emax.json loads theme presets custom colors options reloads and reports errors" {
+test "config ~/.camina.json loads theme presets custom colors options reloads and reports errors" {
     provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         // Color parsing
         assert parse_color_spec("#1e1e2e") is .Some(.Rgb { r: 0x1eu8, g: 0x1eu8, b: 0x2eu8 })
@@ -1127,7 +1127,7 @@ test "config ~/.emax.json loads theme presets custom colors options reloads and 
 
         // Missing file is silent
         let s = EditorState.new()
-        s.set_config_path(.Some("home/.emax.json"))
+        s.set_config_path(.Some("home/.camina.json"))
         assert s.load_config() is .None
 
         // Every built-in theme preset renders cleanly with audit_frame & audit_focus
@@ -1145,14 +1145,14 @@ test "config ~/.emax.json loads theme presets custom colors options reloads and 
         ]
         for i in 0..presets.len() {
             let p = presets[i]
-            std.sys.write_text("home/.emax.json", "{\"theme\":\"${p}\"}")?
+            std.sys.write_text("home/.camina.json", "{\"theme\":\"${p}\"}")?
             assert s.load_config() is .None
             draw_and_audit(mut app, mut s, "theme-${p}")
         }
 
         // Custom color overrides, line_numbers, fill_column
         std.sys.write_text(
-            "home/.emax.json",
+            "home/.camina.json",
             "{\"theme\":\"nord\",\"line_numbers\":false,\"fill_column\":55,\"colors\":{\"base\":\"#112233\",\"accent\":\"ansi:214\",\"keyword\":\"#ff5577\"}}",
         )?
         assert s.load_config() is .None
@@ -1167,14 +1167,14 @@ test "config ~/.emax.json loads theme presets custom colors options reloads and 
         draw_and_audit(mut app, mut s, "custom-colors-80x24")
 
         // Malformed JSON preserves existing settings and reports an error
-        std.sys.write_text("home/.emax.json", "{broken")?
+        std.sys.write_text("home/.camina.json", "{broken")?
         assert s.load_config() is .Some(_)
         assert !s.show_line_numbers
         assert s.fill_column == 55u64
 
         // Unknown theme / color warns while still applying valid options
         std.sys.write_text(
-            "home/.emax.json",
+            "home/.camina.json",
             "{\"theme\":\"no-such-theme\",\"fill_column\":80,\"colors\":{\"bad_key\":\"#ffffff\"}}",
         )?
         let warn = s.load_config()
@@ -1182,7 +1182,7 @@ test "config ~/.emax.json loads theme presets custom colors options reloads and 
         assert s.fill_column == 80u64
 
         // M-x reload-config resets cleared overrides when removed from file
-        std.sys.write_text("home/.emax.json", "{\"theme\":\"light\"}")?
+        std.sys.write_text("home/.camina.json", "{\"theme\":\"light\"}")?
         let _ = press_key(mut s, 'x', terminal.MOD_ALT)
         type_ascii(mut s, "reload-config")
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
@@ -1192,17 +1192,17 @@ test "config ~/.emax.json loads theme presets custom colors options reloads and 
         assert s.theme_overrides.base is .None
         assert std.text.contains(s.status_msg, "Reloaded")
 
-        // M-x open-config opens ~/.emax.json
+        // M-x open-config opens ~/.camina.json
         let _ = press_key(mut s, 'x', terminal.MOD_ALT)
         type_ascii(mut s, "open-config")
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
-        assert s.buffers[s.active].name == ".emax.json"
+        assert s.buffers[s.active].name == ".camina.json"
     }
     // Real TempDir file load check
     provide { std.sys.Host, GitLive, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
-        let td = std.r#test.TempDir.with_prefix("emax-cfg-")?
+        let td = std.r#test.TempDir.with_prefix("camina-cfg-")?
         defer std.r#test.TempDir.close_quiet(move td)
-        let cp = td.join(".emax.json")?
+        let cp = td.join(".camina.json")?
         std.sys.write_text(cp, "{\"theme\":\"gruvbox-dark\",\"fill_column\":64}")?
         let s2 = EditorState.new()
         s2.set_config_path(.Some(cp))
@@ -1226,14 +1226,14 @@ test "config keybindings rebind chords prefixes custom prefixes unbind and updat
         std.sys.Fs.make_dir_all("home")?
         std.sys.write_text("home/work.txt", "line1\nline2\n")?
         std.sys.write_text(
-            "home/.emax.json",
+            "home/.camina.json",
             "{\"keybindings\":{\"M-p\":\"execute-extended-command\",\"C-z\":\"undo\",\"M-s\":\"save-buffer\",\"F5\":\"toggle-line-numbers\",\"C-j\":\"next-line\",\"C-x b\":\"find-file\",\"C-x r\":\"reload-config\",\"C-c 2\":\"split-window-below\",\"C-x 2\":null,\"C-v\":\"\"}}",
         )?
 
         let s = EditorState.new()
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
-        s.set_config_path(.Some("home/.emax.json"))
+        s.set_config_path(.Some("home/.camina.json"))
         assert s.load_config() is .None
         s.open_path("home/work.txt")
 
@@ -1322,10 +1322,10 @@ test "GNU long CLI options parse --help --version --theme --config -q --fill-col
     assert parse_cli_args(["-h"]) is .ShowHelp
     assert parse_cli_args(["--version"]) is .ShowVersion
     assert parse_cli_args(["-V"]) is .ShowVersion
-    assert std.text.contains(cli_help_text(), "Usage: emax")
+    assert std.text.contains(cli_help_text(), "Usage: camina")
     assert std.text.contains(cli_help_text(), "--version")
     assert std.text.contains(cli_help_text(), "--no-init-file")
-    assert std.text.contains(cli_version_text(), EMAX_VERSION)
+    assert std.text.contains(cli_version_text(), CAMINA_VERSION)
 
     // Value forms (--flag=VALUE and --flag VALUE), toggles, --, and +LINE[:COL]
     let r1 = parse_cli_args([
@@ -1411,7 +1411,7 @@ test "GNU long CLI options parse --help --version --theme --config -q --fill-col
     // apply_cli_options with MemFs
     provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("home")?
-        std.sys.write_text("home/.emax.json", "{\"theme\":\"light\",\"line_numbers\":true,\"fill_column\":60}")?
+        std.sys.write_text("home/.camina.json", "{\"theme\":\"light\",\"line_numbers\":true,\"fill_column\":60}")?
         std.sys.write_text("alt.json", "{\"theme\":\"gruvbox-dark\",\"fill_column\":92}")?
         std.sys.write_text("a.txt", "alpha\nbeta\ngamma delta\n")?
         std.sys.write_text("b.txt", "one\ntwo\nthree four\n")?
@@ -1431,7 +1431,7 @@ test "GNU long CLI options parse --help --version --theme --config -q --fill-col
                 CliOptions {}
             },
         }
-        assert apply_cli_options(mut s1, o1, .Some("home/.emax.json")) is .None
+        assert apply_cli_options(mut s1, o1, .Some("home/.camina.json")) is .None
         assert !s1.show_line_numbers
         assert s1.fill_column == 80u64
         assert s1.theme_mode is .Dark
@@ -1450,7 +1450,7 @@ test "GNU long CLI options parse --help --version --theme --config -q --fill-col
                 CliOptions {}
             },
         }
-        assert apply_cli_options(mut s2, o2, .Some("home/.emax.json")) is .None
+        assert apply_cli_options(mut s2, o2, .Some("home/.camina.json")) is .None
         assert s2.theme_mode is .Dark
         assert s2.fill_column == 70u64
 
@@ -1463,7 +1463,7 @@ test "GNU long CLI options parse --help --version --theme --config -q --fill-col
                 CliOptions {}
             },
         }
-        assert apply_cli_options(mut s3, o3, .Some("home/.emax.json")) is .None
+        assert apply_cli_options(mut s3, o3, .Some("home/.camina.json")) is .None
         assert s3.fill_column == 92u64
         assert s3.theme_overrides.base == .Some(.Rgb { r: 0x28u8, g: 0x28u8, b: 0x28u8 })
 
@@ -1476,7 +1476,7 @@ test "GNU long CLI options parse --help --version --theme --config -q --fill-col
                 CliOptions {}
             },
         }
-        let warn4 = apply_cli_options(mut s4, o4, .Some("home/.emax.json"))
+        let warn4 = apply_cli_options(mut s4, o4, .Some("home/.camina.json"))
         assert warn4 is .Some(_)
     }
 }
@@ -1615,7 +1615,7 @@ test "git diff parser gutter rendering line shifting and non-repo errors" {
 
 test "git integration with real repo updates gutter on open save revert and runs git-diff and git-status" {
     provide { std.sys.Host, GitLive, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
-        let td = std.r#test.TempDir.with_prefix("emax-git-")?
+        let td = std.r#test.TempDir.with_prefix("camina-git-")?
         defer std.r#test.TempDir.close_quiet(move td)
         let root = td.path().clone()
         let file = td.join("notes.txt")?
@@ -1844,20 +1844,20 @@ test "gutter tilde defaults to off and toggles via gutter_tilde config option" {
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
         s.buffers[0u64] = Buffer.new(1u64, "short.txt", .None, "line1\nline2")
-        s.set_config_path(.Some("home/.emax.json"))
+        s.set_config_path(.Some("home/.camina.json"))
         let app = tui.TestApp.new<Msg>(80u16, 24u16)
 
         assert !s.show_gutter_tilde
         draw_and_audit(mut app, mut s, "gutter-tilde-off-default")
         assert !app.contains("~")
 
-        std.sys.write_text("home/.emax.json", "{\"gutter_tilde\":true}")?
+        std.sys.write_text("home/.camina.json", "{\"gutter_tilde\":true}")?
         assert s.load_config() is .None
         assert s.show_gutter_tilde
         draw_and_audit(mut app, mut s, "gutter-tilde-on")
         assert app.contains("~")
 
-        std.sys.write_text("home/.emax.json", "{}")?
+        std.sys.write_text("home/.camina.json", "{}")?
         assert s.load_config() is .None
         assert !s.show_gutter_tilde
         draw_and_audit(mut app, mut s, "gutter-tilde-reset-off")
@@ -1867,7 +1867,7 @@ test "gutter tilde defaults to off and toggles via gutter_tilde config option" {
 
 test "modeline aligns right of gutter avoids redundant names uses ~/ and elides long paths" {
     // Home path shortening
-    assert shorten_home_path("/home/alice/src/emax/README.md", .Some("/home/alice")) == "~/src/emax/README.md"
+    assert shorten_home_path("/home/alice/src/camina/README.md", .Some("/home/alice")) == "~/src/camina/README.md"
     assert shorten_home_path("/home/alice", .Some("/home/alice/")) == "~"
     assert shorten_home_path("/home/alice2/foo.txt", .Some("/home/alice")) == "/home/alice2/foo.txt"
     assert shorten_home_path("/etc/hosts", .Some("/")) == "/etc/hosts"
@@ -1891,10 +1891,10 @@ test "modeline aligns right of gutter avoids redundant names uses ~/ and elides 
     draw_and_audit(mut app, mut s, "modeline-scratch")
     assert std.text.starts_with(app.row(22u64), "    --- *scratch*")
 
-    // File under $HOME shows ~/src/emax/README.md once, aligned with gutter_w 4 -> 5 -> 0
-    s.buffers[0u64] = Buffer.new(1u64, "README.md", .Some("/home/alice/src/emax/README.md"), "# hi\n")
+    // File under $HOME shows ~/src/camina/README.md once, aligned with gutter_w 4 -> 5 -> 0
+    s.buffers[0u64] = Buffer.new(1u64, "README.md", .Some("/home/alice/src/camina/README.md"), "# hi\n")
     draw_and_audit(mut app, mut s, "modeline-home-g4")
-    assert std.text.starts_with(app.row(22u64), "    --- ~/src/emax/README.md")
+    assert std.text.starts_with(app.row(22u64), "    --- ~/src/camina/README.md")
     assert !std.text.contains(app.row(22u64), "README.md ~")
     assert !std.text.contains(app.row(22u64), "README.md README.md")
 
@@ -1902,12 +1902,12 @@ test "modeline aligns right of gutter avoids redundant names uses ~/ and elides 
     marks[0u64] = .Added
     s.buffers[0u64].set_git_marks(move marks)
     draw_and_audit(mut app, mut s, "modeline-home-g5")
-    assert std.text.starts_with(app.row(22u64), "     --- ~/src/emax/README.md")
+    assert std.text.starts_with(app.row(22u64), "     --- ~/src/camina/README.md")
 
     s.buffers[0u64].clear_git_marks()
     s.show_line_numbers = false
     draw_and_audit(mut app, mut s, "modeline-home-g0")
-    assert std.text.starts_with(app.row(22u64), "--- ~/src/emax/README.md")
+    assert std.text.starts_with(app.row(22u64), "--- ~/src/camina/README.md")
 
     // Very long path elides leading segments while preserving filename and right metadata
     s.show_line_numbers = true
@@ -1931,7 +1931,7 @@ test "hl-line-mode highlights entire focused row in active pane toggles and obey
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
         s.buffers[0u64] = Buffer.new(1u64, "hl.txt", .None, "first line\nsecond line\nthird line\n")
-        s.set_config_path(.Some("home/.emax.json"))
+        s.set_config_path(.Some("home/.camina.json"))
         let app = tui.TestApp.new<Msg>(80u16, 24u16)
 
         assert s.show_hl_line
@@ -1976,8 +1976,8 @@ test "hl-line-mode highlights entire focused row in active pane toggles and obey
         assert terminal.cell_style(app.rt.grid, 4u64, lay.top_y + 1u64).bg == expected_base
         assert terminal.cell_style(app.rt.grid, 70u64, lay.top_y + 1u64).bg == expected_base
 
-        // Custom color override via ~/.emax.json
-        std.sys.write_text("home/.emax.json", "{\"hl_line\":true,\"colors\":{\"line_highlight\":\"#223344\"}}")?
+        // Custom color override via ~/.camina.json
+        std.sys.write_text("home/.camina.json", "{\"hl_line\":true,\"colors\":{\"line_highlight\":\"#223344\"}}")?
         assert s.load_config() is .None
         assert s.show_hl_line
         draw_and_audit(mut app, mut s, "hl-line-custom-color")
@@ -1986,7 +1986,7 @@ test "hl-line-mode highlights entire focused row in active pane toggles and obey
         assert terminal.cell_style(app.rt.grid, 70u64, lay.top_y + 1u64).bg == custom_bg
 
         // Config hl_line: false disables it
-        std.sys.write_text("home/.emax.json", "{\"hl_line\":false}")?
+        std.sys.write_text("home/.camina.json", "{\"hl_line\":false}")?
         assert s.load_config() is .None
         assert !s.show_hl_line
         draw_and_audit(mut app, mut s, "hl-line-config-off")
@@ -2345,18 +2345,18 @@ test "C-j acts as Return synonym in editor and overlays and C-x u performs undo"
 test "tilde path expansion shadowing dotfiles in FindFile and parent directory creation prompts" {
     // Unit checks for Emacs path shadowing, tilde expansion, and normalization
     assert expand_user_path("~/.config/", .Some("/home/alice")) == "/home/alice/.config/"
-    assert expand_user_path("/home/alice/src/emax/~/.config/app.toml", .Some("/home/alice")) == "/home/alice/.config/app.toml"
-    assert expand_user_path("/home/alice/src/emax//etc/hosts", .Some("/home/alice")) == "/etc/hosts"
+    assert expand_user_path("/home/alice/src/camina/~/.config/app.toml", .Some("/home/alice")) == "/home/alice/.config/app.toml"
+    assert expand_user_path("/home/alice/src/camina//etc/hosts", .Some("/home/alice")) == "/etc/hosts"
     assert expand_user_path("~", .Some("/home/alice")) == "/home/alice"
     assert expand_user_path("/home/alice/~backup", .Some("/home/alice")) == "/home/alice/~backup"
     assert shadow_user_path("/tmp/a/b/~") == "~"
-    assert normalize_user_path("/home/alice/src/emax/~/.config/", .Some("/home/alice")) == "/home/alice/.config"
+    assert normalize_user_path("/home/alice/src/camina/~/.config/", .Some("/home/alice")) == "/home/alice/.config"
 
     provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
-        std.sys.Fs.make_dir_all("/home/alice/.config/emax")?
-        std.sys.write_text("/home/alice/.config/emax/theme.json", "{}\n")?
-        std.sys.Fs.make_dir_all("/home/alice/src/emax")?
-        std.sys.write_text("/home/alice/src/emax/main.blood", "namespace emax\n")?
+        std.sys.Fs.make_dir_all("/home/alice/.config/camina")?
+        std.sys.write_text("/home/alice/.config/camina/theme.json", "{}\n")?
+        std.sys.Fs.make_dir_all("/home/alice/src/camina")?
+        std.sys.write_text("/home/alice/src/camina/main.blood", "namespace camina\n")?
 
         let s = EditorState.new()
         s.viewport_cols = 80u16
@@ -2364,30 +2364,30 @@ test "tilde path expansion shadowing dotfiles in FindFile and parent directory c
         s.set_home_dir(.Some("/home/alice"))
         let app = tui.TestApp.new<Msg>(80u16, 24u16)
 
-        // Open file under $HOME, then press C-x C-f: prompt is seeded with "~/src/emax/"
-        s.open_path("/home/alice/src/emax/main.blood")
+        // Open file under $HOME, then press C-x C-f: prompt is seeded with "~/src/camina/"
+        s.open_path("/home/alice/src/camina/main.blood")
         let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
         let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
         assert s.overlay is .FindFile
-        assert s.prompt_input.text() == "~/src/emax/"
+        assert s.prompt_input.text() == "~/src/camina/"
 
         // Type "~/.config/" directly after the seed without clearing it
         type_ascii(mut s, "~/.config/")
         assert s.file_dir == "/home/alice/.config"
         assert s.file_dir_exists
-        let has_emax = for i in 0..s.file_entries.len() {
-            if s.file_entries[i].name == "emax" { break true }
+        let has_camina = for i in 0..s.file_entries.len() {
+            if s.file_entries[i].name == "camina" { break true }
         } else {
             false
         }
-        assert has_emax
+        assert has_camina
 
-        // Descend into emax and open theme.json with C-j
-        type_ascii(mut s, "emax")
+        // Descend into camina and open theme.json with C-j
+        type_ascii(mut s, "camina")
         let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
         assert s.overlay is .FindFile
-        assert s.file_dir == "/home/alice/.config/emax"
-        assert s.prompt_input.text() == "~/.config/emax/"
+        assert s.file_dir == "/home/alice/.config/camina"
+        assert s.prompt_input.text() == "~/.config/camina/"
         let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
         let _ = press_key(mut s, 'j', terminal.MOD_CTRL)
         assert s.overlay is .None
@@ -2520,46 +2520,46 @@ test "isearch exits on cursor movement commands, ESC, wraps backward, and extend
 
 test "wide FindFile popup shows parent entries and non-nested buffer dirs with quick jump" {
     // Unit checks for is_same_or_under_dir
-    assert is_same_or_under_dir("/home/alice/src/emax", "/home/alice/src/emax")
-    assert is_same_or_under_dir("/home/alice/src/emax/sub", "/home/alice/src/emax")
-    assert is_same_or_under_dir("/home/alice/src/emax/a/b", "/home/alice/src/emax")
-    assert !is_same_or_under_dir("/home/alice/src/emax2", "/home/alice/src/emax")
-    assert !is_same_or_under_dir("/home/alice/src", "/home/alice/src/emax")
-    assert !is_same_or_under_dir("/home/alice/.config/app", "/home/alice/src/emax")
+    assert is_same_or_under_dir("/home/alice/src/camina", "/home/alice/src/camina")
+    assert is_same_or_under_dir("/home/alice/src/camina/sub", "/home/alice/src/camina")
+    assert is_same_or_under_dir("/home/alice/src/camina/a/b", "/home/alice/src/camina")
+    assert !is_same_or_under_dir("/home/alice/src/camina2", "/home/alice/src/camina")
+    assert !is_same_or_under_dir("/home/alice/src", "/home/alice/src/camina")
+    assert !is_same_or_under_dir("/home/alice/.config/app", "/home/alice/src/camina")
     assert is_same_or_under_dir("ws/alpha/deep", "ws/alpha")
     assert !is_same_or_under_dir("ws/beta", "ws/alpha")
 
     provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
-        std.sys.Fs.make_dir_all("/home/alice/src/emax/sub")?
+        std.sys.Fs.make_dir_all("/home/alice/src/camina/sub")?
         std.sys.Fs.make_dir_all("/home/alice/src/sibling")?
         std.sys.Fs.make_dir_all("/home/alice/.config/app")?
-        std.sys.write_text("/home/alice/src/emax/main.blood", "fn main() {}\n")?
-        std.sys.write_text("/home/alice/src/emax/sub/nested.blood", "fn nested() {}\n")?
+        std.sys.write_text("/home/alice/src/camina/main.blood", "fn main() {}\n")?
+        std.sys.write_text("/home/alice/src/camina/sub/nested.blood", "fn nested() {}\n")?
         std.sys.write_text("/home/alice/src/notes.md", "# notes\n")?
         std.sys.write_text("/home/alice/src/sibling/lib.blood", "fn lib() {}\n")?
         std.sys.write_text("/home/alice/.config/app/settings.json", "{}\n")?
 
         let s = EditorState.new()
         s.set_home_dir(.Some("/home/alice"))
-        s.open_path("/home/alice/src/emax/sub/nested.blood")
+        s.open_path("/home/alice/src/camina/sub/nested.blood")
         s.open_path("/home/alice/.config/app/settings.json")
-        s.open_path("/home/alice/src/emax/main.blood")
+        s.open_path("/home/alice/src/camina/main.blood")
 
-        // Open FindFile from ~/src/emax/main.blood
+        // Open FindFile from ~/src/camina/main.blood
         let _ = press_key(mut s, 'x', terminal.MOD_CTRL)
         let _ = press_key(mut s, 'f', terminal.MOD_CTRL)
         assert s.overlay is .FindFile
-        assert s.file_dir == "/home/alice/src/emax"
+        assert s.file_dir == "/home/alice/src/camina"
         assert s.file_parent_dir == .Some("/home/alice/src")
 
-        // Parent entries exclude current dir "emax", dirs first then files: sibling/, notes.md
+        // Parent entries exclude current dir "camina", dirs first then files: sibling/, notes.md
         assert s.file_parent_entries.len() == 2u64
         assert s.file_parent_entries[0u64].name == "sibling"
         assert s.file_parent_entries[0u64].is_dir
         assert s.file_parent_entries[1u64].name == "notes.md"
         assert !s.file_parent_entries[1u64].is_dir
 
-        // Buffer dirs exclude same dir (~/src/emax) and nested dir (~/src/emax/sub)
+        // Buffer dirs exclude same dir (~/src/camina) and nested dir (~/src/camina/sub)
         assert s.file_buffer_dirs.len() == 1u64
         assert s.file_buffer_dirs[0u64] == "/home/alice/.config/app"
 
@@ -2597,29 +2597,29 @@ test "wide FindFile popup shows parent entries and non-nested buffer dirs with q
         assert s.overlay is .FindFile
         assert s.file_dir == "/home/alice/.config/app"
 
-        // Navigate back to ~/src/emax via Buffer Dirs, then click sibling/ and notes.md
-        let emax_idx = for i in 0..s.file_buffer_dirs.len() {
-            if s.file_buffer_dirs[i] == "/home/alice/src/emax" { break i }
+        // Navigate back to ~/src/camina via Buffer Dirs, then click sibling/ and notes.md
+        let camina_idx = for i in 0..s.file_buffer_dirs.len() {
+            if s.file_buffer_dirs[i] == "/home/alice/src/camina" { break i }
         } else {
-            std.test.fail_msg("expected /home/alice/src/emax in file_buffer_dirs")
+            std.test.fail_msg("expected /home/alice/src/camina in file_buffer_dirs")
             return
         }
-        let _ = s.handle_msg(.JumpBufferDir { idx: emax_idx })
-        assert s.file_dir == "/home/alice/src/emax"
+        let _ = s.handle_msg(.JumpBufferDir { idx: camina_idx })
+        assert s.file_dir == "/home/alice/src/camina"
 
         // OpenParentEntry on dir (sibling) navigates into it
         let _ = s.handle_msg(.OpenParentEntry { idx: 0u64 })
         assert s.overlay is .FindFile
         assert s.file_dir == "/home/alice/src/sibling"
 
-        // Navigate back to ~/src/emax and open parent file (notes.md)
-        let emax_idx2 = for i in 0..s.file_buffer_dirs.len() {
-            if s.file_buffer_dirs[i] == "/home/alice/src/emax" { break i }
+        // Navigate back to ~/src/camina and open parent file (notes.md)
+        let camina_idx2 = for i in 0..s.file_buffer_dirs.len() {
+            if s.file_buffer_dirs[i] == "/home/alice/src/camina" { break i }
         } else {
-            std.test.fail_msg("expected /home/alice/src/emax in file_buffer_dirs")
+            std.test.fail_msg("expected /home/alice/src/camina in file_buffer_dirs")
             return
         }
-        let _ = s.handle_msg(.JumpBufferDir { idx: emax_idx2 })
+        let _ = s.handle_msg(.JumpBufferDir { idx: camina_idx2 })
         let _ = s.handle_msg(.OpenParentEntry { idx: 1u64 })
         assert s.overlay is .None
         assert s.buffers[s.active].name == "notes.md"
@@ -2638,11 +2638,11 @@ test "wide FindFile popup shows parent entries and non-nested buffer dirs with q
         // When cwd_dir is set, relative buffer paths resolve to cwd (no bogus "./" entry)
         let s2 = EditorState.new()
         s2.set_home_dir(.Some("/home/alice"))
-        s2.set_cwd_dir(.Some("/home/alice/src/emax"))
+        s2.set_cwd_dir(.Some("/home/alice/src/camina"))
         s2.open_path("main.blood")
         let _ = press_key(mut s2, 'x', terminal.MOD_CTRL)
         let _ = press_key(mut s2, 'f', terminal.MOD_CTRL)
-        assert s2.file_dir == "/home/alice/src/emax"
+        assert s2.file_dir == "/home/alice/src/camina"
         assert s2.file_buffer_dirs.len() == 0u64
         let _ = press_key(mut s2, 'g', terminal.MOD_CTRL)
         s2.open_path("/home/alice/.config/app/settings.json")
@@ -2650,7 +2650,7 @@ test "wide FindFile popup shows parent entries and non-nested buffer dirs with q
         let _ = press_key(mut s2, 'f', terminal.MOD_CTRL)
         assert s2.file_dir == "/home/alice/.config/app"
         assert s2.file_buffer_dirs.len() == 1u64
-        assert s2.file_buffer_dirs[0u64] == "/home/alice/src/emax"
+        assert s2.file_buffer_dirs[0u64] == "/home/alice/src/camina"
     }
 }
 
@@ -2899,12 +2899,12 @@ test "live SubprocLive shell emits ANSI prompt and runs command" {
         }
         assert got_prompt
         // Send a command and wait for its output
-        assert Subproc.send_input(sh_id, "echo EMAX_SHELL_OK\nexit\n")
+        assert Subproc.send_input(sh_id, "echo CAMINA_SHELL_OK\nexit\n")
         let got_out = false
         for _ in 0u64..500u64 {
             let _ = s.drain_subproc_events()
             let txt = buffer_text_str(mut s.buffers[s.active])
-            if std.text.contains(txt, "EMAX_SHELL_OK") {
+            if std.text.contains(txt, "CAMINA_SHELL_OK") {
                 got_out = true
                 break
             }
@@ -3085,7 +3085,7 @@ test "select-theme new-theme and customize-theme with multiple custom themes and
     provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
         std.sys.Fs.make_dir_all("home")?
         std.sys.write_text(
-            "home/.emax.json",
+            "home/.camina.json",
             "{\"theme\":\"ocean\",\"fill_column\":88,\"themes\":{\"ocean\":{\"base_theme\":\"dark\",\"colors\":{\"base\":\"#0b1a24\",\"accent\":\"#38bdf8\"}},\"paper\":{\"base_theme\":\"solarized-light\",\"colors\":{\"base\":\"#fdf6e3\",\"text\":\"#3a352a\"}}}}",
         )?
 
@@ -3097,7 +3097,7 @@ test "select-theme new-theme and customize-theme with multiple custom themes and
         assert command_from_id(53u32) is .Some(.CustomizeTheme)
 
         let s = EditorState.new()
-        s.set_config_path(.Some("home/.emax.json"))
+        s.set_config_path(.Some("home/.camina.json"))
         assert s.load_config() is .None
         assert s.active_theme_name == "ocean"
         assert s.custom_themes.len() == 2u64
@@ -3126,23 +3126,23 @@ test "select-theme new-theme and customize-theme with multiple custom themes and
         assert s.active_theme_name == "ocean"
         assert s.theme_mode is .Dark
 
-        // Pressing Enter asks before overwriting ~/.emax.json; 'n' applies for session only
+        // Pressing Enter asks before overwriting ~/.camina.json; 'n' applies for session only
         assert s.execute_command(.SelectTheme) is .Redraw
         let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
         assert s.overlay is .SelectTheme
         assert s.theme_confirm_save
         draw_and_audit(mut app, mut s, "select-theme-confirm")
-        assert app.contains("Save 'paper' to ~/.emax.json?")
+        assert app.contains("Save 'paper' to ~/.camina.json?")
         let _ = press_key(mut s, 'n', 0u8)
         assert s.overlay is .None
         assert s.active_theme_name == "paper"
         let s_check = EditorState.new()
-        s_check.set_config_path(.Some("home/.emax.json"))
+        s_check.set_config_path(.Some("home/.camina.json"))
         assert s_check.load_config() is .None
         assert s_check.active_theme_name == "ocean"
 
-        // Pressing Enter then 'y' persists "theme" to ~/.emax.json
+        // Pressing Enter then 'y' persists "theme" to ~/.camina.json
         assert s.execute_command(.SelectTheme) is .Redraw
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
         assert s.theme_confirm_save
@@ -3152,7 +3152,7 @@ test "select-theme new-theme and customize-theme with multiple custom themes and
 
         // Reload confirms persistence and preserves other fields
         let s2 = EditorState.new()
-        s2.set_config_path(.Some("home/.emax.json"))
+        s2.set_config_path(.Some("home/.camina.json"))
         assert s2.load_config() is .None
         assert s2.active_theme_name == "paper"
         assert s2.fill_column == 88u64
@@ -3190,7 +3190,7 @@ test "select-theme new-theme and customize-theme with multiple custom themes and
 
         // Reload confirms all 3 custom themes and updated sunset color survived
         let s3 = EditorState.new()
-        s3.set_config_path(.Some("home/.emax.json"))
+        s3.set_config_path(.Some("home/.camina.json"))
         assert s3.load_config() is .None
         assert s3.active_theme_name == "sunset"
         assert s3.custom_themes.len() == 3u64
@@ -3244,13 +3244,13 @@ test "VS Code theme JSONC parser, Open VSX search parser, and install-theme loca
         assert results[0u64].display_name == "Dracula Official"
         assert url_encode_query("tokyo night") == "tokyo+night"
 
-        // Local .jsonc import via M-x install-theme persists to ~/.emax.json
+        // Local .jsonc import via M-x install-theme persists to ~/.camina.json
         std.sys.Fs.make_dir_all("/home/u/themes")?
         std.sys.write_text("/home/u/themes/drac.jsonc", sample)?
-        std.sys.write_text("/home/u/.emax.json", "{}")?
+        std.sys.write_text("/home/u/.camina.json", "{}")?
 
         let s = EditorState.new()
-        s.set_config_path(.Some("/home/u/.emax.json"))
+        s.set_config_path(.Some("/home/u/.camina.json"))
         s.vsx_results = results
         let app = tui.TestApp.new<Msg>(100u16, 26u16)
         assert s.execute_command(.InstallTheme) is .Redraw
@@ -3261,13 +3261,13 @@ test "VS Code theme JSONC parser, Open VSX search parser, and install-theme loca
 
         s.prompt_input.set_text("/home/u/themes/drac.jsonc")
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
-        // Returns to select-theme preview without overwriting active theme or ~/.emax.json yet
+        // Returns to select-theme preview without overwriting active theme or ~/.camina.json yet
         assert s.overlay is .SelectTheme
         assert s.active_theme_name == "dark"
         let all_t = all_theme_names(s)
         assert all_t[s.theme_list_selected] == "My Dracula"
 
-        // Confirming with Enter -> 'y' saves both theme definition and default theme to ~/.emax.json
+        // Confirming with Enter -> 'y' saves both theme definition and default theme to ~/.camina.json
         let _ = press_key(mut s, terminal.KEY_ENTER, 0u8)
         assert s.theme_confirm_save
         let _ = press_key(mut s, 'y', 0u8)
@@ -3275,7 +3275,7 @@ test "VS Code theme JSONC parser, Open VSX search parser, and install-theme loca
         assert s.active_theme_name == "My Dracula"
 
         let s2 = EditorState.new()
-        s2.set_config_path(.Some("/home/u/.emax.json"))
+        s2.set_config_path(.Some("/home/u/.camina.json"))
         assert s2.load_config() is .None
         assert s2.active_theme_name == "My Dracula"
         assert s2.theme_overrides.keyword is .Some(.Rgb { r: 0xffu8, g: 0x79u8, b: 0xc6u8 })
@@ -3284,19 +3284,19 @@ test "VS Code theme JSONC parser, Open VSX search parser, and install-theme loca
         assert format_theme_source("file:/home/u/themes/drac.jsonc", .Some("/home/u")) == "file: ~/themes/drac.jsonc"
         assert format_theme_source("", .None) == "custom"
 
-        // Deleting a custom theme from select-theme removes it from memory and ~/.emax.json
+        // Deleting a custom theme from select-theme removes it from memory and ~/.camina.json
         assert s2.execute_command(.SelectTheme) is .Redraw
         let _ = press_key(mut s2, 'd', 0u8)
         assert s2.custom_themes.len() == 0u64
         let s3 = EditorState.new()
-        s3.set_config_path(.Some("/home/u/.emax.json"))
+        s3.set_config_path(.Some("/home/u/.camina.json"))
         assert s3.load_config() is .None
         assert s3.custom_themes.len() == 0u64
 
         // Save-without-default ('k'), imported_at round-trip, and quit ordering (files first, then theme)
-        std.sys.write_text("/home/u/.emax.json", "{\"theme\":\"dark\",\"themes\":{}}")?
+        std.sys.write_text("/home/u/.camina.json", "{\"theme\":\"dark\",\"themes\":{}}")?
         let s4 = EditorState.new()
-        s4.set_config_path(.Some("/home/u/.emax.json"))
+        s4.set_config_path(.Some("/home/u/.camina.json"))
         assert s4.load_config() is .None
         s4.custom_themes.push(CustomThemeEntry {
             name: "Unsaved Theme",
@@ -3327,7 +3327,7 @@ test "VS Code theme JSONC parser, Open VSX search parser, and install-theme loca
         let q_done = press_key(mut s4, 's', 0u8)
         assert q_done is .Quit
         let s5 = EditorState.new()
-        s5.set_config_path(.Some("/home/u/.emax.json"))
+        s5.set_config_path(.Some("/home/u/.camina.json"))
         assert s5.load_config() is .None
         assert s5.active_theme_name == "dark"
         assert s5.custom_themes.len() == 1u64
@@ -3828,15 +3828,15 @@ test "external commands config, wizard (new/edit/delete), cursor preservation, a
 
     provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, MockExtCmdOk } {
         std.sys.Fs.make_dir_all("/home/u")?
-        std.sys.write_text("/home/u/.emax.json", "{\"theme\":\"dark\"}")?
+        std.sys.write_text("/home/u/.camina.json", "{\"theme\":\"dark\"}")?
 
         let s = EditorState.new()
         s.viewport_cols = 80u16
         s.viewport_rows = 24u16
-        s.set_config_path(.Some("/home/u/.emax.json"))
+        s.set_config_path(.Some("/home/u/.camina.json"))
         assert s.load_config() is .None
 
-        // Open picker, press 'n' to create a new command in wizard, save to ~/.emax.json
+        // Open picker, press 'n' to create a new command in wizard, save to ~/.camina.json
         assert s.execute_command(.ExternalCommands) is .Redraw
         assert s.overlay is .ExtCmdList
         let app = tui.TestApp.new<Msg>(80u16, 24u16)
@@ -3868,9 +3868,9 @@ test "external commands config, wizard (new/edit/delete), cursor preservation, a
         assert s.ext_cmds[0u64].modes.len() == 1u64
         assert s.ext_cmds[0u64].modes[0u64] == .Fundamental
 
-        // Reload into a fresh EditorState confirms persistence in ~/.emax.json
+        // Reload into a fresh EditorState confirms persistence in ~/.camina.json
         let s2 = EditorState.new()
-        s2.set_config_path(.Some("/home/u/.emax.json"))
+        s2.set_config_path(.Some("/home/u/.camina.json"))
         assert s2.load_config() is .None
         assert s2.ext_cmds.len() == 1u64
         assert s2.ext_cmds[0u64].cmd == "UPPER"
@@ -3912,12 +3912,12 @@ test "external commands config, wizard (new/edit/delete), cursor preservation, a
         assert s2.status_msg.contains("boom error")
         assert buffer_text_str(mut s2.buffers[s2.active]) == "first\nunique target\nlast"
 
-        // Delete command removes it from memory and ~/.emax.json
+        // Delete command removes it from memory and ~/.camina.json
         assert s2.execute_command(.ExternalCommands) is .Redraw
         let _ = press_key(mut s2, 'd', 0u8)
         assert s2.ext_cmds.len() == 0u64
         let s3 = EditorState.new()
-        s3.set_config_path(.Some("/home/u/.emax.json"))
+        s3.set_config_path(.Some("/home/u/.camina.json"))
         assert s3.load_config() is .None
         assert s3.ext_cmds.len() == 0u64
         let _ = press_key(mut s3, 'x', terminal.MOD_ALT)

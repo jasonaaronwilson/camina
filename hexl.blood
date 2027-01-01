@@ -1,5 +1,5 @@
 /// Hex dump formatter for `M-x hexl-mode`, matching classic GNU Emacs 16-byte-per-line layout.
-namespace emax
+namespace camina
 
 priv fn hexl_nibble_char(v: u8) -> u8 {
     if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }

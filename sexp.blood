@@ -1,6 +1,6 @@
 /// Mode-aware lexical tokenizer, balanced s-expression navigation (`C-M-f` / `C-M-b`),
 /// and beginning-of-defun navigation (`C-M-a`).
-namespace emax
+namespace camina
 
 /// Outcome of a `forward-sexp` or `backward-sexp` motion.
 @derive(Copy, std.Eq, std.Show)

@@ -1,6 +1,6 @@
 /// System/windowing-system clipboard integration: native Wayland/X11/macOS/Windows/WSL backends
 /// with OSC 52 terminal fallback, abstracted behind the `Clipboard` effect service.
-namespace emax
+namespace camina
 
 priv const CLIPBOARD_TIMEOUT_NS: u64 = 2_500_000_000u64
 priv const OSC52_MAX_BYTES: u64 = 1_048_576u64

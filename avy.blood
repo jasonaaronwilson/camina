@@ -1,5 +1,5 @@
 /// Avy-style jump-to-char, jump-to-word-start, and jump-to-line labeling.
-namespace emax
+namespace camina
 
 /// Avy jump target mode.
 @derive(Copy, std.Eq, std.Show)

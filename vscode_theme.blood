@@ -1,8 +1,8 @@
 /// VS Code theme importer and Open VSX marketplace browser (`M-x install-theme`).
 /// Supports searching Open VSX, downloading `.vsix` theme extensions via `curl` + `unzip`,
 /// importing local `.json`/`.jsonc`/`.vsix` theme files, stripping JSONC comments/trailing
-/// commas, and mapping VS Code `colors` and `tokenColors` onto `emax`'s 28 theme slots.
-namespace emax
+/// commas, and mapping VS Code `colors` and `tokenColors` onto `camina`'s 28 theme slots.
+namespace camina
 
 /// One search result returned from the Open VSX Themes API.
 pub struct VsxThemeResult {
@@ -482,7 +482,7 @@ priv fn parse_vscode_token_colors(s: str, bs: [u8], pos: u64, mut ov: ThemeOverr
     i
 }
 
-/// Parses a VS Code theme JSON/JSONC document into an `emax` `CustomThemeEntry`.
+/// Parses a VS Code theme JSON/JSONC document into an `camina` `CustomThemeEntry`.
 pub fn parse_vscode_theme_json(raw: str, fallback_name: str) -> Option<CustomThemeEntry> {
     let clean = strip_jsonc(raw)
     let bs: [u8] = clean
@@ -774,7 +774,7 @@ pub fn search_open_vsx(query: str) -> Vec<VsxThemeResult> needs { Subproc } {
 
 /// Downloads an Open VSX `.vsix` package and extracts its VS Code themes.
 pub fn fetch_vsx_themes(res: VsxThemeResult) -> Vec<CustomThemeEntry> needs { Subproc, std.sys.Fs } {
-    let tmp_path = "/tmp/emax-theme-import.vsix"
+    let tmp_path = "/tmp/camina-theme-import.vsix"
     let args = Vec.with_capacity<str>(6u64)
     args.push("-fsSL")
     args.push("--max-time")
@@ -833,7 +833,7 @@ priv fn save_imported_themes(mut s: EditorState, themes: Vec<CustomThemeEntry>) 
         }
     }
     // Return to select-theme preview with the first imported theme highlighted,
-    // without overwriting the active theme or ~/.emax.json until the user confirms.
+    // without overwriting the active theme or ~/.camina.json until the user confirms.
     s.open_select_theme()
     let all_names = all_theme_names(s)
     for i in 0u64..all_names.len() {

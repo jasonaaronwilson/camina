@@ -1,8 +1,8 @@
-/// User configuration loaded from `~/.emax.json`: theme presets, granular color overrides,
+/// User configuration loaded from `~/.camina.json`: theme presets, granular color overrides,
 /// editor options, and rebindable single- and two-chord Emacs keybindings.
-namespace emax
+namespace camina
 
-/// Parsed color specification from `~/.emax.json`.
+/// Parsed color specification from `~/.camina.json`.
 @derive(Copy, std.Eq, std.Show)
 pub enum ColorSpec {
     Default,
@@ -147,7 +147,7 @@ pub fn format_rgb_hex(r: u8, g: u8, b: u8) -> str {
     std.bytes.Bytes.into_str_lossy(move buf)
 }
 
-/// Serializes a `ColorSpec` back into its `~/.emax.json` string representation.
+/// Serializes a `ColorSpec` back into its `~/.camina.json` string representation.
 pub fn color_spec_to_str(spec: ColorSpec) -> str {
     match spec {
         .Default => "default",
@@ -335,7 +335,7 @@ pub fn resolve_slot_rgb(base_mode: ui.tokens.Theme, ov: ThemeOverrides, idx: u64
     }
 }
 
-/// In-memory representation of a user-defined named theme from `themes` in `~/.emax.json`.
+/// In-memory representation of a user-defined named theme from `themes` in `~/.camina.json`.
 pub struct CustomThemeEntry {
     pub name: str,
     pub base_theme: str,
@@ -344,7 +344,7 @@ pub struct CustomThemeEntry {
     pub overrides: ThemeOverrides,
 }
 
-/// One user-defined named theme stored under `themes` in `~/.emax.json`.
+/// One user-defined named theme stored under `themes` in `~/.camina.json`.
 @derive(std.Json)
 pub struct CustomThemeDef {
     @std.Json(omit_empty) pub base_theme: Option<str> = .None,
@@ -743,7 +743,7 @@ pub struct KeySeq {
     pub second: Option<KeyStroke>,
 }
 
-/// One custom binding entry loaded from `~/.emax.json` (`cmd == .None` means unbound).
+/// One custom binding entry loaded from `~/.camina.json` (`cmd == .None` means unbound).
 pub struct CustomBinding {
     pub label: str,
     pub seq: KeySeq,
@@ -965,9 +965,9 @@ pub fn has_custom_prefix(bindings: Vec<CustomBinding>, code: u32, key: u32, mods
     .None
 }
 
-/// JSON schema for `~/.emax.json`.
+/// JSON schema for `~/.camina.json`.
 @derive(std.Json)
-pub struct EmaxConfig {
+pub struct CaminaConfig {
     @std.Json(omit_empty) pub theme: Option<str> = .None,
     @std.Json(omit_empty) pub line_numbers: Option<bool> = .None,
     @std.Json(omit_empty) pub gutter_tilde: Option<bool> = .None,
@@ -988,10 +988,10 @@ pub fn home_dir_path() -> Option<str> needs { std.sys.Env } {
     .Some(std.path.normalize(trimmed))
 }
 
-/// Resolves `$HOME/.emax.json`, if `HOME` is set and non-empty.
+/// Resolves `$HOME/.camina.json`, if `HOME` is set and non-empty.
 pub fn home_config_path() -> Option<str> needs { std.sys.Env } {
     let .Some(home) = home_dir_path() else { return .None }
-    .Some(std.path.join(home, ".emax.json"))
+    .Some(std.path.join(home, ".camina.json"))
 }
 
 /// Resolves `$PWD` as a normalized absolute path, if set.
@@ -1063,7 +1063,7 @@ priv fn note_warn(mut first_warn: Option<str>, move msg: str) {
 /// Malformed JSON leaves existing editor settings untouched.
 pub fn apply_config_json(mut s: EditorState, json_text: str) -> Option<str> {
     let cfg = try {
-        std.json.decode<EmaxConfig>(json_text)?
+        std.json.decode<CaminaConfig>(json_text)?
     } catch {
         std.json.Bad { .. } => {
             return .Some("Config JSON error: invalid syntax or schema")
@@ -1430,30 +1430,30 @@ pub fn apply_named_theme(
     false
 }
 
-priv fn read_existing_config_or_empty(path: str) -> EmaxConfig needs { std.sys.Fs } {
+priv fn read_existing_config_or_empty(path: str) -> CaminaConfig needs { std.sys.Fs } {
     let exists = try {
         std.sys.Fs.exists(path)?
     } catch {
         std.sys.IoError { .. } => false,
     }
     if !exists {
-        return EmaxConfig {}
+        return CaminaConfig {}
     }
     let content = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.Malformed { .. } => return EmaxConfig {},
-        std.sys.IoError { .. } => return EmaxConfig {},
+        std.Malformed { .. } => return CaminaConfig {},
+        std.sys.IoError { .. } => return CaminaConfig {},
     }
     try {
-        std.json.decode<EmaxConfig>(content)?
+        std.json.decode<CaminaConfig>(content)?
     } catch {
-        std.json.Bad { .. } => EmaxConfig {},
+        std.json.Bad { .. } => CaminaConfig {},
     }
 }
 
-priv fn write_config_struct(path: str, cfg: EmaxConfig) -> Option<str> needs { std.sys.Fs } {
-    let raw = std.json.encode<EmaxConfig>(cfg)
+priv fn write_config_struct(path: str, cfg: CaminaConfig) -> Option<str> needs { std.sys.Fs } {
+    let raw = std.json.encode<CaminaConfig>(cfg)
     let pretty = try {
         std.json.format_pretty(raw)?
     } catch {

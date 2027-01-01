@@ -1,6 +1,6 @@
 /// Major modes (`Markdown`, `Text`, `Fundamental`, and source languages) and `M-q` paragraph
 /// filling for prose buffers.
-namespace emax
+namespace camina
 
 /// Major mode controlling syntax highlighting and mode-specific commands such as `M-q`.
 @derive(Copy, std.Eq, std.Show)
@@ -121,7 +121,7 @@ pub fn detect_major_mode(name: str) -> MajorMode {
     .Fundamental
 }
 
-/// Canonical lowercase key used for a major mode in `~/.emax.json` under `"modes"`.
+/// Canonical lowercase key used for a major mode in `~/.camina.json` under `"modes"`.
 pub fn MajorMode.config_key(m: MajorMode) -> str {
     match m {
         .Fundamental => "fundamental",
@@ -142,7 +142,7 @@ pub fn MajorMode.config_key(m: MajorMode) -> str {
     }
 }
 
-/// Parses a case-insensitive mode name or common alias from `~/.emax.json`.
+/// Parses a case-insensitive mode name or common alias from `~/.camina.json`.
 pub fn parse_major_mode_name(raw: str) -> Option<MajorMode> {
     let low = lower_str_ascii(raw.trim())
     match low {

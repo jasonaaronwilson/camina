@@ -1,5 +1,5 @@
-/// User-defined external commands configured under `"external_commands"` in `~/.emax.json`.
-namespace emax
+/// User-defined external commands configured under `"external_commands"` in `~/.camina.json`.
+namespace camina
 
 /// Input source passed on stdin to an external command.
 @derive(Copy, std.Eq, std.Show)
@@ -20,7 +20,7 @@ pub enum ExtCmdOutput {
     Echo,
 }
 
-/// Parses an `input` string from `~/.emax.json`.
+/// Parses an `input` string from `~/.camina.json`.
 pub fn parse_ext_input(raw: str) -> Option<ExtCmdInput> {
     let low = lower_str_ascii(raw.trim())
     match low {
@@ -62,7 +62,7 @@ pub fn ExtCmdInput.prev(v: ExtCmdInput) -> ExtCmdInput {
     }
 }
 
-/// Parses an `output` string from `~/.emax.json`.
+/// Parses an `output` string from `~/.camina.json`.
 pub fn parse_ext_output(raw: str) -> Option<ExtCmdOutput> {
     let low = lower_str_ascii(raw.trim())
     match low {
@@ -108,7 +108,7 @@ pub fn ExtCmdOutput.prev(v: ExtCmdOutput) -> ExtCmdOutput {
     }
 }
 
-/// JSON schema for one entry under `"external_commands"` in `~/.emax.json`.
+/// JSON schema for one entry under `"external_commands"` in `~/.camina.json`.
 @derive(std.Json)
 pub struct ExtCmdDef {
     pub cmd: str = "",
@@ -168,7 +168,7 @@ pub layer ExtCmdLive: ExtCmd needs { std.sys.Process, std.sys.Fs } {
         let tmp_path = ""
         let full_cmd = shell_cmd.clone()
         if has_stdin {
-            tmp_path = "/tmp/emax-ext-stdin.tmp"
+            tmp_path = "/tmp/camina-ext-stdin.tmp"
             let wrote = try {
                 std.sys.write_text(tmp_path, stdin_text)?
                 true

@@ -3,8 +3,8 @@ BINDIR ?= $(PREFIX)/bin
 BLOOD ?= blood
 INSTALL ?= install
 
-BIN := emax
-ENTRY := emax.main
+BIN := camina
+ENTRY := camina.main
 SOURCES := $(wildcard *.blood) package.lock
 
 .PHONY: all check test install uninstall clean

@@ -1,5 +1,5 @@
 /// Synchronized in-buffer occurrence editing (`iedit-mode`, `C-;`).
-namespace emax
+namespace camina
 
 /// One byte range inside the accessible buffer tracked by `iedit`.
 @derive(Copy, std.Eq, std.Show)

@@ -1,5 +1,5 @@
-/// Entry point for the Emax terminal text editor.
-namespace emax
+/// Entry point for the Camina terminal text editor.
+namespace camina
 
 priv fn write_cli_stdout(text: str) -> u8 needs { std.sys.Stdio } {
     try {
@@ -22,8 +22,8 @@ pub fn main() -> u8 {
             .ShowHelp => write_cli_stdout(cli_help_text()),
             .ShowVersion => write_cli_stdout(cli_version_text()),
             .Error { message } => {
-                std.sys.Stdio.eprintln("emax: ${message}")
-                std.sys.Stdio.eprintln("Try 'emax --help' for more information.")
+                std.sys.Stdio.eprintln("camina: ${message}")
+                std.sys.Stdio.eprintln("Try 'camina --help' for more information.")
                 2u8
             },
             .Run { opts } => {
@@ -36,7 +36,7 @@ pub fn main() -> u8 {
                 if cfg_warn is .Some(msg) {
                     state.set_status(move msg, true)
                 }
-                let config = tui.RunConfig { title: "emax", mouse: use_mouse, kitty: use_kitty }
+                let config = tui.RunConfig { title: "camina", mouse: use_mouse, kitty: use_kitty }
                 let rt = tui.Runtime.new<Msg>(80u16, 24u16, state.theme_mode, terminal.caps_from_env(), config)
                 rt.set_cursor_shape(.BlockBlink)
                 let wake = terminal.WakeChannel.open()

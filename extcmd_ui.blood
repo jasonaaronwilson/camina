@@ -1,6 +1,6 @@
 /// External commands picker (`M-x external-commands`), New/Edit/Delete wizard modal,
 /// and synchronous execution handler with unique-line cursor preservation.
-namespace emax
+namespace camina
 
 /// Draft form state for creating or editing an external command in `OverlayKind.ExtCmdEdit`.
 pub struct ExtCmdDraft {
@@ -100,7 +100,7 @@ pub fn EditorState.open_ext_cmd_edit(mut s: EditorState, idx: u64) {
     s.overlay = .ExtCmdEdit
 }
 
-/// Deletes the currently selected external command from memory and `~/.emax.json`.
+/// Deletes the currently selected external command from memory and `~/.camina.json`.
 pub fn EditorState.delete_selected_ext_cmd(mut s: EditorState) needs { std.sys.Fs } {
     if s.ext_cmds.len() == 0u64 || s.ext_cmd_selected >= s.ext_cmds.len() {
         return
@@ -121,7 +121,7 @@ pub fn EditorState.delete_selected_ext_cmd(mut s: EditorState) needs { std.sys.F
     }
 }
 
-/// Validates and saves `s.ext_cmd_draft` into `s.ext_cmds` and `~/.emax.json`.
+/// Validates and saves `s.ext_cmd_draft` into `s.ext_cmds` and `~/.camina.json`.
 pub fn EditorState.save_ext_cmd_draft(mut s: EditorState) -> bool needs { std.sys.Fs } {
     store_prompt_into_draft_field(mut s)
     let name = s.ext_cmd_draft.name.trim()
@@ -545,7 +545,7 @@ pub fn draw_ext_cmd_list_modal(s: EditorState, mut v: tui.View<Msg>, th: tui.The
         trap_focus: true,
     ) { mut v =>
         v.col(width: .Fill, height: .Fill, background: th.raised, border: .Rounded, border_color: th.accent.foreground, padding: .all(1u8), gap: 0u8) { mut v =>
-            v.text("External Commands (~/.emax.json)", foreground: th.title.foreground, bold: true)
+            v.text("External Commands (~/.camina.json)", foreground: th.title.foreground, bold: true)
             v.spacer(.Fill, .fixed(1u16))
             if s.ext_cmds.len() == 0u64 {
                 v.text("No external commands configured. Press n to add one.", foreground: th.quiet.foreground)

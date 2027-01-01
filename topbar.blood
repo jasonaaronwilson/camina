@@ -1,6 +1,6 @@
 /// Redesigned top bar with left/right side-panel buttons, a cascading menu tree
 /// (File / Edit / View / Tools), and MRU-ordered buffer tabs with a `...` overflow button.
-namespace emax
+namespace camina
 
 /// One action item inside the top-bar menu dropdown.
 pub struct TopMenuItem {

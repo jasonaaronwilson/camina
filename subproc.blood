@@ -1,7 +1,7 @@
 /// Background subprocess runner for `M-x shell`, `M-x compile`, `M-x grep-find`, and
 /// `M-x shell-command` (`M-!`), using `std.sys.spawn_io` pipes with non-blocking polling
 /// and a `Subproc` effect service so headless tests remain deterministic.
-namespace emax
+namespace camina
 
 /// Events emitted by running or finished subprocesses.
 pub enum SubprocEvent {

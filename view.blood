@@ -1,7 +1,7 @@
-/// Declarative `pkg/tui` renderer for Emax: tab bar, line-number gutter, syntax-highlighted
+/// Declarative `pkg/tui` renderer for Camina: tab bar, line-number gutter, syntax-highlighted
 /// viewport-sliced editor box, Emacs modeline, echo area, Sublime-style fuzzy pop-up palettes,
 /// and docked bottom Emacs minibuffer.
-namespace emax
+namespace camina
 
 priv fn tone_style(tone: syntax.Tone, th: tui.Theme, ov: ThemeOverrides) -> tui.Style {
     if resolve_syntax_override(tone, ov, th.depth) is .Some(custom) {

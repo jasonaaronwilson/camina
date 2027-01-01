@@ -1,5 +1,5 @@
 /// Branching undo-tree history and ASCII tree layout for the left side panel.
-namespace emax
+namespace camina
 
 priv const UNDO_TREE_MAX_NODES: u64 = 128u64
 

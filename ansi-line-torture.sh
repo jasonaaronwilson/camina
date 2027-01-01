@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ANSI SGR + line-edit torture test for emax *shell* vs real terminal.
+# ANSI SGR + line-edit torture test for camina *shell* vs real terminal.
 set -euo pipefail
 
 printf '=== TERM=%s COLORTERM=%s ===\n\n' "${TERM:-<unset>}" "${COLORTERM:-<unset>}"

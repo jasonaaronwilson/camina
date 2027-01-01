@@ -1,7 +1,7 @@
 /// `ui.doc.Document`-backed text buffer with a cached line-start index for O(1) line lookup,
 /// grapheme-aware Emacs cursor motion, kill/mark/region operations, undo/redo dirty tracking,
 /// and viewport-only slicing.
-namespace emax
+namespace camina
 
 priv const BUFFER_MAX_UNDO_EDITS: u64 = 256u64
 priv const BUFFER_MAX_UNDO_BYTES: u64 = 4_194_304u64

@@ -1,4 +1,4 @@
-# emax
+# camina
 
 This is a batteries included (and opinionated) "modern" TUI only emacs
 clone. If AI generated software isn't to you're liking, then you'll be
@@ -48,15 +48,15 @@ fuzzy pop-up palettes.
 Requires the [Blood](https://github.com/anomalyco/blood) toolchain:
 
 ```sh
-blood build emax.main -o emax
-./emax [option ...] [+LINE[:COL]] [file ...]
+blood build camina.main -o camina
+./camina [option ...] [+LINE[:COL]] [file ...]
 ```
 
 ### CLI Options
 
 - `-h`, `--help` — show usage and exit
 - `-V`, `--version` — show version information and exit
-- `-q`, `--no-init-file` — skip loading `~/.emax.json`
+- `-q`, `--no-init-file` — skip loading `~/.camina.json`
 - `--config=FILE` / `--init-file=FILE` — load config from `FILE`
 - `--theme=NAME` — override theme preset
 - `--line-numbers` / `--no-line-numbers` — show or hide line numbers
@@ -100,9 +100,9 @@ blood test
 `ESC` works as a prefix for Meta (`M-`) bindings, and `C-j` acts as a
 synonym for `RET`.
 
-## Configuration (`~/.emax.json`)
+## Configuration (`~/.camina.json`)
 
-Emax loads `~/.emax.json` automatically on startup if it exists. All fields are optional:
+Camina loads `~/.camina.json` automatically on startup if it exists. All fields are optional:
 
 ```json
 {
@@ -151,7 +151,7 @@ Emax loads `~/.emax.json` automatically on startup if it exists. All fields are 
   `toggle-indent-with-tabs`, `set-fill-column`, `toggle-trailing-ws`,
   and `reset-mode-settings` to inspect or override settings per buffer
 - Use `M-x reload-config` to reload without restarting, or `M-x
-  open-config` to edit `~/.emax.json`
+  open-config` to edit `~/.camina.json`
 
 ## License
 

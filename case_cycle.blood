@@ -1,5 +1,5 @@
 /// Language-aware in-place identifier case cycling (`C-c i`, `M-c`, `M-x cycle-identifier-case`).
-namespace emax
+namespace camina
 
 /// Canonical case styles in the identifier cycle ring.
 @derive(Copy, std.Eq, std.Show)

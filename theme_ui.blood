@@ -1,6 +1,6 @@
 /// Interactive theme selector (`M-x select-theme`), creator (`M-x new-theme`),
 /// and live color-picker customizer (`M-x customize-theme`) with preview pane.
-namespace emax
+namespace camina
 
 /// Returns all selectable theme names: built-in presets followed by user custom themes.
 pub fn all_theme_names(s: EditorState) -> Vec<str> {
@@ -112,7 +112,7 @@ pub fn EditorState.open_new_theme_prompt(mut s: EditorState) {
 }
 
 /// Creates a new custom named theme cloned from the currently active theme, saves it to
-/// `~/.emax.json` (if configured), and opens `M-x customize-theme` on it.
+/// `~/.camina.json` (if configured), and opens `M-x customize-theme` on it.
 pub fn EditorState.create_new_theme(mut s: EditorState, raw_name: str) needs { std.sys.Fs } {
     let name = raw_name.trim()
     if name.len() == 0u64 {
@@ -872,7 +872,7 @@ pub fn draw_select_theme_modal(s: EditorState, mut v: tui.View<Msg>, th: tui.The
         if s.theme_confirm_save && sel < total {
             let chosen_lbl = names[sel]
             v.row(width: .Fill, height: .fixed(1u16), gap: 1u8) { mut v =>
-                v.text("Save '${chosen_lbl}' to ~/.emax.json?", foreground: th.warn.foreground, bold: true)
+                v.text("Save '${chosen_lbl}' to ~/.camina.json?", foreground: th.warn.foreground, bold: true)
                 v.box_keyed("btn_yes", background: th.raised, hover_background: th.selected, padding: .x(1u8)) { mut v =>
                     v.on_click(Msg.ApplySelectedTheme)
                     v.text("y Default", foreground: th.ok.foreground, bold: true)

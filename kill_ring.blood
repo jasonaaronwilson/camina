@@ -1,5 +1,5 @@
 /// Kill ring history (last 20 cuts/copies) with live search and preview formatting.
-namespace emax
+namespace camina
 
 /// Maximum number of entries retained in the visual kill ring history.
 pub const KILL_HISTORY_MAX: u64 = 20u64

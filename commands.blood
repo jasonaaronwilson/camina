@@ -1,5 +1,5 @@
 /// Sublime-style command palette registry exposing Emacs-named commands via `tui.CommandSpec`.
-namespace emax
+namespace camina
 
 /// Stable command identifiers executable from the `M-x` command palette.
 @derive(Copy, std.Eq, std.Show)
@@ -158,8 +158,8 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 29u32, title: "markdown-mode", hint: "Switch buffer to Markdown major mode", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 30u32, title: "text-mode", hint: "Switch buffer to Text major mode", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 31u32, title: "fundamental-mode", hint: "Switch buffer to Fundamental major mode", shortcut: "", group: "Mode" })
-    cmds.push(tui.CommandSpec { id: 32u32, title: "reload-config", hint: "Reload ~/.emax.json", shortcut: "", group: "Config" })
-    cmds.push(tui.CommandSpec { id: 33u32, title: "open-config", hint: "Open ~/.emax.json", shortcut: "", group: "Config" })
+    cmds.push(tui.CommandSpec { id: 32u32, title: "reload-config", hint: "Reload ~/.camina.json", shortcut: "", group: "Config" })
+    cmds.push(tui.CommandSpec { id: 33u32, title: "open-config", hint: "Open ~/.camina.json", shortcut: "", group: "Config" })
     cmds.push(tui.CommandSpec { id: 34u32, title: "git-diff", hint: "Show git diff in *git-diff* buffer", shortcut: "", group: "Git" })
     cmds.push(tui.CommandSpec { id: 35u32, title: "git-status", hint: "Show git status in *git-status* buffer", shortcut: "", group: "Git" })
     cmds.push(tui.CommandSpec { id: 36u32, title: "clipboard-copy", hint: "Copy active region to system clipboard", shortcut: "", group: "Edit" })
@@ -199,7 +199,7 @@ pub fn build_command_specs() -> Vec<tui.CommandSpec> {
     cmds.push(tui.CommandSpec { id: 70u32, title: "hexl-mode", hint: "View current buffer or file as a read-only hex dump", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 71u32, title: "hexl-mode-exit", hint: "Exit hexl-mode and return to the original buffer", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 72u32, title: "external-commands", hint: "Run, add, edit, or delete user external commands", shortcut: "", group: "Tools" })
-    cmds.push(tui.CommandSpec { id: 73u32, title: "new-external-command", hint: "Create a new external command in ~/.emax.json", shortcut: "", group: "Tools" })
+    cmds.push(tui.CommandSpec { id: 73u32, title: "new-external-command", hint: "Create a new external command in ~/.camina.json", shortcut: "", group: "Tools" })
     cmds.push(tui.CommandSpec { id: 74u32, title: "auto-fill-mode", hint: "Toggle automatic line wrapping at fill_column", shortcut: "", group: "Mode" })
     cmds.push(tui.CommandSpec { id: 75u32, title: "toggle-truncate-lines", hint: "Toggle soft-wrap continuation lines vs horizontal scroll", shortcut: "", group: "View" })
     cmds.push(tui.CommandSpec { id: 76u32, title: "delete-indentation", hint: "Join this line to previous line", shortcut: "M-^", group: "Edit" })
@@ -330,7 +330,7 @@ pub fn command_from_id(id: u32) -> Option<CommandId> {
     }
 }
 
-/// Resolves an Emacs command name (case-insensitive) to a `CommandId` for `~/.emax.json`.
+/// Resolves an Emacs command name (case-insensitive) to a `CommandId` for `~/.camina.json`.
 pub fn command_from_name(raw: str) -> Option<CommandId> {
     let name = lower_str_ascii(raw.trim())
     match name {

@@ -1,7 +1,7 @@
 /// Editor state machine, Emacs-only key dispatcher, Sublime-style fuzzy palettes (`M-x`,
 /// `C-x b`, `C-x C-f`), minibuffer prompts (`C-x C-w`, `M-g g`, `C-s`, `C-r`), and file/buffer
 /// management.
-namespace emax
+namespace camina
 
 /// Widget messages emitted by `view.blood`.
 @derive(Copy, std.Eq, std.Show)
@@ -596,7 +596,7 @@ pub fn EditorState.new() -> EditorState {
         kill_ring: "",
         last_was_kill: false,
         search_match: .None,
-        status_msg: "Welcome to Emax — C-x C-f open, M-x commands, C-x C-c quit",
+        status_msg: "Welcome to Camina — C-x C-f open, M-x commands, C-x C-c quit",
         status_is_err: false,
     }
 }
@@ -2801,7 +2801,7 @@ priv fn finish_quit_or_theme_prompt(mut s: EditorState) -> tui.Action needs { st
     if active_theme_needs_save_prompt(s) {
         s.prefix = .None
         s.overlay = .ConfirmSaveThemeOnQuit
-        s.set_status("Theme '${s.active_theme_name}' not saved in ~/.emax.json: (s) save, (d) save as default, (q) quit, (c) cancel", false)
+        s.set_status("Theme '${s.active_theme_name}' not saved in ~/.camina.json: (s) save, (d) save as default, (q) quit, (c) cancel", false)
         .Redraw
     } else {
         .Quit
@@ -2872,7 +2872,7 @@ pub fn EditorState.sync_palette_shortcuts(mut s: EditorState) {
     }
 }
 
-/// Reloads `~/.emax.json` interactively (resetting to defaults if the file was deleted).
+/// Reloads `~/.camina.json` interactively (resetting to defaults if the file was deleted).
 pub fn EditorState.reload_config_interactive(mut s: EditorState) needs { std.sys.Fs } {
     let p_opt: Option<str> = match s.config_path {
         .Some(p) => .Some(p.clone()),
@@ -2898,7 +2898,7 @@ pub fn EditorState.reload_config_interactive(mut s: EditorState) needs { std.sys
     }
 }
 
-/// Opens `~/.emax.json` in a buffer.
+/// Opens `~/.camina.json` in a buffer.
 pub fn EditorState.open_config_file(mut s: EditorState) needs { std.sys.Fs, Git } {
     let p_opt: Option<str> = match s.config_path {
         .Some(p) => .Some(p.clone()),

@@ -1,5 +1,5 @@
 /// Top-level `{ ... }` and Lisp `(...)` block detection for `narrow-to-block`.
-namespace emax
+namespace camina
 
 priv fn line_start_of(text: str, pos: u64) -> u64 {
     let bs: [u8] = text

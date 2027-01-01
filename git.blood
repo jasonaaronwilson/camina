@@ -1,6 +1,6 @@
 /// Git integration: `Git` effect service with live `std.sys.Process` layer, `-U0` unified diff
 /// hunk parser for gutter indicators, and `git diff` / `git status` repo queries.
-namespace emax
+namespace camina
 
 /// Per-line change status displayed in the editor gutter from cached `git diff`.
 @derive(Copy, std.Eq, std.Show)

@@ -1,7 +1,7 @@
 /// Image file metadata parser and read-only metadata viewer pane.
 /// Parses format, MIME type, file size, and pixel dimensions directly from binary headers
 /// (PNG, GIF, BMP, JPEG, WebP) without external dependencies.
-namespace emax
+namespace camina
 
 /// Parsed metadata for an opened image buffer.
 pub struct ImageMeta {

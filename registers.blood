@@ -1,5 +1,5 @@
 /// Named single-key registers (`a-z`, `0-9`) storing text snippets or buffer positions.
-namespace emax
+namespace camina
 
 /// Pending operation waiting for a single register key (`a-z`, `0-9`).
 @derive(Copy, std.Eq, std.Show)

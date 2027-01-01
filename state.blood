@@ -34,6 +34,7 @@ pub enum Msg {
     RunMenuItem { idx: u64 },
     OpenBufferOverflow,
     SubprocPoll,
+    CursorBlinkTick,
     JumpUndoNode { node_id: u64 },
     InsertKillEntry { idx: u64 },
 }
@@ -192,6 +193,8 @@ pub struct EditorState {
     pub config_path: Option<str> = .None,
     pub home_dir: Option<str> = .None,
     pub theme_overrides: ThemeOverrides = ThemeOverrides.empty(),
+    pub cursor_blink_on: bool = true,
+    pub cursor_idle_ticks: u64 = 0u64,
     pub active_theme_name: str = "dark",
     pub custom_themes: Vec<CustomThemeEntry> = [],
     pub theme_saved_name: str = "dark",
@@ -5404,6 +5407,8 @@ priv fn handle_normal_dispatch(mut s: EditorState, code: u32, key: u32, mods: u8
 pub fn EditorState.handle_key_event(mut s: EditorState, code: u32, key: u32, mods: u8, kind: u8) -> tui.Action needs { std.sys.Fs, Git, Clipboard, Subproc, ExtCmd } {
     if kind == terminal.KEY_RELEASE { return .None }
     if is_modifier_only_key(code, key) { return .None }
+    s.cursor_blink_on = true
+    s.cursor_idle_ticks = 0u64
     let was_recording = s.macro_recording && !s.macro_playing
     let act: tui.Action = if !(s.overlay is .None) {
         handle_overlay_key(mut s, code, key, mods)
@@ -5603,6 +5608,14 @@ pub fn EditorState.handle_msg(mut s: EditorState, msg: Msg) -> tui.Action needs 
         .SubprocPoll => {
             if s.drain_subproc_events() { .Redraw } else { .None }
         },
+        .CursorBlinkTick => {
+            if s.theme_overrides.cursor is .None || !(s.overlay is .None) {
+                return .None
+            }
+            s.cursor_idle_ticks += 1u64
+            s.cursor_blink_on = !s.cursor_blink_on
+            .Redraw
+        },
     }
 }
 
@@ -5687,6 +5700,8 @@ pub fn EditorState.handle_event(mut s: EditorState, ev: terminal.Event, rx: [u8]
     match ev {
         .Key { code, mods, kind, key, .. } => s.handle_key_event(code, key, mods, kind),
         .Paste { span } => {
+            s.cursor_blink_on = true
+            s.cursor_idle_ticks = 0u64
             let lo = span.off.to_u64()
             let hi = std.num.min<u64>(lo + span.len.to_u64(), rx.len())
             if lo < hi {

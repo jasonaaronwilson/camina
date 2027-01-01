@@ -590,6 +590,163 @@ priv fn draw_gutter_row_cell(
     }
 }
 
+priv fn resolve_cursor_style(ov: ThemeOverrides, depth: std.sys.ColorDepth, th: tui.Theme) -> Option<tui.Style> {
+    let .Some(spec) = ov.cursor else { return .None }
+    match spec {
+        .Default => .None,
+        .Rgb { r, g, b } => {
+            let bg = resolve_color_spec(spec, depth, th.accent.foreground)
+            let luma = (r.to_u64() * 299u64 + g.to_u64() * 587u64 + b.to_u64() * 114u64) / 1000u64
+            let fg_rgb = if luma < 140u64 {
+                ColorSpec.Rgb { r: 0xfcu8, g: 0xfcu8, b: 0xfcu8 }
+            } else {
+                ColorSpec.Rgb { r: 0x18u8, g: 0x1au8, b: 0x20u8 }
+            }
+            let fg = resolve_color_spec(fg_rgb, depth, th.base)
+            .Some(tui.Style { foreground: fg, background: bg })
+        },
+        .Palette { .. } => {
+            let bg = resolve_color_spec(spec, depth, th.accent.foreground)
+            .Some(tui.Style { foreground: th.base, background: bg })
+        },
+    }
+}
+
+priv fn emit_range_cursor_piece(
+    mut v: tui.View<Msg>,
+    disp_line: str,
+    lo: u64,
+    hi: u64,
+    st: tui.Style,
+    th: tui.Theme,
+    eff_sel: Option<(u64, u64)>,
+    eff_search: Option<(u64, u64)>,
+    cursor_range: Option<(u64, u64, tui.Style)>,
+) {
+    if hi <= lo { return }
+    match cursor_range {
+        .Some((clo, chi, cst)) => {
+            let xlo = std.num.max<u64>(lo, clo)
+            let xhi = std.num.min<u64>(hi, chi)
+            if xhi > xlo {
+                if xlo > lo {
+                    emit_range_styled(mut v, disp_line, lo, xlo, st, th, eff_sel, eff_search)
+                }
+                v.span(disp_line[xlo..xhi], cst)
+                if hi > xhi {
+                    emit_range_styled(mut v, disp_line, xhi, hi, st, th, eff_sel, eff_search)
+                }
+            } else {
+                emit_range_styled(mut v, disp_line, lo, hi, st, th, eff_sel, eff_search)
+            }
+        },
+        .None => emit_range_styled(mut v, disp_line, lo, hi, st, th, eff_sel, eff_search),
+    }
+}
+
+/// Renders one active-line segment with a software-drawn block cursor (no hardware cursor).
+priv fn draw_soft_cursor_segment(
+    mut v: tui.View<Msg>,
+    th: tui.Theme,
+    ov: ThemeOverrides,
+    depth: std.sys.ColorDepth,
+    line_slice: view str,
+    disp_line: str,
+    seg_lo: u64,
+    seg_hi: u64,
+    scroll_x: u64,
+    pane_w: u64,
+    rel_caret_byte: u64,
+    cursor_on: bool,
+    cursor_st: tui.Style,
+    use_syntax: bool,
+    spans: Vec<syntax.Span>,
+    is_ansi: bool,
+    ansi_spans: Vec<AnsiSpan>,
+    ls: u64,
+    le: u64,
+    has_tab: bool,
+    tab_width: u64,
+    wm: ui.tokens.WidthMethod,
+    eff_sel: Option<(u64, u64)>,
+    eff_search: Option<(u64, u64)>,
+    hl_bg: ui.tokens.PackedColor,
+    highlight_tws: bool,
+) {
+    let seg_slice = disp_line[seg_lo..seg_hi]
+    let (lead_spaces, byte_start, byte_end) = slice_line_horizontal(seg_slice, scroll_x, pane_w, wm)
+    let abs_start = seg_lo + byte_start
+    let abs_end = seg_lo + byte_end
+    let abs_caret = seg_lo + rel_caret_byte
+    let caret_at_eol = abs_caret >= seg_hi
+    let cursor_range: Option<(u64, u64, tui.Style)> = if cursor_on && !caret_at_eol && abs_caret < disp_line.len() {
+        let chi = std.num.min<u64>(std.text.next_grapheme(disp_line, abs_caret), seg_hi)
+        if chi > abs_caret { .Some((abs_caret, chi, cursor_st)) } else { .None }
+    } else {
+        .None
+    }
+    let show_eol_cursor = cursor_on && caret_at_eol
+    let plain_st = tui.Style { foreground: th.text.foreground, background: hl_bg }
+    let tws_lo = if highlight_tws && abs_caret < disp_line.len() { trailing_ws_start(disp_line) } else { disp_line.len() }
+    let has_tws = highlight_tws && abs_caret < disp_line.len() && tws_lo < abs_end
+    let content_end = if has_tws { std.num.max<u64>(abs_start, tws_lo) } else { abs_end }
+    let tws_st = tui.Style { foreground: th.base, background: th.danger.foreground }
+
+    v.rich(width: .Fill, height: .fixed(1u16), foreground: th.text.foreground, background: hl_bg) { mut v =>
+        for _sp in 0..lead_spaces {
+            v.span(" ", plain_st)
+        }
+        let cur = abs_start
+        if is_ansi && content_end > abs_start {
+            let k = first_ansi_span_after(ansi_spans, ls)
+            let sn = ansi_spans.len()
+            while k < sn && ansi_spans[k].start < le {
+                let sp = ansi_spans[k]
+                let rel_lo = if sp.start > ls { sp.start - ls } else { 0u64 }
+                let rel_hi = if sp.end > ls { std.num.min<u64>(sp.end - ls, le - ls) } else { 0u64 }
+                let raw_lo = if has_tab { orig_byte_to_expanded(line_slice, rel_lo, tab_width, wm) } else { rel_lo }
+                let raw_hi = if has_tab { orig_byte_to_expanded(line_slice, rel_hi, tab_width, wm) } else { rel_hi }
+                let slo = std.num.max<u64>(raw_lo, abs_start)
+                let shi = std.num.min<u64>(raw_hi, content_end)
+                if shi > slo {
+                    if slo > cur {
+                        emit_range_cursor_piece(mut v, disp_line, cur, slo, plain_st, th, eff_sel, eff_search, cursor_range)
+                    }
+                    let st = resolve_ansi_style(sp.style, plain_st, depth)
+                    emit_range_cursor_piece(mut v, disp_line, slo, shi, st, th, eff_sel, eff_search, cursor_range)
+                    cur = shi
+                }
+                k += 1u64
+            }
+        } else if use_syntax && content_end > abs_start {
+            for k in 0..spans.len() {
+                let sp = spans[k]
+                let raw_slo = if has_tab { orig_byte_to_expanded(line_slice, sp.start, tab_width, wm) } else { sp.start }
+                let raw_shi = if has_tab { orig_byte_to_expanded(line_slice, sp.end, tab_width, wm) } else { sp.end }
+                let slo = std.num.max<u64>(raw_slo, abs_start)
+                let shi = std.num.min<u64>(raw_shi, content_end)
+                if shi > slo {
+                    if slo > cur {
+                        emit_range_cursor_piece(mut v, disp_line, cur, slo, plain_st, th, eff_sel, eff_search, cursor_range)
+                    }
+                    let st = if sp.tone is .Plain | .Space { plain_st } else { tone_style(sp.tone, th, ov) }
+                    emit_range_cursor_piece(mut v, disp_line, slo, shi, st, th, eff_sel, eff_search, cursor_range)
+                    cur = shi
+                }
+            }
+        }
+        if cur < content_end {
+            emit_range_cursor_piece(mut v, disp_line, cur, content_end, plain_st, th, eff_sel, eff_search, cursor_range)
+        }
+        if has_tws && content_end < abs_end {
+            emit_range_cursor_piece(mut v, disp_line, content_end, abs_end, tws_st, th, eff_sel, eff_search, cursor_range)
+        }
+        if show_eol_cursor {
+            v.span(" ", cursor_st)
+        }
+    }
+}
+
 priv fn draw_active_editor_pane(
     mut s: EditorState,
     mut v: tui.View<Msg>,
@@ -634,6 +791,8 @@ priv fn draw_active_editor_pane(
     let highlight_tws = eff.highlight_trailing_ws
     let tab_width = eff.tab_width
     let truncate_lines = eff.truncate_lines
+    let cursor_st_opt = resolve_cursor_style(ov, depth, th)
+    let soft_cursor_on = s.cursor_blink_on && (s.overlay is .None)
     if !truncate_lines {
         v.keyed(pane_key) { mut v =>
             v.col(width: .Fill, height: row_h, background: th.base, clip: true) { mut v =>
@@ -736,6 +895,15 @@ priv fn draw_active_editor_pane(
                                 draw_avy_editor_line(mut v, th, seg_slice.clone(), 0u64, seg_pane_w, wm, seg_hints, row_bg)
                             } else if ln == caret_line && si == caret_seg_idx {
                                 let rel_c_bytes = if disp_caret_off > seg_lo { disp_caret_off - seg_lo } else { 0u64 }
+                                if cursor_st_opt is .Some(cursor_st) {
+                                    draw_soft_cursor_segment(
+                                        mut v, th, ov, depth, line_slice, disp_line.clone(),
+                                        seg_lo, seg_hi, 0u64, seg_pane_w, rel_c_bytes,
+                                        soft_cursor_on, cursor_st, use_syntax, spans,
+                                        is_ansi, s.buffers[idx].ansi_spans, ls, le,
+                                        has_tab, tab_width, wm, eff_sel, eff_search, hl_bg, highlight_tws,
+                                    )
+                                } else {
                                 let seg_caret_col = ui.tokens.str_width_range_with(seg_slice, 0u64, std.num.min<u64>(rel_c_bytes, seg_slice.len()), wm, 0u64)
                                 let opts = tui.InputOptions {
                                     foreground: th.text.foreground,
@@ -814,6 +982,7 @@ priv fn draw_active_editor_pane(
                                             v.input_span((lo - seg_lo).to_u32(), (hi - lo).to_u32(), st)
                                         }
                                     }
+                                }
                                 }
                             } else if show_iedit {
                                 let ie_spans = collect_line_iedit_spans(s.iedit, s.buffers[idx].id, ls, le)
@@ -962,6 +1131,17 @@ priv fn draw_active_editor_pane(
                             }
                             let eff_search = if has_tab { map_range_for_tabs(line_slice, search_line, tab_width, wm) } else { search_line }
                             let eff_sel = if has_tab { map_range_for_tabs(line_slice, sel_line, tab_width, wm) } else { sel_line }
+                            if cursor_st_opt is .Some(cursor_st) {
+                                let rel_caret_raw = if s.buffers[idx].caret > ls { s.buffers[idx].caret - ls } else { 0u64 }
+                                let disp_caret_off = if has_tab { orig_byte_to_expanded(line_slice, rel_caret_raw, tab_width, wm) } else { rel_caret_raw }
+                                draw_soft_cursor_segment(
+                                    mut v, th, ov, depth, line_slice, disp_line.clone(),
+                                    0u64, disp_line.len(), scroll_x, pane_w, disp_caret_off,
+                                    soft_cursor_on, cursor_st, use_syntax, spans,
+                                    is_ansi, s.buffers[idx].ansi_spans, ls, le,
+                                    has_tab, tab_width, wm, eff_sel, eff_search, hl_bg, highlight_tws,
+                                )
+                            } else {
                             let opts = tui.InputOptions {
                                 foreground: th.text.foreground,
                                 background: hl_bg,
@@ -1030,6 +1210,7 @@ priv fn draw_active_editor_pane(
                                         v.input_span(elo.to_u32(), (ehi - elo).to_u32(), st)
                                     }
                                 }
+                            }
                             }
                         } else if is_ansi {
                             draw_ansi_editor_line(mut v, th, depth, line_slice, s.buffers[idx].ansi_spans, ls, le, scroll_x, pane_w, wm, sel_line, search_line)

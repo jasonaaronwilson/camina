@@ -108,6 +108,7 @@ pub struct ThemeOverrides {
     pub addition: Option<ColorSpec> = .None,
     pub deletion: Option<ColorSpec> = .None,
     pub info: Option<ColorSpec> = .None,
+    pub cursor: Option<ColorSpec> = .None,
 }
 
 /// Returns an empty set of theme overrides.
@@ -157,10 +158,10 @@ pub fn color_spec_to_str(spec: ColorSpec) -> str {
 
 /// Number of customizable color slots in `ThemeOverrides`.
 pub fn theme_slot_count() -> u64 {
-    28u64
+    29u64
 }
 
-/// Returns the JSON key name for color slot index `0..28`.
+/// Returns the JSON key name for color slot index `0..29`.
 pub fn theme_slot_key(idx: u64) -> str {
     match idx {
         0u64 => "base",
@@ -191,18 +192,19 @@ pub fn theme_slot_key(idx: u64) -> str {
         25u64 => "addition",
         26u64 => "deletion",
         27u64 => "info",
+        28u64 => "cursor",
         _ => "base",
     }
 }
 
-/// Returns a short display group label for color slot index `0..28`.
+/// Returns a short display group label for color slot index `0..29`.
 pub fn theme_slot_group(idx: u64) -> str {
-    if idx <= 7u64 { "UI" }
+    if idx <= 7u64 || idx == 28u64 { "UI" }
     else if idx <= 16u64 { "Ink" }
     else { "Syntax" }
 }
 
-/// Reads the optional override for color slot index `0..28`.
+/// Reads the optional override for color slot index `0..29`.
 pub fn get_color_override(ov: ThemeOverrides, idx: u64) -> Option<ColorSpec> {
     match idx {
         0u64 => ov.base,
@@ -233,11 +235,12 @@ pub fn get_color_override(ov: ThemeOverrides, idx: u64) -> Option<ColorSpec> {
         25u64 => ov.addition,
         26u64 => ov.deletion,
         27u64 => ov.info,
+        28u64 => ov.cursor,
         _ => .None,
     }
 }
 
-/// Sets or clears the override for color slot index `0..28`.
+/// Sets or clears the override for color slot index `0..29`.
 pub fn set_color_override(mut ov: ThemeOverrides, idx: u64, spec: Option<ColorSpec>) {
     match idx {
         0u64 => { ov.base = spec },
@@ -268,6 +271,7 @@ pub fn set_color_override(mut ov: ThemeOverrides, idx: u64, spec: Option<ColorSp
         25u64 => { ov.addition = spec },
         26u64 => { ov.deletion = spec },
         27u64 => { ov.info = spec },
+        28u64 => { ov.cursor = spec },
         _ => (),
     }
 }
@@ -613,6 +617,7 @@ pub fn apply_color_override(mut ov: ThemeOverrides, raw_key: str, spec: ColorSpe
         "overlay" => { ov.overlay = .Some(spec); true },
         "selected" => { ov.selected = .Some(spec); true },
         "line_highlight" | "hl_line" => { ov.line_highlight = .Some(spec); true },
+        "cursor" => { ov.cursor = .Some(spec); true },
         "border" => { ov.border = .Some(spec); true },
         "border_focus" => { ov.border_focus = .Some(spec); true },
         "text" => { ov.text = .Some(spec); true },

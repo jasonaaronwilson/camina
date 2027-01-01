@@ -5011,3 +5011,36 @@ test "isearch scrolls and centers off-screen hits (including soft-wrapped lines)
         assert s.buffers[0u64].scroll_y == 17u64
     }
 }
+
+test "software cursor uses configured color on blank lines and whitespace and blinks on idle ticks" {
+    provide { std.sys.MemFs, GitDisabled, ClipboardDisabled, SubprocDisabled, ExtCmdDisabled } {
+        let s = EditorState.new()
+        s.theme_overrides.cursor = .Some(.Rgb { r: 0xffu8, g: 0x77u8, b: 0x18u8 })
+        s.buffers[0u64] = Buffer.new(1u64, "cursor.txt", .None, "\n    hello")
+        s.buffers[0u64].caret = 0u64
+        let app = tui.TestApp.new<Msg>(80u16, 24u16)
+        draw_and_audit(mut app, mut s, "soft-cursor-blank")
+        // Hardware cursor must stay hidden when software cursor is active.
+        assert !app.rt.grid.cursor_visible
+        assert s.cursor_blink_on
+
+        // Idle blink tick toggles cursor off and requests redraw.
+        let act1 = s.handle_msg(.CursorBlinkTick)
+        assert act1 is .Redraw
+        assert !s.cursor_blink_on
+
+        // Key event resets cursor back to solid ON.
+        let _ = press_key(mut s, 'n', terminal.MOD_CTRL)
+        assert s.cursor_blink_on
+        assert s.cursor_idle_ticks == 0u64
+        assert s.buffers[0u64].caret_line_col(.Unicode).0 == 1u64
+
+        // Drawing on leading whitespace keeps hardware cursor hidden.
+        draw_and_audit(mut app, mut s, "soft-cursor-ws")
+        assert !app.rt.grid.cursor_visible
+
+        // Without custom cursor color, blink ticks are a no-op.
+        s.theme_overrides.cursor = .None
+        assert s.handle_msg(.CursorBlinkTick) is .None
+    }
+}

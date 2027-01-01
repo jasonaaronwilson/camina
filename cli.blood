@@ -33,7 +33,7 @@ pub enum CliAction {
 
 /// Text printed for `--version` / `-V`.
 pub fn cli_version_text() -> str {
-    "camina ${CAMINA_VERSION}\nLightweight terminal text editor written in Blood.\nLicense: MIT\n"
+    "camina ${CAMINA_VERSION}\nLightweight terminal text editor.\nLicense: MIT\n"
 }
 
 /// Text printed for `--help` / `-h`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Simple brace-based formatter with line wrapping and signature formatting for .blood files."""
+"""Simple brace- and paren-based formatter with line wrapping for .blood files."""
 
 import argparse
 import re
@@ -24,14 +24,16 @@ def should_join_next(stripped: str) -> bool:
     return bool(TRAILING_ASSIGN_RE.search(stripped))
 
 
-def count_brace_deltas(line: str, in_block_comment: bool) -> tuple[int, int, bool]:
-    """Return (leading_closes, net_delta, still_in_block_comment) for a line."""
+def count_deltas(line: str, in_block_comment: bool) -> tuple[int, int, int, int, bool]:
+    """Return (lead_braces, net_braces, lead_parens, net_parens, still_in_block_comment)."""
     i = 0
     n = len(line)
     in_string: str | None = None
-    leading_closes = 0
+    lead_braces = 0
+    lead_parens = 0
     seen_code = False
-    net = 0
+    net_braces = 0
+    net_parens = 0
 
     while i < n:
         ch = line[i]
@@ -67,19 +69,26 @@ def count_brace_deltas(line: str, in_block_comment: bool) -> tuple[int, int, boo
             continue
 
         if not ch.isspace():
-            if ch == "}" and not seen_code:
-                leading_closes += 1
-            else:
-                seen_code = True
+            if not seen_code:
+                if ch == "}":
+                    lead_braces += 1
+                elif ch == ")":
+                    lead_parens += 1
+                else:
+                    seen_code = True
 
             if ch == "{":
-                net += 1
+                net_braces += 1
             elif ch == "}":
-                net -= 1
+                net_braces -= 1
+            elif ch == "(":
+                net_parens += 1
+            elif ch == ")":
+                net_parens -= 1
 
         i += 1
 
-    return leading_closes, net, in_block_comment
+    return lead_braces, net_braces, lead_parens, net_parens, in_block_comment
 
 
 def split_top_level_commas(text: str) -> list[str]:
@@ -307,6 +316,7 @@ def format_blood(source: str, max_width: int = DEFAULT_MAX_WIDTH) -> str:
     lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     out: list[str] = []
     indent = 0
+    paren_indent = 0
     in_block_comment = False
     prev_blank = False
 
@@ -335,12 +345,13 @@ def format_blood(source: str, max_width: int = DEFAULT_MAX_WIDTH) -> str:
 
         prev_blank = False
         was_in_block_comment = in_block_comment
-        leading_closes, net, in_block_comment = count_brace_deltas(
+        lead_b, net_b, lead_p, net_p, in_block_comment = count_deltas(
             stripped, in_block_comment
         )
 
-        line_indent = max(0, indent - leading_closes)
-        base_indent = INDENT_UNIT * line_indent
+        line_b = max(0, indent - lead_b)
+        line_p = max(0, paren_indent - lead_p)
+        base_indent = INDENT_UNIT * (line_b + line_p)
 
         # Leave multi-line block comment lines unwrapped to preserve alignment
         if was_in_block_comment:
@@ -348,7 +359,8 @@ def format_blood(source: str, max_width: int = DEFAULT_MAX_WIDTH) -> str:
         else:
             out.extend(wrap_line(stripped, base_indent, max_width))
 
-        indent = max(0, indent + net)
+        indent = max(0, indent + net_b)
+        paren_indent = max(0, paren_indent + net_p)
         idx += 1
 
     while out and out[-1] == "":
